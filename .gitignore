@@ -3,6 +3,9 @@ config.toml
 config.toml.bak
 nodes.yaml
 
+# Local server-managed skills (added/imported via UI)
+skills/
+
 # Local scratch files
 .tmp_claude/
 

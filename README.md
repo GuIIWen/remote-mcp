@@ -7,7 +7,7 @@
 
 ## 工具介绍
 
-本机常驻一个 Daemon（Python + asyncssh + FastMCP），Agent 通过 MCP 协议（`http://127.0.0.1:8765/mcp`）连接到它。Agent 不接触登录信息；命令由 Daemon 转发到节点执行，不需要在远端安装任何插件或做额外配置，只用 Linux 自带命令，宿主机和容器内都可以操作。
+本机常驻一个 Daemon（Python + asyncssh + MCP Python SDK v2），Agent 通过 MCP 协议（`http://127.0.0.1:8765/mcp`）连接到它。Agent 不接触登录信息；命令由 Daemon 转发到节点执行，不需要在远端安装任何插件或做额外配置，只用 Linux 自带命令，宿主机和容器内都可以操作。同时内置 **Skills over MCP（SEP-2640 / `io.modelcontextprotocol/skills`）**，可直接向 Agent 分发本地 Skill。
 
 可以在多个节点上同时做环境信息对比、巡检、日志和代码对比、多机部署等。
 
@@ -38,7 +38,7 @@ Agent (CC / Codex)
 | `exec` | 执行 shell 命令，默认 60 秒超时（`timeout` 参数可调） |
 | `read_file` / `write_file` / `edit_file` | 带行号读取、原子写入、精确替换 |
 | `grep` / `glob_files` | 搜索内容、匹配文件 |
-| `reload_config` | 热加载 `config.toml` 中的节点和白名单，不用重启 |
+| `reload_config` | 热加载 `config.toml` 中的节点、白名单和 `[skills]` 配置，不用重启 |
 | `reset_connections` | 关闭所有连接，下次调用时重建 |
 
 相对路径都以节点的 `default_cwd` 为基准。每次 `exec` 是新 shell，`cd` 不保留。
@@ -122,12 +122,13 @@ default_cwd = "<远端家目录>"
 
 ### 启动服务
 
-**图形界面（推荐）**：安装依赖后双击 `start-app.bat`，点 **服务 → 启动服务**。启动脚本依次检查项目里的 `.venv` 和 `tools` 虚拟环境，找不到可用环境时会显示错误和安装命令。也可以在已安装依赖的 Python 环境里运行 `python app.py`。验证码和密码通过窗口输入。
+**图形界面（推荐）**：安装依赖后双击 `start-app.bat`，点 **服务 → 启动服务**（运行中可点 **服务 → 停止服务** 或 **服务 → 重启服务**）。启动脚本依次检查项目里的 `.venv` 和 `tools` 虚拟环境，找不到可用环境时会显示错误和安装命令。也可以在已安装依赖的 Python 环境里运行 `python app.py`。验证码和密码通过窗口输入。
 
-- **检查 MCP 接入**：服务开始监听后，App 会自动执行一次 MCP 握手并读取工具列表，结果显示在地址栏下方。可通过 **工具 → 检查 MCP 接入** 重测。握手成功表示本地 MCP 地址和协议可用，节点的 SSH 状态在右侧单独显示。
+- **检查 MCP 接入**：服务开始监听后，App 会自动执行一次 MCP 握手并读取工具列表与 Skills 扩展能力，结果显示在地址栏下方。可通过 **工具 → 检查 MCP 接入** 重测。握手成功表示本地 MCP 地址和协议可用，节点的 SSH 状态在右侧单独显示。
+- **Skills 管理**：顶部独立 **Skills** 菜单提供 **Skills 管理…**、**新建 Skill…**、**导入 Skill 文件夹…** 与 **打开本地 Skills 目录**。可在服务端本地 `skills/` 目录新建、导入、编辑或删除 Skill（内置与外部目录只读保护）；保存后立即通过 MCP 对外生效，运行中的服务无需重启，Agent 可直接获取。
 - **接入 Codex / Claude Code**：在 **工具** 菜单复制对应的注册命令，命令自动使用当前监听端口。在终端执行后重新打开客户端会话，用 `list_hosts` 确认接入。
 - **操作单个节点**：在右侧选中目标节点可查看路由、所属跳板机和状态详情。**测试连接** 会在该节点运行一次 `true`，并显示耗时或失败原因。**重连节点** 会重建该节点的 SSH 连接并复测，复用仍在线的共享跳板机。对 `hop` 节点，重连测试会使用一条新的内层 SSH 连接。全量重连仍可从 **服务 → 重新连接节点** 执行。
-- **托盘与恢复**：Windows 上，服务运行时关闭窗口会收起到系统托盘。点击托盘图标可打开窗口，右键菜单可 **停止服务** 或 **退出**。某台跳板机掉线时，首页会列出受影响的节点。点 **重新验证** 可单独恢复这台跳板机，出现验证请求时从首页输入密码或验证码。收起期间有验证请求，App 会尝试发送 Windows 托盘通知。
+- **托盘与恢复**：Windows 上，不论服务是否运行，每次启动 App 后首次点击窗口右上角 `×` 会弹窗询问是否收起到系统托盘（选“是”后本次运行后续点 `×` 直接收起，选“否”直接退出，选“取消”保持窗口打开）。点击托盘图标可打开窗口，右键菜单可 **停止服务** 或 **退出**。某台跳板机掉线时，首页会列出受影响的节点。点 **重新验证** 可单独恢复这台跳板机，出现验证请求时从首页输入密码或验证码。收起期间有验证请求，App 会尝试发送 Windows 托盘通知。
 - **AI 权限和最近操作**：在配置编辑器给每个节点选择 **仅查看** 或 **允许执行和写入**。首页记录本次 App 运行中最近的节点调用，显示目标、动作和结果。遇到 **结果未知** 时，可选中该条记录并点 **查看节点状态**，再核查原操作。
 - **复制节点配置**：进入 **配置 → 配置编辑**，选中源节点后点 **复制节点…**，会生成一个带 `-copy` 后缀的草稿，继承源节点的路由、目标、账号、已配置的密码等字段。改好名字和地址或目标节点后再保存。使用显式白名单时，按需在 **白名单 [hosts]** 里加入新名字。
 - **配置编辑**：支持新增、删除和重命名节点及跳板机。保存前会校验；服务运行中保存会尝试热更节点和白名单，跳板机与服务参数需重启。保存会重写文件，旧版含注释的内容备份为 `config.toml.bak`。
@@ -163,9 +164,23 @@ codex mcp add remote-linux --url http://127.0.0.1:8765/mcp
 
 装好后新开会话，让 Agent 调用一次 `list_hosts`，跳板机显示 `connected` 就说明接通了。其他支持 MCP 的 Agent 同理，填同一个地址即可。
 
-### skill 安装
+### Skills over MCP 与手动安装
 
-将 skill 复制到对应工具的 skill 目录下，重启 Agent 即可。在项目目录下执行：
+服务端已原生实现 **MCP Skills Extension（SEP-2640 / `io.modelcontextprotocol/skills`）**，提供 `skills/list`、`skills/get`、`resources/directory/read` 与 `resources/read`（附带文件 SHA-256 校验与字节长度），同时兼容 MCP `2026-07-28` 与 `2025-11-25`：
+
+- **支持 Skills over MCP 的客户端（如 Claude Code `v2.1.331+`）**：接入本 MCP server 后，新开会话即可自动发现并拉取服务端发布的 Skill（默认包含内置的 `remote-linux-mcp`，以及你在桌面 App **Skills** 菜单或本地 `skills/` 目录中新增/导入的 Skill），无需手动复制文件。
+- **额外目录配置（可选）**：如需把本机其他目录里的 Skill 也经由该服务端分发，可在 `config.toml` 中添加 `[skills]` 段并调用 `reload_config` 热更：
+
+```toml
+[skills]
+enabled         = true
+include_bundled = true
+dirs            = []         # 额外扫描的本地 skills 根目录列表
+ttl_ms          = 300000
+cache_scope     = "private"
+```
+
+- **尚未支持 Skills over MCP 的客户端（如 Codex / 旧版客户端）**：仍可手动将内置 skill 复制到对应目录后重启 Agent：
 
 ```powershell
 # Claude Code 用户级
@@ -230,7 +245,7 @@ bastion = "a"      # 绑定走哪台跳板机
 
 运行中改了 `config.toml`，让 Agent 调用 `reload_config` 即可生效，不需要重启：
 
-- `[host.*]` 和 `[hosts]` 的新增、删除、修改（包括改 `via`）都会热更，变化的节点会重建连接，跳板机连接不受影响，也不会再要验证码。
+- `[host.*]`、`[hosts]` 和 `[skills]` 的新增、删除、修改（包括改 `via`）都会热更，变化的节点会重建连接，跳板机连接不受影响，也不会再要验证码；本地 `skills/` 目录内的文件变动实时扫描，无需热更或重启即可生效。
 - 修改 `[bastion]` 或 `[daemon]` 后需要重启。新增需要交互输入密码的节点（`auth = "password"` 且 `password` 留空），在 App 里保存后可选中该节点，点 **重连节点** 输入密码。用命令行运行时可在下次启动时输入。
 
 ## 注意事项
@@ -254,9 +269,10 @@ bastion = "a"      # 绑定走哪台跳板机
 | `design/remote-mcp-design.html` | 设计文档 |
 | `design/remote-mcp-guide.html` | 图解说明文档 |
 | `design/TODO.md` | 待办：局域网访问 |
-| `.claude/skills/remote-linux-mcp/` | 安装与使用 Skill |
-| `app.py` / `config_editor.py` / `config_io.py` | 图形界面：启动 / 停止服务、节点状态、配置编辑 |
-| `tests/` | 单元测试（`test_pool.py`、`test_daemon.py`、`test_tools.py`、`test_config_io.py`），不连真实 SSH |
+| `.claude/skills/remote-linux-mcp/` | 内置安装与使用 Skill |
+| `skills_ext.py` / `skills_ui.py` | MCP Skills 扩展（SEP-2640）服务端实现与桌面 Skills 管理窗口 |
+| `app.py` / `config_editor.py` / `config_io.py` | 图形界面：启动 / 停止 / 重启服务、托盘恢复、节点状态、配置编辑 |
+| `tests/` | 单元测试与本地 HTTP 端到端测试（`test_pool.py`、`test_daemon.py`、`test_tools.py`、`test_config_io.py`、`test_app.py`、`test_skills_ext.py`），不连真实 SSH |
 
 在项目根目录运行单元测试：
 

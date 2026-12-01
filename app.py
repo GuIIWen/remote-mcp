@@ -196,6 +196,7 @@ class App:
         self._recovery_connection = None
         self.tray = None
         self.in_tray = False
+        self.close_to_tray_confirmed = False
         self.activity_items = {}
 
         # ── 导航栏（菜单） ──
@@ -826,21 +827,57 @@ class App:
     def copy_codex_cmd(self) -> None:
         self._copy(f"codex mcp add remote-linux --url {self.url_var.get()}")
 
-    def on_window_close(self) -> None:
-        if sys.platform == "win32" and self.thread and self.thread.is_alive() and not self.closing:
-            try:
-                if self.tray is None:
-                    from windows_tray import WindowsTray
+    def _hide_to_tray(self) -> bool:
+        try:
+            if self.tray is None:
+                from windows_tray import WindowsTray
 
-                    self.tray = WindowsTray(self.call_ui, open_window=self.show_window,
-                                            stop_service=self.stop_from_tray, exit_app=self.quit_from_tray)
-                self.in_tray = True
-                self.root.withdraw()
-                if self.pending_auth:
-                    self.tray.notify(self.recovery_message.get())
+                self.tray = WindowsTray(self.call_ui, open_window=self.show_window,
+                                        stop_service=self.stop_from_tray, exit_app=self.quit_from_tray)
+            self.in_tray = True
+            self.root.withdraw()
+            if self.pending_auth:
+                self.tray.notify(self.recovery_message.get())
+            return True
+        except Exception as exc:
+            print(f"无法使用 Windows 托盘：{exc}")
+            return False
+
+    def on_window_close(self) -> None:
+        if self.closing:
+            return
+        if sys.platform == "win32":
+            if self.close_to_tray_confirmed:
+                if self._hide_to_tray():
+                    return
+                self.on_close()
                 return
-            except Exception as exc:
-                print(f"无法使用 Windows 托盘：{exc}")
+            running = bool(self.thread and self.thread.is_alive())
+            if running:
+                msg = (
+                    "是否收起到系统托盘？\n\n"
+                    "• 是：收起到系统托盘，保持服务继续运行（本次后续点 × 直接收起）\n"
+                    "• 否：停止服务并退出程序\n"
+                    "• 取消：保持窗口打开"
+                )
+            else:
+                msg = (
+                    "是否收起到系统托盘？\n\n"
+                    "• 是：收起到系统托盘（本次后续点 × 直接收起）\n"
+                    "• 否：直接退出程序\n"
+                    "• 取消：保持窗口打开"
+                )
+            choice = messagebox.askyesnocancel("关闭窗口", msg, parent=self.root)
+            if choice is None:
+                return
+            if choice:
+                if self._hide_to_tray():
+                    self.close_to_tray_confirmed = True
+                    return
+                self.on_close()
+                return
+            self.on_close(confirm=False)
+            return
         self.on_close()
 
     def show_window(self) -> None:
@@ -857,11 +894,11 @@ class App:
         self.show_window()
         self.on_close()
 
-    def on_close(self) -> None:
+    def on_close(self, *, confirm: bool = True) -> None:
         if self.closing:
             return
         if self.thread and self.thread.is_alive():
-            if not messagebox.askyesno("退出", "服务仍在运行，退出将断开所有连接。确定退出？"):
+            if confirm and not messagebox.askyesno("退出", "服务仍在运行，退出将断开所有连接。确定退出？"):
                 return
             self.closing = True
             self.stop()

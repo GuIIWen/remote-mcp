@@ -190,5 +190,64 @@ class RestartServiceTests(unittest.TestCase):
         ui.start.assert_called_once()
 
 
+class WindowCloseTrayPromptTests(unittest.TestCase):
+    def _ui(self, *, running: bool):
+        thread = mock.Mock(**{"is_alive.return_value": running}) if running else None
+        ui = SimpleNamespace(
+            closing=False,
+            thread=thread,
+            root=mock.Mock(),
+            tray=mock.Mock(),
+            in_tray=False,
+            pending_auth=None,
+            close_to_tray_confirmed=False,
+            stop=mock.Mock(),
+            destroy_window=mock.Mock(),
+            _wait_exit=mock.Mock(),
+        )
+        ui._hide_to_tray = mock.Mock(return_value=True)
+        ui.on_close = lambda *, confirm=True: app.App.on_close(ui, confirm=confirm)
+        return ui
+
+    def test_first_close_prompts_then_remembers_whether_running_or_stopped(self):
+        for running in (False, True):
+            with self.subTest(running=running):
+                ui = self._ui(running=running)
+                with mock.patch.object(app.sys, "platform", "win32"), \
+                     mock.patch.object(app.messagebox, "askyesnocancel", return_value=True) as ask:
+                    app.App.on_window_close(ui)
+                    app.App.on_window_close(ui)
+                ask.assert_called_once()
+                self.assertTrue(ui.close_to_tray_confirmed)
+                self.assertEqual(ui._hide_to_tray.call_count, 2)
+                ui.destroy_window.assert_not_called()
+
+    def test_cancel_keeps_window_open_and_prompts_again_next_time(self):
+        ui = self._ui(running=False)
+        with mock.patch.object(app.sys, "platform", "win32"), \
+             mock.patch.object(app.messagebox, "askyesnocancel", return_value=None) as ask:
+            app.App.on_window_close(ui)
+            app.App.on_window_close(ui)
+        self.assertEqual(ask.call_count, 2)
+        self.assertFalse(ui.close_to_tray_confirmed)
+        ui._hide_to_tray.assert_not_called()
+        ui.destroy_window.assert_not_called()
+
+    def test_choosing_no_exits_directly_without_second_prompt(self):
+        for running in (False, True):
+            with self.subTest(running=running):
+                ui = self._ui(running=running)
+                with mock.patch.object(app.sys, "platform", "win32"), \
+                     mock.patch.object(app.messagebox, "askyesnocancel", return_value=False), \
+                     mock.patch.object(app.messagebox, "askyesno") as second_ask:
+                    app.App.on_window_close(ui)
+                second_ask.assert_not_called()
+                if running:
+                    ui.stop.assert_called_once()
+                    ui._wait_exit.assert_called_once()
+                else:
+                    ui.destroy_window.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

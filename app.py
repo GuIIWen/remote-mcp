@@ -215,8 +215,6 @@ class App:
         menubar.add_cascade(label="配置", menu=cfg_menu)
 
         self.tool_menu = tk.Menu(menubar, tearoff=False)
-        self.tool_menu.add_command(label="Skills 管理…", command=self.open_skills_manager)
-        self.tool_menu.add_separator()
         self.tool_menu.add_command(label="检查 MCP 接入", command=self.check_mcp, state="disabled")
         self.tool_menu.add_command(label="复制 MCP 地址", command=self.copy_url, state="disabled")
         self.tool_menu.add_command(label="复制 Claude Code 注册命令", command=self.copy_claude_cmd, state="disabled")
@@ -224,6 +222,14 @@ class App:
         self.tool_menu.add_separator()
         self.tool_menu.add_command(label="清空日志", command=self.clear_log)
         menubar.add_cascade(label="工具", menu=self.tool_menu)
+
+        self.skills_menu = tk.Menu(menubar, tearoff=False)
+        self.skills_menu.add_command(label="Skills 管理…", command=self.open_skills_manager)
+        self.skills_menu.add_command(label="新建 Skill…", command=self.new_skill)
+        self.skills_menu.add_command(label="导入 Skill 文件夹…", command=self.import_skill)
+        self.skills_menu.add_separator()
+        self.skills_menu.add_command(label="打开本地 Skills 目录", command=self.open_local_skills_dir)
+        menubar.add_cascade(label="Skills", menu=self.skills_menu)
         root.configure(menu=menubar)
 
         # ── 状态 + 地址 ──
@@ -637,12 +643,24 @@ class App:
         print(message)
 
     # ── 配置编辑 & Skills 管理 ────────────────────────────
-    def open_skills_manager(self) -> None:
+    def open_skills_manager(self) -> SkillsManager:
         if getattr(self, "skills_manager", None) and self.skills_manager.winfo_exists():
             self.skills_manager.lift()
             self.skills_manager.refresh_and_keep_selection()
-            return
+            return self.skills_manager
         self.skills_manager = SkillsManager(self.root, tools.skill_catalog)
+        return self.skills_manager
+
+    def new_skill(self) -> None:
+        self.open_skills_manager().start_new()
+
+    def import_skill(self) -> None:
+        self.open_skills_manager().import_folder()
+
+    def open_local_skills_dir(self) -> None:
+        from skills_ui import _open_folder
+
+        _open_folder(tools.skill_catalog.local_dir, self.root)
 
     def open_editor(self) -> None:
         if getattr(self, "editor", None) and self.editor.winfo_exists():

@@ -14,11 +14,17 @@ from threading import Lock
 from uuid import uuid4
 
 import asyncssh
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 import pool
+import skills_ext
 
-mcp = FastMCP("remote-linux")
+skill_catalog = skills_ext.SkillCatalog(
+    lambda: skills_ext.settings_from_config(pool.cfg, base_dir=pool.CONFIG_PATH.parent)
+)
+skills_extension = skills_ext.SkillsExtension(skill_catalog)
+mcp = MCPServer("remote-linux", extensions=[skills_extension])
+skills_ext.attach_skill_resources(mcp, skill_catalog)
 
 MAX_OUT = 30_000
 MAX_GLOB_RESULTS = 200

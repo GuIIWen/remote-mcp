@@ -144,5 +144,51 @@ class InvalidNodeAccessTests(unittest.TestCase):
                 self.assertEqual(editor.cfg["host"]["test"]["access"], "read_only")
 
 
+class RestartServiceTests(unittest.TestCase):
+    def _ui(self, state="running"):
+        ui = SimpleNamespace(
+            closing=False,
+            service_state=state,
+            restart_pending=False,
+            stop_requested=mock.Mock(),
+            server=SimpleNamespace(should_exit=False),
+            loop=None,
+            root=mock.Mock(),
+            start=mock.Mock(),
+            set_state=mock.Mock(),
+        )
+        ui.stop = lambda *, restart=False: app.App.stop(ui, restart=restart)
+        ui._finish_restart = lambda: app.App._finish_restart(ui)
+        return ui
+
+    def test_restart_while_running_stops_then_starts_after_stopped(self):
+        ui = self._ui("running")
+        app.App.restart(ui)
+        self.assertTrue(ui.restart_pending)
+        self.assertTrue(ui.server.should_exit)
+        ui.set_state.assert_called_with("stopping")
+
+        ui.service_state = "stopped"
+        app.App._on_stopped(ui)
+        self.assertFalse(ui.restart_pending)
+        ui.root.after.assert_any_call(150, ui._finish_restart)
+        ui._finish_restart()
+        ui.start.assert_called_once()
+
+    def test_direct_stop_or_close_cancels_pending_restart(self):
+        ui = self._ui("running")
+        app.App.restart(ui)
+        self.assertTrue(ui.restart_pending)
+        ui.stop()
+        self.assertFalse(ui.restart_pending)
+        app.App._on_stopped(ui)
+        ui.start.assert_not_called()
+
+    def test_restart_when_stopped_starts_directly(self):
+        ui = self._ui("stopped")
+        app.App.restart(ui)
+        ui.start.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()

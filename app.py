@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from functools import partial
 from tkinter import messagebox, scrolledtext, ttk
 
-import httpx
+import httpx2
 from mcp import ClientSession
 from mcp.client import streamable_http
 
@@ -28,6 +28,7 @@ import daemon
 import pool
 import tools
 from config_editor import ACCESS_LABELS, ConfigEditor
+from skills_ui import SkillsManager
 
 # ANSI colour / cursor escapes (uvicorn, rich) show up as garbage in a Tk Text.
 _ANSI_RE = re.compile(chr(27) + r"\[[0-9;?]*[ -/]*[@-~]")
@@ -144,19 +145,18 @@ def _port_in_use(port: int) -> bool:
 async def _check_mcp_endpoint(url: str) -> tuple[bool, str]:
     """Check the same HTTP transport a client uses, without calling an SSH tool."""
     async with asyncio.timeout(5), contextlib.AsyncExitStack() as stack:
-        client = getattr(streamable_http, "streamable_http_client", None)
-        if client:
-            http = await stack.enter_async_context(httpx.AsyncClient(trust_env=False))
-            transport = client(url, http_client=http)
-        else:
-            transport = streamable_http.streamablehttp_client(url)
-        read, write, _ = await stack.enter_async_context(transport)
+        http = await stack.enter_async_context(httpx2.AsyncClient(trust_env=False))
+        read, write = await stack.enter_async_context(
+            streamable_http.streamable_http_client(url, http_client=http)
+        )
         session = await stack.enter_async_context(ClientSession(read, write))
-        await session.initialize()
-        tools = await session.list_tools()
-    if not any(tool.name == "list_hosts" for tool in tools.tools):
+        disc = await session.discover()
+        tools_res = await session.list_tools()
+    if not any(tool.name == "list_hosts" for tool in tools_res.tools):
         return False, "MCP 已响应，但未提供 Remote MCP 的 list_hosts 工具"
-    return True, f"握手通过，{len(tools.tools)} 个工具"
+    exts = getattr(disc.capabilities, "extensions", None) or {}
+    skills_hint = "，已启用 Skills 扩展" if "io.modelcontextprotocol/skills" in exts else ""
+    return True, f"握手通过，{len(tools_res.tools)} 个工具{skills_hint}"
 
 
 class App:
@@ -185,6 +185,7 @@ class App:
         self.port = 8765
         self.service_state = "stopped"
         self.stop_requested = threading.Event()
+        self.restart_pending = False
         self.mcp_check_busy = False
         self.node_operation = None
         self.node_result = None
@@ -202,6 +203,7 @@ class App:
         self.svc_menu = tk.Menu(menubar, tearoff=False)
         self.svc_menu.add_command(label="启动服务", command=self.start)
         self.svc_menu.add_command(label="停止服务", command=self.stop, state="disabled")
+        self.svc_menu.add_command(label="重启服务", command=self.restart, state="disabled")
         self.svc_menu.add_command(label="重新连接节点", command=self.reconnect_nodes)
         self.svc_menu.add_separator()
         self.svc_menu.add_command(label="退出", command=self.on_close)
@@ -212,6 +214,8 @@ class App:
         menubar.add_cascade(label="配置", menu=cfg_menu)
 
         self.tool_menu = tk.Menu(menubar, tearoff=False)
+        self.tool_menu.add_command(label="Skills 管理…", command=self.open_skills_manager)
+        self.tool_menu.add_separator()
         self.tool_menu.add_command(label="检查 MCP 接入", command=self.check_mcp, state="disabled")
         self.tool_menu.add_command(label="复制 MCP 地址", command=self.copy_url, state="disabled")
         self.tool_menu.add_command(label="复制 Claude Code 注册命令", command=self.copy_claude_cmd, state="disabled")
@@ -340,6 +344,7 @@ class App:
         self.status.configure(text=text, fg=color)
         self.svc_menu.entryconfigure("启动服务", state="normal" if state == "stopped" else "disabled")
         self.svc_menu.entryconfigure("停止服务", state="normal" if state in ("starting", "running") else "disabled")
+        self.svc_menu.entryconfigure("重启服务", state="normal" if state in ("starting", "running") else "disabled")
         for item in ("检查 MCP 接入", "复制 MCP 地址", "复制 Claude Code 注册命令", "复制 Codex 注册命令"):
             self.tool_menu.entryconfigure(item, state="normal" if state == "running" else "disabled")
         if state == "stopped":
@@ -431,8 +436,25 @@ class App:
         self._recovery_connection = None
         self.set_state("stopped")
         print("服务已停止")
+        if self.restart_pending and not self.closing:
+            self.restart_pending = False
+            self.root.after(150, self._finish_restart)
 
-    def stop(self) -> None:
+    def _finish_restart(self) -> None:
+        if not self.closing and self.service_state == "stopped":
+            self.start()
+
+    def restart(self) -> None:
+        if self.closing or self.service_state == "stopping":
+            return
+        if self.service_state == "stopped":
+            self.start()
+            return
+        print("正在重启服务…")
+        self.stop(restart=True)
+
+    def stop(self, *, restart: bool = False) -> None:
+        self.restart_pending = bool(restart) and not self.closing
         self.stop_requested.set()
         self.set_state("stopping")
         if self.server is not None:
@@ -613,7 +635,14 @@ class App:
         self.mcp_feedback.set(message)
         print(message)
 
-    # ── 配置编辑 ──────────────────────────────────────────
+    # ── 配置编辑 & Skills 管理 ────────────────────────────
+    def open_skills_manager(self) -> None:
+        if getattr(self, "skills_manager", None) and self.skills_manager.winfo_exists():
+            self.skills_manager.lift()
+            self.skills_manager.refresh_and_keep_selection()
+            return
+        self.skills_manager = SkillsManager(self.root, tools.skill_catalog)
+
     def open_editor(self) -> None:
         if getattr(self, "editor", None) and self.editor.winfo_exists():
             self.editor.lift()
@@ -621,7 +650,7 @@ class App:
         self.editor = ConfigEditor(self.root, on_saved=self.on_config_saved)
 
     def on_config_saved(self, cfg: dict) -> None:
-        """Hot-apply [host.*]/[hosts] to a running service (same as the
+        """Hot-apply [host.*]/[hosts]/[skills] to a running service (same as the
         reload_config MCP tool); [bastion]/[daemon] need a restart."""
         loop = self.loop
         if not (self.thread and self.thread.is_alive() and loop and self.server):

@@ -160,8 +160,6 @@ def init_service() -> tuple[dict, int]:
     tools.AUDIT_LOG = cfg.get("daemon", {}).get("audit_log", "")
 
     port = cfg.get("daemon", {}).get("port", 8765)
-    tools.mcp.settings.host = "127.0.0.1"
-    tools.mcp.settings.port = port
     return cfg, port
 
 
@@ -203,14 +201,11 @@ async def serve(cfg: dict, port: int, on_server=None, use_colors: bool | None = 
         # background so the HTTP server comes up immediately. Nodes behind a
         # bastion whose login just failed are skipped (see pool._bastion_failed).
         pool.connect_in_background(list(cfg.get("host", {})))
-        # FastMCP builds its StreamableHTTP session manager once and that
-        # manager can only run() once per instance, so a second start in the
-        # same process (GUI stop -> start) would die in the lifespan. Drop it
-        # so streamable_http_app() makes a fresh one.
-        tools.mcp._session_manager = None
+        # Each streamable_http_app() call builds a fresh Starlette app and
+        # session manager, so GUI stop -> start in the same process stays clean.
         server = uvicorn.Server(
             uvicorn.Config(
-                tools.mcp.streamable_http_app(),
+                tools.mcp.streamable_http_app(host="127.0.0.1"),
                 host="127.0.0.1",
                 port=port,
                 log_level=tools.mcp.settings.log_level.lower(),

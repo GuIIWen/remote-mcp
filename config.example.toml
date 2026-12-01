@@ -20,6 +20,16 @@ audit_log       = ""     # 留空不记录；填路径则写 JSONL 审计日志�
 connect_timeout = 20     # 目标机建连超时（秒）；跳板机 120 秒，auth="password" 的节点 60 秒（要留时间输验证码）
 # heartbeat_interval = 60  # 可选：每隔多少秒在已有的跳板机连接上跑一次 `true` 防止空闲被踢，0 关闭
 
+# ── Skills over MCP（SEP-2640 / io.modelcontextprotocol/skills，可选）───────
+# 默认已自动发布本仓库自带的 .claude/skills（remote-linux-mcp），支持 Claude Code v2.1.331+ 等客户端直接拉取。
+# 改完 [skills] 后调用 reload_config 即可热更生效，无需重启 daemon。
+# [skills]
+# enabled         = true       # 设为 false 可暂时清空对外发布的 skill 列表
+# include_bundled = true       # 是否包含本仓库自带的 .claude/skills
+# dirs            = []         # 额外扫描的本地 skills 根目录（支持绝对路径、~ 或相对 config.toml 目录的路径）
+# ttl_ms          = 300000     # 列表/详情缓存建议时长（毫秒）
+# cache_scope     = "private"  # "private" 或 "public"
+
 [hosts]
 # 允许访问的节点白名单，匹配 [host.xxx] 的节点名（不是 IP），支持通配符；留空表示不限制
 allowed = ["dev1", "dev2", "nmz01", "nmz01-ctr", "lab3", "lab4"]

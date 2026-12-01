@@ -223,6 +223,34 @@ def validate_config(cfg: dict) -> tuple[list[str], list[str]]:
     v = cfg.get("daemon", {}).get("heartbeat_interval")
     if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
         errors.append(f"[daemon] heartbeat_interval 必须是 >= 0 的数字，当前是 {v!r}")
+    skills_cfg = cfg.get("skills")
+    if skills_cfg is not None:
+        if not isinstance(skills_cfg, dict):
+            errors.append(f"[skills] 必须是表，当前是 {type(skills_cfg).__name__}")
+        else:
+            for bkey in ("enabled", "include_bundled"):
+                bv = skills_cfg.get(bkey)
+                if bv is not None and not isinstance(bv, bool):
+                    errors.append(f"[skills] {bkey} 必须是布尔值，当前是 {bv!r}")
+            dirs = skills_cfg.get("dirs")
+            if dirs is not None:
+                if not isinstance(dirs, list) or not all(isinstance(d, str) for d in dirs):
+                    errors.append("[skills] dirs 必须是字符串路径列表")
+                else:
+                    base_dir = CONFIG_PATH.parent
+                    for d in dirs:
+                        p = Path(d).expanduser()
+                        if not p.is_absolute():
+                            p = base_dir / p
+                        if not p.is_dir():
+                            warnings.append(f"warning: [skills] 目录不存在（已跳过）：{d}")
+            for ikey, lo in (("ttl_ms", 0), ("page_size", 1)):
+                iv = skills_cfg.get(ikey)
+                if iv is not None and (isinstance(iv, bool) or not isinstance(iv, int) or iv < lo):
+                    errors.append(f"[skills] {ikey} 必须是 >= {lo} 的整数，当前是 {iv!r}")
+            scope = skills_cfg.get("cache_scope")
+            if scope is not None and scope not in ("private", "public"):
+                errors.append(f'[skills] cache_scope 必须是 "private" 或 "public"，当前是 {scope!r}')
     for host, hc in cfg.get("host", {}).items():
         via = hc.get("via", "bastion")
         if hc.get("access", "full") not in ("read_only", "full"):

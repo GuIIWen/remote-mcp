@@ -1,5 +1,5 @@
-mcp[cli]>=1.8.0,<2.0.0
+mcp[cli]>=2.3.0,<3.0.0
 asyncssh>=2.14.0
 tomli>=2.0.0; python_version < "3.11"
-pyyaml>=6.0  # setup_ssh_keys.py only
+pyyaml>=6.0  # skills_ext.py & setup_ssh_keys.py
 pywin32; sys_platform == "win32"  # Desktop notification area

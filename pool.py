@@ -283,11 +283,20 @@ def validate_config(cfg: dict) -> tuple[list[str], list[str]]:
         elif via == "hop":
             if not bs:
                 errors.append(f"[host.{host}] via=\"hop\" 需要配置 [bastion] 段")
-            ignored = [f for f in ("address", "password", "auth", "key", "cert") if hc.get(f)]
+            auth = hc.get("auth", "key")
+            if auth not in ("key", "password"):
+                errors.append(f"[host.{host}] auth 必须是 \"key\" 或 \"password\"，当前是 {auth!r}")
+            # auth="password": the bastion's ssh answers the node's password
+            # prompt (see hop_ssh_command), so auth/password are used.
+            used = ("auth", "password") if auth == "password" else ()
+            ignored = [f for f in ("address", "password", "auth", "key", "cert")
+                       if hc.get(f) and f not in used]
             if ignored:
                 warnings.append(
                     f"warning: [host.{host}] via=\"hop\" 时 {', '.join(ignored)} 字段会被忽略"
                     "（命令直接由跳板机上的 ssh 发起，用的是跳板机自己的密钥和 known_hosts）"
+                    + ("；节点需要密码登录请设 auth = \"password\""
+                       if "password" in ignored else "")
                 )
             for f in ("container", "container_user"):
                 # These end up inside a shlex.quote()d docker command, but
@@ -1151,7 +1160,9 @@ def hop_ssh_command(host: str, cmd: str, timeout: int, *, fresh: bool = False) -
     BatchMode=yes forbids any interactive prompt (password, host-key
     confirmation, passphrase) — the daemon's terminal is shared with the
     TOTP prompt and must never be blocked by a nested ssh asking a question;
-    an unexpected prompt instead surfaces as exit code 255.
+    an unexpected prompt instead surfaces as exit code 255. auth="password"
+    nodes are the exception: BatchMode=no plus a one-shot SSH_ASKPASS helper
+    fed from stdin (see _HOP_ASKPASS_SCRIPT), so nothing ever reads a tty.
 
     Quoting is deliberately exactly one layer: this whole string is what
     the *bastion's* shell parses, so shlex.quote(wrapped) hands the node's
@@ -1182,12 +1193,17 @@ def hop_ssh_command(host: str, cmd: str, timeout: int, *, fresh: bool = False) -
         if container_user:
             docker += "-u " + shlex.quote(str(container_user)) + " "
         cmd = docker + shlex.quote(str(container)) + " bash -c " + shlex.quote(cmd)
-    opts = ["-o", "BatchMode=yes"]
+    password = hc.get("auth", "key") == "password"
+    opts = ["-o", "BatchMode=no" if password else "BatchMode=yes"]
     if fresh:
         opts += ["-S", "none", "-o", "ControlMaster=no"]
     else:
         opts += ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/remote-mcp-%C",
                  "-o", "ControlPersist=10m"]
+    if password:
+        # One try only: a wrong saved password must not burn the node's
+        # lockout budget with ssh's default of 3 attempts.
+        opts += ["-o", "NumberOfPasswordPrompts=1"]
     port = hc.get("port")
     if port:
         opts += ["-p", str(port)]
@@ -1195,7 +1211,29 @@ def hop_ssh_command(host: str, cmd: str, timeout: int, *, fresh: bool = False) -
     if user:
         opts += ["-l", str(user)]
     payload = shlex.quote(_timeout_wrap(cmd, timeout))
-    return "ssh " + " ".join(opts) + " " + node + " " + payload
+    ssh = "ssh " + " ".join(opts) + " " + node + " " + payload
+    if not password:
+        return ssh
+    return "sh -c " + shlex.quote(_HOP_ASKPASS_SCRIPT + "exec " + ssh)
+
+
+# auth="password" hop nodes: the password is the first line of stdin (never
+# on the command line, where `ps` on the bastion would show it). This sh
+# script, run on the bastion, reads that line into the environment and lets
+# ssh fetch it through SSH_ASKPASS — a tiny helper that only echoes
+# $RMCP_HOP_PW, so the file itself holds no secret and can be left in place.
+# There's no tty in an exec channel, so ssh uses the helper (DISPLAY covers
+# OpenSSH < 8.4, SSH_ASKPASS_REQUIRE=force newer ones). `read` takes exactly
+# one line off the pipe, so the rest of stdin still reaches the command.
+_HOP_ASKPASS_HELPER = '#!/bin/sh\nprintf \'%s\\n\' "$RMCP_HOP_PW"\n'
+_HOP_ASKPASS_SCRIPT = (
+    "IFS= read -r RMCP_HOP_PW || exit 255; export RMCP_HOP_PW; "
+    "a=$HOME/.ssh/remote-mcp-askpass; "
+    "if [ ! -x \"$a\" ]; then umask 077; mkdir -p \"$HOME/.ssh\" && "
+    f"printf '%s' {shlex.quote(_HOP_ASKPASS_HELPER)} > \"$a.$$\" && "
+    "chmod 700 \"$a.$$\" && mv -f \"$a.$$\" \"$a\" || exit 255; fi; "
+    "export SSH_ASKPASS=\"$a\" SSH_ASKPASS_REQUIRE=force DISPLAY=\"${DISPLAY:-:0}\"; "
+)
 
 
 async def _run_hop(
@@ -1216,6 +1254,17 @@ async def _run_hop(
       `timeout` fires, so it maps to RemoteTimeout just like the local path.
     """
     revision = check_node_request(host)
+    hc = cfg.get("host", {}).get(host, {})
+    if _uses_password(hc):
+        password = _passwords.get(host)
+        if not password:
+            # Fail before touching the bastion: an empty line would just be
+            # one more rejected login attempt against the node.
+            raise HopSSHError(
+                f"[host.{host}] auth=\"password\" but no password is set; "
+                "fill in password in config or restart the service to type it"
+            )
+        stdin = password + "\n" + (stdin or "")
     bname = bastion_of(host)
     async with _bastion_lock(bname):
         check_node_request(host, revision)
@@ -1227,6 +1276,12 @@ async def _run_hop(
     if result.returncode == 255:
         detail = (result.stderr or "").strip() or "(no stderr)"
         _log(f"[{host}] hop ssh failed on the bastion: {detail}")
+        if "Permission denied" in detail and not _uses_password(hc):
+            # Key-auth hop runs ssh with BatchMode=yes: bastion keys only.
+            _log(
+                f"[{host}]   hint: 跳板机上的密钥登录不了该节点；"
+                f"如果它需要密码，在 [host.{host}] 里设 auth = \"password\" 并填 password"
+            )
         raise HopSSHError(
             f"ssh to {host} on the bastion failed: {detail}"
         )
@@ -1428,9 +1483,10 @@ async def probe(host: str, timeout: int = 15, *, fresh_hop: bool = False) -> tup
 
 
 def _uses_password(hc: dict) -> bool:
-    """direct and bastion-routed nodes can log in with a password
-    (auth = "password"); hop nodes never do (the bastion's ssh does it)."""
-    return hc.get("via", "bastion") in ("direct", "bastion") and hc.get("auth", "key") == "password"
+    """auth = "password" nodes, whatever the route: direct / bastion answer
+    the prompt over asyncssh, hop hands the password to the ssh client
+    running on the bastion (see hop_ssh_command)."""
+    return hc.get("auth", "key") == "password"
 
 
 def _awaiting_password(host: str) -> bool:
@@ -1721,7 +1777,7 @@ def apply_config(new_cfg: dict) -> dict:
         elif (
             h in changed
             and h in _passwords
-            and all(old_hosts[h].get(k) == hc.get(k) for k in ("via", "address", "port", "user", "auth"))
+            and all(old_hosts[h].get(k) == hc.get(k) for k in ("via", "address", "port", "user", "auth", "node", "bastion"))
         ):
             pass  # same login, keep the password typed at startup
         else:

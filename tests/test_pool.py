@@ -430,6 +430,49 @@ class IdleProbeTests(PoolTestCase):
         self.assertEqual(len(calls), 1)
 
 
+class HopPasswordTests(PoolTestCase):
+    def setUp(self):
+        super().setUp()
+        self.node = {"via": "hop", "auth": "password", "node": "compute-alias"}
+        pool.cfg["host"] = {"n1": self.node}
+        self.bastion = FakeConn()
+        self.bastion.create_process = mock.AsyncMock()
+        pool._bastion_conns["default"] = self.bastion
+
+    def test_hop_password_config_is_used_on_reload(self):
+        cfg = {**pool.cfg, "host": {"n1": {**self.node, "password": "test-secret"}}}
+        self.assertEqual(pool.validate_config(cfg), ([], []))
+        self.assertEqual(pool.apply_config(cfg)["need_password"], [])
+        self.assertEqual(pool._passwords["n1"], "test-secret")
+
+    def test_reload_drops_typed_password_after_hop_destination_changes(self):
+        pool._passwords["n1"] = "test-secret"
+        cfg = {**pool.cfg, "host": {"n1": {**self.node, "node": "different-alias"}}}
+        self.assertEqual(pool.apply_config(cfg)["need_password"], ["n1"])
+        self.assertNotIn("n1", pool._passwords)
+
+    async def test_hop_password_is_passed_over_stdin_before_the_command_input(self):
+        password = " test-'secret \\ "
+        payload = "file payload\n"
+        pool._passwords["n1"] = password
+        process = self.bastion.create_process.return_value
+        result = mock.Mock(returncode=0)
+        process.wait = mock.AsyncMock(return_value=result)
+
+        self.assertIs(await pool.run("n1", "cat", stdin=payload), result)
+
+        args, kwargs = self.bastion.create_process.await_args
+        self.assertIn("compute-alias", args[0])
+        self.assertIn("BatchMode=no", args[0])
+        self.assertNotIn(password, args[0])
+        self.assertEqual(kwargs["input"], f"{password}\n{payload}")
+
+    async def test_hop_without_a_password_fails_before_running_ssh(self):
+        with self.assertRaisesRegex(pool.HopSSHError, "password"):
+            await pool.run("n1", "true")
+        self.bastion.create_process.assert_not_awaited()
+
+
 class TrackingTests(PoolTestCase):
     async def test_in_use_touches_on_entry_and_exit(self):
         conn = FakeConn()
@@ -1039,7 +1082,7 @@ class BastionRoutePasswordTests(PoolTestCase):
     def test_uses_password(self):
         self.assertTrue(pool._uses_password({"auth": "password"}))
         self.assertTrue(pool._uses_password({"via": "direct", "auth": "password"}))
-        self.assertFalse(pool._uses_password({"via": "hop", "auth": "password"}))
+        self.assertTrue(pool._uses_password({"via": "hop", "auth": "password"}))
         self.assertFalse(pool._uses_password({"password": "x"}))
 
     def test_validate_password_with_key_auth_warns_only(self):

@@ -190,7 +190,7 @@ func (s *toolService) reload() (string, error) {
 			}
 		}
 		if len(hosts) > 0 {
-			go s.pool.probeNodes(s.background, next, hosts)
+			go s.pool.probeNodes(s.background, s.pool.Snapshot(), hosts)
 		}
 	}
 	changed := "unchanged"

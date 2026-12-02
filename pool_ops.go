@@ -336,11 +336,13 @@ func (p *Pool) probe(ctx context.Context, host string, fresh bool) (string, erro
 	if err == nil && result.Code != 0 {
 		err = fmt.Errorf("probe exited with status %d", result.Code)
 	}
-	p.noteNode(ctx, host, err)
+	finished := time.Now()
+	elapsed := finished.Sub(start)
+	p.noteNode(ctx, host, err, probeSuccess{at: finished, elapsed: elapsed})
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("%.1fs", time.Since(start).Seconds()), nil
+	return fmt.Sprintf("%.1fs", elapsed.Seconds()), nil
 }
 
 func (p *Pool) Reconnect(ctx context.Context, host string) (string, error) {
@@ -398,26 +400,61 @@ func (p *Pool) ReconnectBastion(ctx context.Context, name string) (string, error
 	return fmt.Sprintf("connected; %d of %d nodes ready", len(ready), len(affected)), nil
 }
 
-func (p *Pool) probeNodes(ctx context.Context, cfg *config, hosts []string) {
+type nodeProbe struct {
+	host string
+	err  error
+}
+
+func (p *Pool) probeNodes(ctx context.Context, cfg *config, hosts []string) []nodeProbe {
+	// One login attempt per shared bastion for this batch. A failed login is
+	// reported on all dependent nodes instead of repeating the authentication.
+	logins := make(map[string]func() error, len(cfg.Bastions))
+	for name := range cfg.Bastions {
+		logins[name] = sync.OnceValue(func() error {
+			_, _, err := p.getBastion(ctx, name)
+			return err
+		})
+	}
+	results := make([]nodeProbe, len(hosts))
+	probe := func(i int, host string) {
+		req, n, err := p.BeginRequest(ctx, host, false)
+		if err == nil && n.Via != "direct" {
+			name, routeErr := cfg.routeBastion(n)
+			err = routeErr
+			if login := logins[name]; err == nil && login != nil {
+				if loginErr := login(); loginErr != nil {
+					err = fmt.Errorf("跳板机 %s 连接失败: %w", name, loginErr)
+					p.noteNode(req, host, err, probeSuccess{})
+				}
+			}
+		}
+		if err == nil {
+			_, err = p.Probe(req, host)
+		}
+		results[i] = nodeProbe{host: host, err: err}
+	}
 	limit := make(chan struct{}, 8)
 	var group sync.WaitGroup
-	for _, host := range hosts {
+	for i, host := range hosts {
 		if cfg.Nodes[host].Auth == "password" && cfg.Nodes[host].Via != "hop" {
 			continue
 		}
 		group.Go(func() {
-			if take(ctx, limit) == nil {
-				defer func() { <-limit }()
-				_, _ = p.Probe(ctx, host)
+			if err := take(ctx, limit); err != nil {
+				results[i] = nodeProbe{host: host, err: err}
+				return
 			}
+			defer func() { <-limit }()
+			probe(i, host)
 		})
 	}
-	for _, host := range hosts {
+	for i, host := range hosts {
 		if cfg.Nodes[host].Auth == "password" && cfg.Nodes[host].Via != "hop" {
-			_, _ = p.Probe(ctx, host)
+			probe(i, host)
 		}
 	}
 	group.Wait()
+	return results
 }
 
 func (p *Pool) WarmUp(ctx context.Context) {

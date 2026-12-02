@@ -55,7 +55,9 @@ type application struct {
 	status       *walk.Label
 	url          *walk.LineEdit
 	health       *walk.Label
-	actionDetail *walk.Label
+	actionDetail *walk.TextEdit
+	actionResult *walk.Label
+	panelToggle  *walk.PushButton
 	recovery     *walk.Label
 	recover      *walk.PushButton
 	logView      *walk.TextEdit
@@ -63,6 +65,7 @@ type application struct {
 	nodeTable    *walk.TableView
 	activity     *walk.TableView
 	testNode     *walk.PushButton
+	testAll      *walk.PushButton
 	inspect      *walk.PushButton
 	reconnect    *walk.PushButton
 	startAction  *walk.Action
@@ -132,8 +135,8 @@ func (a *application) create() error {
 	return (MainWindow{
 		AssignTo: &a.window,
 		Title:    "Remote MCP",
-		Size:     Size{Width: 934, Height: 632},
-		MinSize:  Size{Width: 754, Height: 486},
+		Size:     Size{Width: 990, Height: 650},
+		MinSize:  Size{Width: 820, Height: 510},
 		Layout:   VBox{},
 		MenuItems: []MenuItem{
 			Menu{Text: "服务", Items: []MenuItem{
@@ -191,20 +194,25 @@ func (a *application) create() error {
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 						PushButton{AssignTo: &a.inspect, Text: "查看节点状态", OnClicked: a.inspectActivity},
 						HSpacer{},
-						PushButton{Text: "节点面板", OnClicked: func() { a.nodePanel.SetVisible(!a.nodePanel.Visible()) }},
+						PushButton{AssignTo: &a.panelToggle, Text: "收起节点状态", OnClicked: func() {
+							a.showNodePanel(!a.nodePanel.Visible())
+						}},
 					}},
 					TextEdit{AssignTo: &a.logView, ReadOnly: true, VScroll: true, MinSize: Size{Height: 145}},
 				}},
-				Composite{AssignTo: &a.nodePanel, Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 320}, Children: []Widget{
-					Label{Text: "节点状态"},
-					TableView{AssignTo: &a.nodeTable, Model: &a.nodeRows, MinSize: Size{Height: 125}, Columns: []TableViewColumn{
-						{Title: "节点", Width: 100}, {Title: "路由", Width: 68}, {Title: "状态", Width: 82}, {Title: "AI 权限", Width: 92},
+				Composite{AssignTo: &a.nodePanel, Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 392}, Children: []Widget{
+					Label{Text: "节点与跳板机状态"},
+					TableView{AssignTo: &a.nodeTable, Model: &a.nodeRows, MinSize: Size{Height: 125}, LastColumnStretched: true, Columns: []TableViewColumn{
+						{Title: "节点 / 跳板机", Width: 124}, {Title: "路由", Width: 70}, {Title: "连接状态", Width: 108, StyleCell: a.styleConnection}, {Title: "AI 权限", Width: 72},
 					}, OnCurrentIndexChanged: a.updateActions},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						PushButton{AssignTo: &a.testNode, Text: "测试连接", OnClicked: func() { a.operateNode(false) }},
-						PushButton{AssignTo: &a.reconnect, Text: "重连节点", OnClicked: func() { a.operateNode(true) }},
+						PushButton{AssignTo: &a.testAll, Text: "测试全部", OnClicked: func() { a.operate("测试全部", a.backend.TestAll) }},
+						PushButton{AssignTo: &a.testNode, Text: "测试选中", OnClicked: func() { a.operateNode(false) }},
+						PushButton{AssignTo: &a.reconnect, Text: "重连选中", OnClicked: func() { a.operateNode(true) }},
 					}},
-					Label{AssignTo: &a.actionDetail},
+					Label{AssignTo: &a.actionResult},
+					TextEdit{AssignTo: &a.actionDetail, ReadOnly: true, VScroll: true,
+						MinSize: Size{Height: 48}, MaxSize: Size{Height: 66}},
 				}},
 			}},
 		},
@@ -426,9 +434,25 @@ func (a *application) render(next Status) {
 	selected := a.selectedNode()
 	currentActivity := a.activity.CurrentIndex()
 	a.data = next
-	nodes := make([][]string, 0, len(next.Nodes))
+	nodes := make([][]string, 0, len(next.Bastions)+len(next.Nodes))
+	for _, bastion := range next.Bastions {
+		status := "未登录"
+		if bastion.Connected {
+			status = "已连接"
+		}
+		nodes = append(nodes, []string{"跳板机 " + bastion.Name, "跳板机", status, "—"})
+	}
 	for _, node := range next.Nodes {
-		nodes = append(nodes, []string{node.Alias, node.Route, node.Connection, node.Access})
+		route := map[string]string{"direct": "直连", "bastion": "隧道", "hop": "经跳板"}[node.Route]
+		access := map[string]string{"full": "读写", "read_only": "只读", "denied": "已拒绝"}[node.Access]
+		nodes = append(nodes, []string{node.Alias, route, connectionText(node), access})
+	}
+	if len(nodes) == 0 {
+		placeholder := "启动服务后显示节点"
+		if next.State == "running" {
+			placeholder = "暂无配置节点"
+		}
+		nodes = append(nodes, []string{placeholder, "", "", ""})
 	}
 	a.nodeRows.set(nodes)
 	if selected != "" {
@@ -449,6 +473,40 @@ func (a *application) render(next Status) {
 		}
 	}
 	a.updateActions()
+}
+
+func connectionText(node Node) string {
+	switch {
+	case node.Access == "denied":
+		return "白名单外"
+	case node.Connection == "connected":
+		return "已连接"
+	case node.Connection == "via-bastion" && !node.ProbeAt.IsZero():
+		return "探测通过"
+	case node.Connection == "via-bastion":
+		return "节点待验证"
+	case node.Connection == "idle":
+		return "尚未连接"
+	case node.Detail == "waiting for password":
+		return "等待密码"
+	case node.Detail == "bastion disconnected":
+		return "跳板机离线"
+	default:
+		return "连接失败"
+	}
+}
+
+func (a *application) styleConnection(style *walk.CellStyle) {
+	row := style.Row()
+	if row < 0 || row >= len(a.nodeRows.items) {
+		return
+	}
+	switch a.nodeRows.items[row][2] {
+	case "已连接", "探测通过":
+		style.TextColor = walk.RGB(22, 114, 53)
+	case "连接失败", "跳板机离线", "未登录":
+		style.TextColor = walk.RGB(173, 41, 47)
+	}
 }
 
 func (a *application) tick() {
@@ -490,7 +548,8 @@ func (a *application) appendLog(lines []string) {
 	if len(a.logLines) > 800 {
 		a.logLines = append([]string(nil), a.logLines[len(a.logLines)-800:]...)
 	}
-	_ = a.logView.SetText(strings.Join(a.logLines, "\r\n") + "\r\n")
+	text := strings.ReplaceAll(strings.Join(a.logLines, "\n")+"\n", "\r\n", "\n")
+	_ = a.logView.SetText(strings.ReplaceAll(text, "\n", "\r\n"))
 }
 
 func (a *application) log(text string) {
@@ -540,20 +599,16 @@ func (a *application) updateActions() {
 			_ = option.action.SetEnabled(option.enabled)
 		}
 	}
-	selected := a.selectedNode()
-	aliasActive := running && selected != "" && !a.nodeBusy
+	nodeIndex := a.nodeTable.CurrentIndex() - len(a.data.Bastions)
+	aliasActive := running && !a.nodeBusy && nodeIndex >= 0 && nodeIndex < len(a.data.Nodes) && a.data.Nodes[nodeIndex].Access != "denied"
 	if a.testNode != nil {
+		a.testAll.SetEnabled(running && len(a.data.Nodes) > 0 && !a.nodeBusy)
 		a.testNode.SetEnabled(aliasActive)
 		a.reconnect.SetEnabled(aliasActive)
 		a.inspect.SetEnabled(a.activity.CurrentIndex() >= 0)
 	}
-	if !a.nodeBusy && a.actionDetail != nil {
-		for _, node := range a.data.Nodes {
-			if node.Alias == selected {
-				_ = a.actionDetail.SetText(node.Detail)
-				break
-			}
-		}
+	if a.actionDetail != nil {
+		a.updateNodeDetail()
 	}
 	if a.recover != nil {
 		down := a.disconnectedBastion()
@@ -607,19 +662,55 @@ func (a *application) recoverBastion() {
 }
 
 func (a *application) selectedNode() string {
-	i := a.nodeTable.CurrentIndex()
-	if i >= 0 && i < len(a.nodeRows.items) {
-		return a.nodeRows.items[i][0]
+	i := a.nodeTable.CurrentIndex() - len(a.data.Bastions)
+	if i >= 0 && i < len(a.data.Nodes) {
+		return a.data.Nodes[i].Alias
 	}
 	return ""
 }
 
 func (a *application) selectNode(alias string) {
-	for i, row := range a.nodeRows.items {
-		if row[0] == alias {
-			_ = a.nodeTable.SetCurrentIndex(i)
+	for i, node := range a.data.Nodes {
+		if node.Alias == alias {
+			_ = a.nodeTable.SetCurrentIndex(len(a.data.Bastions) + i)
 			break
 		}
+	}
+}
+
+func (a *application) showNodePanel(visible bool) {
+	a.nodePanel.SetVisible(visible)
+	if visible {
+		_ = a.panelToggle.SetText("收起节点状态")
+	} else {
+		_ = a.panelToggle.SetText("展开节点状态")
+	}
+}
+
+func (a *application) updateNodeDetail() {
+	i := a.nodeTable.CurrentIndex()
+	detail := ""
+	if i >= 0 && i < len(a.data.Bastions) {
+		b := a.data.Bastions[i]
+		detail = "跳板机 " + b.Name
+		if b.Detail != "" && b.Detail != "connected" && b.Detail != "offline" {
+			detail += " · " + b.Detail
+		}
+	} else if i -= len(a.data.Bastions); i >= 0 && i < len(a.data.Nodes) {
+		n := a.data.Nodes[i]
+		detail = n.Alias + " · " + connectionText(n)
+		if n.Bastion != "" {
+			detail += " · 跳板机 " + n.Bastion
+		}
+		if n.Detail != "" && n.Detail != "bastion connected" && n.Detail != "bastion disconnected" && n.Access != "denied" {
+			detail += "\r\n" + n.Detail
+		}
+		if !n.ProbeAt.IsZero() && (n.Connection == "connected" || n.Connection == "via-bastion") {
+			detail += fmt.Sprintf("\r\n上次通过 %s · %.1fs", n.ProbeAt.Format("15:04:05"), n.ProbeTook.Seconds())
+		}
+	}
+	if a.actionDetail.Text() != detail {
+		_ = a.actionDetail.SetText(detail)
 	}
 }
 
@@ -629,7 +720,7 @@ func (a *application) inspectActivity() {
 		return
 	}
 	action := a.data.Activity[i]
-	a.nodePanel.SetVisible(true)
+	a.showNodePanel(true)
 	a.selectNode(action.Alias)
 	if action.Detail != "" {
 		_ = a.actionDetail.SetText(action.Detail)
@@ -655,7 +746,7 @@ func (a *application) operate(label string, fn func(context.Context) (string, er
 		return
 	}
 	a.nodeBusy = true
-	_ = a.actionDetail.SetText(label + "…")
+	_ = a.actionResult.SetText(label + "…")
 	a.updateActions()
 	go func() {
 		message, err := fn(a.ctx)
@@ -667,7 +758,8 @@ func (a *application) operate(label string, fn func(context.Context) (string, er
 			}
 			text := label + ": " + message
 			a.log(text)
-			_ = a.actionDetail.SetText(text)
+			summary, _, _ := strings.Cut(text, "\n")
+			_ = a.actionResult.SetText(summary)
 		})
 	}()
 }

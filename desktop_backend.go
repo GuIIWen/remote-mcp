@@ -115,7 +115,10 @@ func (b *desktopBackend) Status() desktop.Status {
 		if row.Kind == "bastion" {
 			status.Bastions = append(status.Bastions, desktop.Bastion{Name: row.Alias, Connected: row.State == "connected", Detail: row.Detail})
 		} else {
-			status.Nodes = append(status.Nodes, desktop.Node{Alias: row.Alias, Route: row.Via, Bastion: row.Bastion, Connection: row.State, Access: row.Access, Detail: row.Detail})
+			status.Nodes = append(status.Nodes, desktop.Node{
+				Alias: row.Alias, Route: row.Via, Bastion: row.Bastion, Connection: row.State,
+				Access: row.Access, Detail: row.Detail, ProbeAt: row.Probe.at, ProbeTook: row.Probe.elapsed,
+			})
 		}
 	}
 	for i := range status.Bastions {
@@ -156,12 +159,33 @@ func (b *desktopBackend) ReconnectBastion(ctx context.Context, name string) (str
 }
 
 func (b *desktopBackend) ReconnectAll(ctx context.Context) (string, error) {
+	return b.testAll(ctx, true)
+}
+
+func (b *desktopBackend) TestAll(ctx context.Context) (string, error) {
+	return b.testAll(ctx, false)
+}
+
+func (b *desktopBackend) testAll(ctx context.Context, reconnect bool) (string, error) {
 	service := b.current()
 	if service == nil {
 		return "", errors.New("请先启动 MCP 服务")
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(service.ctx, cancel)
+	defer stop()
 	pool := service.tools.pool
-	pool.Reset()
+	if reconnect {
+		// Retry failed logins while keeping working SSH sessions available.
+		pool.mu.Lock()
+		for key := range pool.refusals {
+			delete(pool.passwords, key)
+		}
+		clear(pool.refusals)
+		clear(pool.cooldown)
+		pool.mu.Unlock()
+	}
 	cfg := pool.Snapshot()
 	aliases := make([]string, 0, len(cfg.Nodes))
 	for alias := range cfg.Nodes {
@@ -170,19 +194,19 @@ func (b *desktopBackend) ReconnectAll(ctx context.Context) (string, error) {
 		}
 	}
 	slices.Sort(aliases)
+	results := pool.probeNodes(ctx, cfg, aliases)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	var failures []string
-	for _, alias := range aliases {
-		if ctx.Err() != nil {
-			return "", ctx.Err()
-		}
-		if _, err := pool.Reconnect(ctx, alias); err != nil {
-			failures = append(failures, alias+": "+err.Error())
+	for _, result := range results {
+		if result.err != nil {
+			failures = append(failures, result.host+": "+result.err.Error())
 		}
 	}
-	if len(failures) > 0 {
-		return strings.Join(failures, "\n"), nil
-	}
-	return fmt.Sprintf("已重连 %d 个节点", len(aliases)), nil
+	summary := fmt.Sprintf("共 %d 个节点 · 通过 %d · 失败 %d · 白名单外 %d",
+		len(cfg.Nodes), len(results)-len(failures), len(failures), len(cfg.Nodes)-len(results))
+	return strings.Join(append([]string{summary}, failures...), "\n"), nil
 }
 
 func (b *desktopBackend) LoadConfig() (string, error) {

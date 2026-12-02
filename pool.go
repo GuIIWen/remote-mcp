@@ -32,6 +32,12 @@ type ReloadResult struct {
 
 type NodeStatus struct {
 	Alias, Kind, Via, Bastion, Access, State, LastError, Detail string
+	Probe                                                       probeSuccess
+}
+
+type probeSuccess struct {
+	at      time.Time
+	elapsed time.Duration
 }
 
 type requestContextKey struct{}
@@ -64,6 +70,7 @@ type Pool struct {
 	revisions       map[string]uint64
 	epoch           uint64
 	errors          map[string]string
+	probes          map[string]probeSuccess
 	bastionErrors   map[string]string
 	passwords       map[string]string
 	refusals        map[string]error
@@ -76,7 +83,7 @@ func newPool(cfg *config, prompt PromptFunc) *Pool {
 	return &Pool{
 		cfg: copyConfig(cfg), prompt: prompt,
 		nodes: make(map[string]*poolSlot), bastions: make(map[string]*poolSlot),
-		revisions: make(map[string]uint64), errors: make(map[string]string),
+		revisions: make(map[string]uint64), errors: make(map[string]string), probes: make(map[string]probeSuccess),
 		bastionErrors: make(map[string]string), passwords: make(map[string]string),
 		refusals: make(map[string]error), cooldown: make(map[string]time.Time),
 		promptSlot: make(chan struct{}, 1),
@@ -168,6 +175,7 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 		if !exists || nextNode != oldNode || old.allowed(host) != merged.allowed(host) {
 			p.revisions[host]++
 			delete(p.errors, host)
+			delete(p.probes, host)
 			delete(p.refusals, nodeAuthKey(host))
 		}
 		// Access-only changes invalidate queued requests without interrupting
@@ -353,7 +361,7 @@ func (p *Pool) transport(ctx context.Context, host string, n node) (*poolLink, *
 		knownHosts: n.KnownHosts, timeout: wait, parent: via,
 	})
 	if err != nil {
-		p.noteNode(ctx, host, err)
+		p.noteNode(ctx, host, err, probeSuccess{})
 		return nil, slot, err
 	}
 	p.mu.Lock()
@@ -414,6 +422,14 @@ func (p *Pool) getBastion(ctx context.Context, name string) (*poolLink, *poolSlo
 	} else {
 		slot.link = link
 		delete(p.bastionErrors, name)
+		for host := range p.probes {
+			n := p.cfg.Nodes[host]
+			if n.Via != "direct" {
+				if route, _ := p.cfg.routeBastion(n); route == name {
+					delete(p.probes, host)
+				}
+			}
+		}
 	}
 	p.mu.Unlock()
 	if link != nil && b.KeepaliveInterval > 0 {
@@ -454,7 +470,7 @@ func keepAlive(link *poolLink, interval time.Duration, count int) {
 	}
 }
 
-func (p *Pool) noteNode(ctx context.Context, host string, operationErr error) {
+func (p *Pool) noteNode(ctx context.Context, host string, operationErr error, probe probeSuccess) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, err := p.checkLocked(ctx, host, false); err != nil {
@@ -462,8 +478,12 @@ func (p *Pool) noteNode(ctx context.Context, host string, operationErr error) {
 	}
 	if operationErr != nil {
 		p.errors[host] = operationErr.Error()
+		delete(p.probes, host)
 	} else {
 		delete(p.errors, host)
+		if !probe.at.IsZero() {
+			p.probes[host] = probe
+		}
 	}
 }
 
@@ -480,6 +500,7 @@ func (p *Pool) Reset() {
 	clear(p.nodes)
 	clear(p.bastions)
 	clear(p.errors)
+	clear(p.probes)
 	clear(p.bastionErrors)
 	clear(p.refusals)
 	clear(p.cooldown)
@@ -508,6 +529,7 @@ func (p *Pool) Status() []NodeStatus {
 	for _, host := range slices.Sorted(maps.Keys(p.cfg.Nodes)) {
 		n := p.cfg.Nodes[host]
 		row := NodeStatus{Alias: host, Kind: "node", Via: n.Via, Access: n.Access, State: "idle", LastError: p.errors[host]}
+		row.Probe = p.probes[host]
 		if n.Via != "direct" {
 			row.Bastion, _ = p.cfg.routeBastion(n)
 		}

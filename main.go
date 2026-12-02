@@ -40,6 +40,7 @@ type runningService struct {
 	tools   *toolService
 	catalog *skillsCatalog
 	url     string
+	ctx     context.Context
 	cancel  context.CancelFunc
 	done    chan struct{}
 	err     error
@@ -108,7 +109,7 @@ func startService(parent context.Context, configFile, listen string, timeout tim
 		go pool.WarmUp(ctx)
 	}
 	catalog := skillsFor(cfg.ConfigPath, func() SkillsConfig { return pool.Snapshot().Skills })
-	svc := &runningService{tools: tools, catalog: catalog, url: "http://" + listener.Addr().String() + "/mcp", cancel: cancel, done: make(chan struct{})}
+	svc := &runningService{tools: tools, catalog: catalog, url: "http://" + listener.Addr().String() + "/mcp", ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	server := &http.Server{
 		Handler:           serviceHandler(tools, catalog, listener.Addr().String()),
 		ReadHeaderTimeout: 5 * time.Second,

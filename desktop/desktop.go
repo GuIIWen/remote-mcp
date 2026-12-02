@@ -19,6 +19,8 @@ type Node struct {
 	Connection string
 	Access     string
 	Detail     string
+	ProbeAt    time.Time
+	ProbeTook  time.Duration
 }
 
 type Bastion struct {
@@ -60,6 +62,7 @@ type Backend interface {
 	Stop() error
 	Status() Status
 	TestNode(context.Context, string) (string, error)
+	TestAll(context.Context) (string, error)
 	ReconnectNode(context.Context, string) (string, error)
 	ReconnectBastion(context.Context, string) (string, error)
 	ReconnectAll(context.Context) (string, error)

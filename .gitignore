@@ -1,31 +1,13 @@
-# Configuration with credentials
+# Local configuration and credentials
 config.toml
 config.toml.bak
-nodes.yaml
+/fixture_ed25519
+/fixture_known_hosts
 
-# Local server-managed skills (added/imported via UI)
-skills/
-
-# Local scratch files
-.tmp_claude/
-
-# Audit logs
-audit.jsonl
+# Local build output and logs
+/*.exe
+/go-mvp
 *.log
-
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-.venv/
-venv/
-*.egg-info/
-
-# Temporary files
-*.mcp.tmp
-*.swp
-*.swo
-*~
 
 # IDE
 .vscode/

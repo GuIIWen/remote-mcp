@@ -61,6 +61,19 @@ func TestUpdateConfigPortPreservesCommentsAndCreatesBackup(t *testing.T) {
 	if err != nil || parsed2.Daemon.Port != 8888 {
 		t.Fatalf("expected port 8888, got %+v err=%v", parsed2, err)
 	}
+
+	// Config with Windows UTF-8 BOM must also parse and update cleanly.
+	bomCfg := filepath.Join(dir, "bom.toml")
+	if err := os.WriteFile(bomCfg, append([]byte{0xEF, 0xBB, 0xBF}, []byte("[daemon]\nport = 8765\n[hosts]\nallowed = []\n")...), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigPort(bomCfg, 8899); err != nil {
+		t.Fatalf("updateConfigPort with UTF-8 BOM: %v", err)
+	}
+	parsed3, err := loadConfig(bomCfg)
+	if err != nil || parsed3.Daemon.Port != 8899 {
+		t.Fatalf("expected BOM port 8899, got %+v err=%v", parsed3, err)
+	}
 }
 
 func TestInstallMCPClientsFreshAndInPlacePreservesExisting(t *testing.T) {

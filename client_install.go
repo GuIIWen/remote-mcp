@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 const mcpServerName = "remote-linux"
 
 func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchHeaders ...string) string {
+	raw = strings.TrimPrefix(raw, "\ufeff")
 	headers := append([]string{sectionHeader}, matchHeaders...)
 	matchesHeader := func(trimmed string) bool {
 		for _, h := range headers {
@@ -202,8 +204,9 @@ func installJSONMCPClient(path, mcpURL string, includeHTTPType bool) (string, er
 	doc := map[string]any{}
 	raw, err := os.ReadFile(path)
 	if err == nil {
-		if strings.TrimSpace(string(raw)) != "" {
-			if err := json.Unmarshal(raw, &doc); err != nil {
+		trimmed := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
+		if strings.TrimSpace(string(trimmed)) != "" {
+			if err := json.Unmarshal(trimmed, &doc); err != nil {
 				return "", fmt.Errorf("解析现有 JSON 配置失败 (%s): %w", path, err)
 			}
 		}

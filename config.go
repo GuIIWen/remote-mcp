@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"maps"
@@ -110,6 +111,7 @@ func loadConfig(filename string) (*config, error) {
 }
 
 func parseConfig(filename string, raw []byte) (*config, error) {
+	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	cfg := &config{ConfigPath: filename}
 	cfg.Daemon = daemonConfig{Port: 8765, ConnectTimeout: 20, HeartbeatInterval: 60}
 	cfg.Skills.TTLMS = 300000

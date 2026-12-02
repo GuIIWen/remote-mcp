@@ -43,7 +43,7 @@ go run -mod=readonly . -config 'D:\work\note\remote-mcp\config.toml' -listen 127
 | `reset_connections` | 关闭缓存的 SSH 连接 |
 | `reload_config` | 热更节点、白名单和 Skills 设置，应用跳板及 daemon 设置需要重启 |
 
-省略 `hosts.allowed` 时允许访问已配置的节点，显式 `[]` 拒绝全部。白名单按 Python `fnmatch` 模式匹配别名，`read_only` 节点仅开放读取和搜索。连接复用涵盖直连、隧道和共用跳板。`hop` 通过跳板已有的 SSH 配置访问目标，也可进入配置中指定的 Docker 容器。
+白名单 `hosts.allowed` 按 Python `fnmatch` 模式匹配节点别名：**留空或省略（`[]`）表示全部拒绝，`["*"]` 表示全部放行**。`read_only` 节点仅开放读取和搜索。连接复用涵盖直连、隧道和共用跳板。`hop` 通过跳板已有的 SSH 配置访问目标，也可进入配置中指定的 Docker 容器。
 
 沿用 TOML 的 `known_hosts` 行为。配置路径时严格核对主机密钥，省略时沿用 Python 服务的兼容行为。相对本机文件路径按配置文件所在目录解析。Go 的 HTTP 请求上限为 32 MiB，读取上限为每次 2,000 行。
 

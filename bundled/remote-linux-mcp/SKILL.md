@@ -62,7 +62,7 @@ go run -mod=readonly . -config config.toml -listen 127.0.0.1:8765
 | `[daemon] connect_timeout` | 目标机建连与通道打开超时（秒，默认 `20`） |
 | `[daemon] heartbeat_interval` | 跳板机应用层心跳间隔（秒，默认 `60`，`0` 关闭）；只复用现有连接，不触发弹窗 |
 | `[bastion]` 或 `[bastion.<名>]` | 支持单跳板机或多跳板机：`host`、`port`（默认 `22`）、`user`、`auth`（`key`/`password`）、`key`、`password`、`known_hosts`、`keepalive_interval`（默认 `15`）、`keepalive_count_max`（默认 `8`） |
-| `[hosts] allowed` | `fnmatch` 白名单；**省略**该字段表示允许所有已配置节点，显式 `[]` 表示拒绝全部 |
+| `[hosts] allowed` | `fnmatch` 节点白名单：留空或省略（`[]`）表示**全部拒绝**，`["*"]` 表示**全部放行** |
 | `[host.<别名>] via` | `"bastion"`（默认）、`"hop"` 或 `"direct"`；节点别名不能以 `-` 开头 |
 | `bastion` | 多跳板机时 `bastion`/`hop` 节点必须指定所属跳板机名称 |
 | `access` | `"full"`（默认，允许 `exec`/`write_file`/`edit_file`）或 `"read_only"`（仅允许读文件、搜索） |

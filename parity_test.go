@@ -212,6 +212,7 @@ func TestFullToolsUseConfiguredRoutesAndPreserveResults(t *testing.T) {
 	_, jumpPort, _ := net.SplitHostPort(jump.listener.Addr().String())
 	cfgFile := filepath.Join(t.TempDir(), "routes.toml")
 	cfgText := fmt.Sprintf(""+
+		"[hosts]\nallowed = [\"*\"]\n"+
 		"[bastion]\nhost=%q\nport=%s\nuser='fixture'\nkey=%q\nknown_hosts=%q\n"+
 		"[host.direct]\nvia='direct'\naddress=%q\nport=%s\nuser='fixture'\nkey=%q\nknown_hosts=%q\n"+
 		"[host.tunnel]\nvia='bastion'\naddress=%q\nport=%s\nuser='fixture'\nkey=%q\nknown_hosts=%q\n"+
@@ -275,7 +276,7 @@ func TestFullToolsUseConfiguredRoutesAndPreserveResults(t *testing.T) {
 		t.Fatalf("jump connection was not shared, accepted=%d", jump.accepted.Load())
 	}
 
-	if err := os.WriteFile(cfgFile, []byte(cfgText+"\n[hosts]\nallowed = []\n"), 0600); err != nil {
+	if err := os.WriteFile(cfgFile, []byte(strings.Replace(cfgText, `allowed = ["*"]`, `allowed = []`, 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if value, bad = callTool(t, httpServer, "reload_config", nil); bad || !strings.Contains(value, "allowed: changed") {
@@ -291,6 +292,7 @@ func TestFullToolsUseConfiguredRoutesAndPreserveResults(t *testing.T) {
 
 func TestConfigReloadFencesAnAdmittedRequest(t *testing.T) {
 	cfg := &config{Nodes: map[string]node{"fixture": {Via: "direct", Access: "full", Address: "127.0.0.1", User: "fixture", Auth: "key", Port: 22}}}
+	cfg.Hosts.Allowed = []string{"*"}
 	pool := newPool(cfg, nil)
 	ctx, _, err := pool.BeginRequest(context.Background(), "fixture", true)
 	if err != nil {
@@ -362,6 +364,7 @@ func TestStalledSSHChannelOpenTimesOutAndRecovers(t *testing.T) {
 			Auth: "key", Key: f.key, KnownHosts: f.trust,
 		}},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	pool := newPool(cfg, nil)
 	defer pool.Reset()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -383,7 +386,7 @@ func TestStalledSSHChannelOpenTimesOutAndRecovers(t *testing.T) {
 
 func TestMCPAtomicWriteAndEditThroughSFTP(t *testing.T) {
 	address, key, trusted, _, _ := startSSH(t)
-	s := startHTTP(t, writeConfig(t, address, key, trusted, ""), 5*time.Second)
+	s := startHTTP(t, writeConfig(t, address, key, trusted, `allowed = ["*"]`), 5*time.Second)
 	content := "first\nshared\nshared\n"
 	args := map[string]any{"host": "lab-1", "path": "note.txt", "content": content}
 	if value, bad := callTool(t, s, "write_file", args); bad || value != "ok: wrote 20 bytes to note.txt" {

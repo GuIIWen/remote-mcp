@@ -32,8 +32,7 @@ type configurationEditor struct {
 	daemonNoBastion *walk.Label
 
 	// Hosts allowlist controls
-	hostsUnrestricted *walk.CheckBox
-	hostsAllowedText  *walk.TextEdit
+	hostsAllowedText *walk.TextEdit
 
 	// Skills controls
 	skillsEnabled    *walk.CheckBox
@@ -244,17 +243,18 @@ func (e *configurationEditor) build() error {
 							}},
 							// 2. Hosts allowlist panel
 							Composite{AssignTo: &e.hostsPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
-								Label{Text: "每行填写一个允许访问的节点名或 fnmatch 通配符（如 lab*）。启用白名单时留空表示拒绝访问所有节点。"},
-								CheckBox{
-									AssignTo: &e.hostsUnrestricted,
-									Text:     "不限节点（关闭白名单）",
-									OnCheckedChanged: func() {
-										if e.hostsAllowedText != nil && e.hostsUnrestricted != nil {
-											e.hostsAllowedText.SetEnabled(!e.hostsUnrestricted.Checked())
-										}
+								Label{Text: "每行填写一个允许访问的节点名或 fnmatch 通配符（如 lab*）。留空表示全部拒绝，填写 * 表示全部放行。"},
+								Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+									PushButton{Text: "全部放行 (*)", OnClicked: func() {
+										_ = e.hostsAllowedText.SetText("*")
 										e.markDirty()
-									},
-								},
+									}},
+									PushButton{Text: "清空（全部拒绝）", OnClicked: func() {
+										_ = e.hostsAllowedText.SetText("")
+										e.markDirty()
+									}},
+									HSpacer{},
+								}},
 								TextEdit{
 									AssignTo:      &e.hostsAllowedText,
 									VScroll:       true,
@@ -436,10 +436,7 @@ func (e *configurationEditor) showEntry(entry configEntry) {
 
 	case "hosts":
 		_ = e.sectionTitle.SetText("白名单 [hosts]")
-		unrestricted, lines := e.draft.allowedState()
-		e.hostsUnrestricted.SetChecked(unrestricted)
-		_ = e.hostsAllowedText.SetText(toCRLF(lines))
-		e.hostsAllowedText.SetEnabled(!unrestricted)
+		_ = e.hostsAllowedText.SetText(toCRLF(e.draft.allowedLines()))
 
 	case "skills":
 		_ = e.sectionTitle.SetText("Skills [skills]")
@@ -578,7 +575,7 @@ func (e *configurationEditor) commitActive() bool {
 		}
 
 	case "hosts":
-		e.draft.setAllowedState(e.hostsUnrestricted.Checked(), e.hostsAllowedText.Text())
+		e.draft.setAllowedLines(e.hostsAllowedText.Text())
 
 	case "skills":
 		data["enabled"] = e.skillsEnabled.Checked()

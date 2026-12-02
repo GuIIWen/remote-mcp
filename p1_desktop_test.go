@@ -125,6 +125,7 @@ func TestDesktopBackendStatusPopulatesConnectedAtAndUnknownResultWarning(t *test
 			"node-a": {Via: "direct", Access: "full", Address: host, Port: port, User: "fixture", Auth: "key", Key: direct.key, KnownHosts: direct.trust},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	pool := newPool(cfg, nil)
 	defer pool.Reset()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

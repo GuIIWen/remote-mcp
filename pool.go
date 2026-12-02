@@ -755,17 +755,13 @@ func (p *Pool) ListHosts() string {
 	if len(lines) == 0 {
 		lines = append(lines, "bastion: (not configured)")
 	}
-	heading := "(unrestricted)"
-	if cfg.Hosts.Allowed != nil {
-		if len(cfg.Hosts.Allowed) == 0 {
-			heading = "[]"
-		} else {
-			patterns := make([]string, 0, len(cfg.Hosts.Allowed))
-			for _, pattern := range cfg.Hosts.Allowed {
-				patterns = append(patterns, "'"+strings.ReplaceAll(pattern, "'", "\\'")+"'")
-			}
-			heading = "[" + strings.Join(patterns, ", ") + "]"
+	heading := "[]"
+	if len(cfg.Hosts.Allowed) > 0 {
+		patterns := make([]string, 0, len(cfg.Hosts.Allowed))
+		for _, pattern := range cfg.Hosts.Allowed {
+			patterns = append(patterns, "'"+strings.ReplaceAll(pattern, "'", "\\'")+"'")
 		}
+		heading = "[" + strings.Join(patterns, ", ") + "]"
 	}
 	lines = append(lines, "allowed: "+heading, "configured hosts:")
 	if len(cfg.Nodes) == 0 {

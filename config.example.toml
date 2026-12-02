@@ -1,4 +1,5 @@
 # Example for a test SSH provider that listens on IPv4 loopback.
+# Allowlist supports fnmatch globs: empty/omitted ([]) denies all hosts, ["*"] allows all configured hosts.
 [hosts]
 allowed = ["fixture"]
 

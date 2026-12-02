@@ -54,6 +54,7 @@ func TestAuthCancelInKeyboardInteractiveDoesNotDoublePrompt(t *testing.T) {
 			"pw-node": {Via: "direct", Access: "full", Address: host, Port: port, User: "fixture", Auth: "password", KnownHosts: fixture.trust},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	var prompts atomic.Int32
 	var mu sync.Mutex
 	var logs []string
@@ -119,6 +120,7 @@ func TestAuthInfraErrorDoesNotSetCooldownAndReturnsActualError(t *testing.T) {
 			"pw-node": {Via: "direct", Access: "full", Address: host, Port: port, User: "fixture", Auth: "password", KnownHosts: fixture.trust},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	infraErr := errors.New("authentication requires an interactive terminal")
 	var failFirst atomic.Bool
 	failFirst.Store(true)
@@ -171,6 +173,7 @@ func TestInteractivePasswordToleranceAndConfiguredPasswordImmediateRefusal(t *te
 			"configured":  {Via: "direct", Access: "full", Address: host, Port: port, User: "fixture", Auth: "password", Password: "wrong-config-pw", KnownHosts: fixture.trust},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 
 	answers := []string{"typo-1", "typo-2", "typo-3", "good-pw"}
 	var idx atomic.Int32
@@ -337,6 +340,7 @@ func TestTargetKeepAliveAndKeepaliveForDefaults(t *testing.T) {
 			"direct-ka": {Via: "direct", Access: "full", Address: host, Port: port, User: "fixture", Auth: "key", Key: keyFile, KnownHosts: trust},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	pool := newPool(cfg, nil)
 	defer pool.Reset()
 
@@ -368,6 +372,7 @@ func TestKeepAliveExitsCleanlyOnSendRequestError(t *testing.T) {
 			"ka-err": {Via: "direct", Access: "full", Address: host, Port: port, User: "fixture", Auth: "key", Key: f.key, KnownHosts: f.trust},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	pool := newPool(cfg, nil)
 	defer pool.Reset()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -393,7 +398,7 @@ func TestKeepAliveExitsCleanlyOnSendRequestError(t *testing.T) {
 func TestIdleLivenessProbeAndSFTPUpdatesLastUsed(t *testing.T) {
 	// Part 1: Verify SFTP updates link.lastUsed.
 	address, key, trusted, _, _ := startSSH(t)
-	cfg := writeConfig(t, address, key, trusted, "")
+	cfg := writeConfig(t, address, key, trusted, `allowed = ["*"]`)
 	pool := newPool(cfg, nil)
 	defer pool.Reset()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -483,6 +488,7 @@ func TestIdleLivenessProbeAndSFTPUpdatesLastUsed(t *testing.T) {
 			"idle-node": {Via: "direct", Access: "full", Address: host, Port: port, User: "fixture", Auth: "key", Key: keyFile, KnownHosts: trust},
 		},
 	}
+	probeCfg.Hosts.Allowed = []string{"*"}
 	probePool := newPool(probeCfg, nil)
 	probePool.idleProbeAfter = 20 * time.Millisecond
 	probePool.idleProbeWait = 120 * time.Millisecond
@@ -591,6 +597,7 @@ func TestReadFileAllowsLargeOffsetAndFallsBackToShellAbove1MiB(t *testing.T) {
 			"hop-node": {Via: "hop", Access: "read_only", Node: "target"},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	svc := &toolService{pool: newPool(cfg, nil), timeout: 5 * time.Second}
 	defer svc.pool.Reset()
 
@@ -703,6 +710,7 @@ func TestReadFileAllowsLargeOffsetAndFallsBackToShellAbove1MiB(t *testing.T) {
 			"big-direct": {Via: "direct", Access: "read_only", Address: dHost, Port: dPort, User: "fixture", Auth: "key", Key: keyFile, KnownHosts: trust},
 		},
 	}
+	directCfg.Hosts.Allowed = []string{"*"}
 	directSvc := &toolService{pool: newPool(directCfg, nil), timeout: 5 * time.Second}
 	defer directSvc.pool.Reset()
 
@@ -739,6 +747,7 @@ func TestHopWriteCommandIsBusyBoxCompatible(t *testing.T) {
 			"alpine-hop": {Via: "hop", Access: "full", Node: "alpine"},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	svc := &toolService{pool: newPool(cfg, nil), timeout: 5 * time.Second}
 	defer svc.pool.Reset()
 
@@ -773,6 +782,7 @@ func TestPoolObservabilityLogsConnectAndDropHint(t *testing.T) {
 			"obs-node": {Via: "direct", Access: "full", Address: host, Port: port, User: "fixture", Auth: "key", Key: fixture.key, KnownHosts: fixture.trust},
 		},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	var mu sync.Mutex
 	var logs []string
 	doneDrop := make(chan struct{}, 1)
@@ -849,7 +859,7 @@ func TestEditFileSFTPCapsFileSize(t *testing.T) {
 	t.Cleanup(func() { maxEditFileBytes = prev })
 
 	address, key, trusted, _, _ := startSSH(t)
-	cfg := writeConfig(t, address, key, trusted, "")
+	cfg := writeConfig(t, address, key, trusted, `allowed = ["*"]`)
 	svc := &toolService{pool: newPool(cfg, nil), timeout: 5 * time.Second}
 	defer svc.pool.Reset()
 

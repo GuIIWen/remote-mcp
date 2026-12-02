@@ -58,28 +58,30 @@ func TestConfigDraftStructuredFormHelpers(t *testing.T) {
 		t.Fatalf("entryLabel = %q", label)
 	}
 
-	// Unrestricted by default when [hosts].allowed is absent.
-	unrestricted, lines := draft.allowedState()
-	if !unrestricted || lines != "" {
-		t.Fatalf("default allowedState = %v, %q", unrestricted, lines)
+	// Empty by default when [hosts].allowed is absent (deny all).
+	if lines := draft.allowedLines(); lines != "" {
+		t.Fatalf("default allowedLines = %q", lines)
 	}
-	// Restricted with patterns.
-	draft.setAllowedState(false, " lab* \r\n\r\n dev-1 \n")
-	unrestricted, lines = draft.allowedState()
-	if unrestricted || lines != "lab*\ndev-1" {
-		t.Fatalf("restricted allowedState = %v, %q", unrestricted, lines)
+	// Specific patterns.
+	draft.setAllowedLines(" lab* \r\n\r\n dev-1 \n")
+	if lines := draft.allowedLines(); lines != "lab*\ndev-1" {
+		t.Fatalf("restricted allowedLines = %q", lines)
 	}
-	// Restricted empty list -> allowed = [] (deny all).
-	draft.setAllowedState(false, "   \r\n")
-	unrestricted, lines = draft.allowedState()
-	if unrestricted || lines != "" {
-		t.Fatalf("empty restricted allowedState = %v, %q", unrestricted, lines)
+	// Empty list -> allowed = [] (deny all).
+	draft.setAllowedLines("   \r\n")
+	if lines := draft.allowedLines(); lines != "" {
+		t.Fatalf("empty allowedLines = %q", lines)
 	}
-	// Switch back to unrestricted.
-	draft.setAllowedState(true, "ignored")
-	unrestricted, _ = draft.allowedState()
-	if !unrestricted {
-		t.Fatal("expected unrestricted after setAllowedState(true, ...)")
+	// Wildcard "*" -> allow all; adding a new node does not redundantly append to ["*"].
+	draft.setAllowedLines("*")
+	if lines := draft.allowedLines(); lines != "*" {
+		t.Fatalf("wildcard allowedLines = %q", lines)
+	}
+	if err := draft.add(configEntry{section: "host", name: "extra-node"}, configEntry{}); err != nil {
+		t.Fatal(err)
+	}
+	if lines := draft.allowedLines(); lines != "*" {
+		t.Fatalf("adding node should preserve wildcard allowlist, got %q", lines)
 	}
 
 	// skills.dirs & bool defaults.

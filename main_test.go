@@ -97,13 +97,18 @@ func TestMCPReadThroughSSHAndSFTP(t *testing.T) {
 	if !failed || !strings.Contains(got, "not in the allowed list") {
 		t.Fatalf("empty allowlist got %q error=%v", got, failed)
 	}
+	omitted := startHTTP(t, writeConfig(t, address, key, trusted, ""), 5*time.Second)
+	got, failed = callTool(t, omitted, "read_file", args)
+	if !failed || !strings.Contains(got, "not in the allowed list") {
+		t.Fatalf("omitted allowlist got %q error=%v", got, failed)
+	}
 	if accepted.Load() != before {
 		t.Fatal("denied calls reached the SSH listener")
 	}
 
 	wrong := filepath.Join(t.TempDir(), "wrong_known_hosts")
 	fixtureFile(t, wrong, []byte(knownhosts.Line([]string{knownhosts.Normalize(address)}, newSigner(t).PublicKey())+"\n"))
-	untrusted := startHTTP(t, writeConfig(t, address, key, wrong, ""), 5*time.Second)
+	untrusted := startHTTP(t, writeConfig(t, address, key, wrong, `allowed = ["*"]`), 5*time.Second)
 	got, failed = callTool(t, untrusted, "read_file", args)
 	if !failed || !strings.Contains(got, "host key is not trusted") || strings.Contains(got, hostKey) {
 		t.Fatalf("untrusted SSH server got %q error=%v", got, failed)
@@ -116,7 +121,7 @@ func TestSSHDeadlineClosesTransport(t *testing.T) {
 	knownHosts := filepath.Join(t.TempDir(), "known_hosts")
 	line := knownhosts.Line([]string{knownhosts.Normalize(listener.Addr().String())}, newSigner(t).PublicKey())
 	fixtureFile(t, knownHosts, []byte(line+"\n"))
-	cfg := writeConfig(t, listener.Addr().String(), clientKey, knownHosts, "")
+	cfg := writeConfig(t, listener.Addr().String(), clientKey, knownHosts, `allowed = ["*"]`)
 	httpServer := startHTTP(t, cfg, 100*time.Millisecond)
 	closed := make(chan error, 1)
 	go func() {
@@ -179,6 +184,31 @@ func TestConfigurationUsesPythonFnmatchSemantics(t *testing.T) {
 	}
 	if cfg.allowed("lab-a") || !cfg.allowed("lab-b") {
 		t.Fatal("Python-style allowlist negation did not match")
+	}
+
+	// Empty or omitted allowed denies all; ["*"] allows all.
+	for _, raw := range []string{"", "[hosts]\n", "[hosts]\nallowed = []\n"} {
+		f := filepath.Join(t.TempDir(), "deny.toml")
+		fixtureFile(t, f, []byte(raw))
+		c, err := loadConfig(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.allowed("any-host") {
+			t.Fatalf("expected deny-all for %q", raw)
+		}
+		if !strings.Contains(c.listHosts(), "allowed: []") {
+			t.Fatalf("expected allowed: [] in listHosts for %q, got:\n%s", raw, c.listHosts())
+		}
+	}
+	starFile := filepath.Join(t.TempDir(), "star.toml")
+	fixtureFile(t, starFile, []byte("[hosts]\nallowed = [\"*\"]\n"))
+	starCfg, err := loadConfig(starFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !starCfg.allowed("any-host") || !starCfg.allowed("dev-01") {
+		t.Fatal("expected allowed = [\"*\"] to allow all hosts")
 	}
 }
 

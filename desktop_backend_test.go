@@ -113,6 +113,7 @@ func TestDesktopBatchSharesFailedBastionAuthentication(t *testing.T) {
 			Host: host, Port: uint16(n), User: "fixture", Auth: "password", Password: "fixture-secret", KnownHosts: jump.trust,
 		}},
 	}
+	cfg.Hosts.Allowed = []string{"*"}
 	pool := newPool(cfg, nil)
 	defer pool.Reset()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

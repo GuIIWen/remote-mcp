@@ -355,8 +355,8 @@ func compileAllowed(patterns []string) []*regexp.Regexp {
 }
 
 func (c *config) allowed(alias string) bool {
-	if c.Hosts.Allowed == nil {
-		return true
+	if len(c.Hosts.Allowed) == 0 {
+		return false
 	}
 	if runtime.GOOS == "windows" {
 		alias = strings.ToLower(alias)

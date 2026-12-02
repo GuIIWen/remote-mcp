@@ -159,11 +159,11 @@ func (d configDraft) add(entry configEntry, from configEntry) error {
 		hosts := d.table("hosts")
 		switch list := hosts["allowed"].(type) {
 		case []any:
-			if len(list) > 0 {
+			if len(list) > 0 && !slices.Contains(list, any("*")) {
 				hosts["allowed"] = append(list, entry.name)
 			}
 		case []string:
-			if len(list) > 0 {
+			if len(list) > 0 && !slices.Contains(list, "*") {
 				hosts["allowed"] = append(list, entry.name)
 			}
 		}
@@ -377,24 +377,20 @@ func (d configDraft) boolField(entry configEntry, key string, defaultVal bool) b
 	return defaultVal
 }
 
-func (d configDraft) allowedState() (unrestricted bool, lines string) {
+func (d configDraft) allowedLines() string {
 	hosts, _ := d["hosts"].(map[string]any)
 	if hosts == nil {
-		return true, ""
+		return ""
 	}
 	val, exists := hosts["allowed"]
 	if !exists || val == nil {
-		return true, ""
+		return ""
 	}
-	return false, linesFromStringSlice(val)
+	return linesFromStringSlice(val)
 }
 
-func (d configDraft) setAllowedState(unrestricted bool, text string) {
+func (d configDraft) setAllowedLines(text string) {
 	hosts := d.table("hosts")
-	if unrestricted {
-		delete(hosts, "allowed")
-		return
-	}
 	hosts["allowed"] = parseLinesList(text)
 }
 

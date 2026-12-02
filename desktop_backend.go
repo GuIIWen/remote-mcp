@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pelletier/go-toml/v2"
+
 	"remote-mcp/go-mvp/desktop"
 )
 
@@ -194,6 +196,78 @@ func (b *desktopBackend) ReconnectNode(ctx context.Context, alias string) (strin
 		return "", errors.New("请先启动 MCP 服务")
 	}
 	return service.tools.pool.Reconnect(ctx, alias)
+}
+
+func (b *desktopBackend) DeleteNode(ctx context.Context, alias string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	alias = strings.TrimSpace(alias)
+	if alias == "" {
+		return "", errors.New("未指定要删除的节点")
+	}
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
+
+	raw, err := os.ReadFile(b.configFile)
+	if err != nil {
+		return "", fmt.Errorf("读取配置失败: %w", err)
+	}
+	doc := map[string]any{}
+	if err := toml.Unmarshal(raw, &doc); err != nil {
+		return "", fmt.Errorf("解析配置失败: %w", err)
+	}
+	hostsTable, _ := doc["host"].(map[string]any)
+	if hostsTable == nil {
+		return "", fmt.Errorf("配置中不存在节点 %s", alias)
+	}
+	if _, exists := hostsTable[alias]; !exists {
+		return "", fmt.Errorf("配置中不存在节点 %s", alias)
+	}
+	delete(hostsTable, alias)
+	if len(hostsTable) == 0 {
+		delete(doc, "host")
+	}
+	if allowSection, ok := doc["hosts"].(map[string]any); ok {
+		switch values := allowSection["allowed"].(type) {
+		case []any:
+			filtered := make([]any, 0, len(values))
+			for _, v := range values {
+				if v != alias {
+					filtered = append(filtered, v)
+				}
+			}
+			allowSection["allowed"] = filtered
+		case []string:
+			filtered := make([]string, 0, len(values))
+			for _, v := range values {
+				if v != alias {
+					filtered = append(filtered, v)
+				}
+			}
+			allowSection["allowed"] = filtered
+		}
+	}
+	nextBytes, err := toml.Marshal(doc)
+	if err != nil {
+		return "", fmt.Errorf("序列化配置失败: %w", err)
+	}
+	if _, err := parseConfig(b.configFile, nextBytes); err != nil {
+		return "", err
+	}
+	if err := atomicConfigWrite(b.configFile+".bak", raw); err != nil {
+		return "", fmt.Errorf("备份配置失败: %w", err)
+	}
+	if err := atomicConfigWrite(b.configFile, nextBytes); err != nil {
+		return "", fmt.Errorf("写入配置失败: %w", err)
+	}
+	if service := b.current(); service != nil {
+		if _, err := service.tools.reload(); err != nil {
+			return "已从配置删除节点 " + alias, err
+		}
+		return "已删除并热更新生效", nil
+	}
+	return "已从配置删除", nil
 }
 
 func (b *desktopBackend) ReconnectBastion(ctx context.Context, name string) (string, error) {

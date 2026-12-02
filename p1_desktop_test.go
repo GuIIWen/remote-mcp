@@ -148,3 +148,87 @@ func TestDesktopBackendStatusPopulatesConnectedAtAndUnknownResultWarning(t *test
 		t.Fatalf("expected unknown-result safety warning on Activity.Detail: %#v", status.Activity)
 	}
 }
+
+func TestDesktopBackendDeleteNode(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	initial := `[daemon]
+port = 8766
+
+[hosts]
+allowed = ["node-a", "node-b"]
+
+[host.node-a]
+via = "direct"
+address = "127.0.0.1"
+port = 22
+user = "u"
+access = "full"
+
+[host.node-b]
+via = "direct"
+address = "127.0.0.2"
+port = 22
+user = "u"
+access = "read_only"
+`
+	if err := os.WriteFile(cfgPath, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	backend := newDesktopBackend(ctx, cfgPath, "127.0.0.1:0", 10*time.Second, true, false)
+	if _, err := backend.Start(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = backend.Stop() }()
+
+	if msg, err := backend.DeleteNode(ctx, "node-a"); err != nil || !strings.Contains(msg, "已删除") {
+		t.Fatalf("DeleteNode(node-a) = %q, %v", msg, err)
+	}
+
+	// Backup matches original file verbatim.
+	bak, err := os.ReadFile(cfgPath + ".bak")
+	if err != nil || string(bak) != initial {
+		t.Fatalf("backup mismatch: err=%v", err)
+	}
+
+	// Service hot-reloaded and removed node-a.
+	status := backend.Status()
+	if len(status.Nodes) != 1 || status.Nodes[0].Alias != "node-b" {
+		t.Fatalf("expected only node-b remaining, got %#v", status.Nodes)
+	}
+
+	// Reloaded config preserves explicit allowlist containing only node-b.
+	reloaded, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := reloaded.Nodes["node-a"]; ok {
+		t.Fatal("node-a still present in config.toml")
+	}
+	if len(reloaded.Hosts.Allowed) != 1 || reloaded.Hosts.Allowed[0] != "node-b" {
+		t.Fatalf("unexpected allowlist after deleting node-a: %#v", reloaded.Hosts.Allowed)
+	}
+
+	// Deleting the last allowed node must keep an explicit empty allowlist (deny-all, not nil/unrestricted).
+	if _, err := backend.DeleteNode(ctx, "node-b"); err != nil {
+		t.Fatalf("DeleteNode(node-b) failed: %v", err)
+	}
+	reloaded, err = loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.Nodes) != 0 {
+		t.Fatalf("expected 0 nodes after deleting node-b, got %#v", reloaded.Nodes)
+	}
+	if reloaded.Hosts.Allowed == nil || len(reloaded.Hosts.Allowed) != 0 {
+		t.Fatalf("expected explicit empty allowlist [], got %#v", reloaded.Hosts.Allowed)
+	}
+
+	// Deleting an unknown node fails cleanly.
+	if _, err := backend.DeleteNode(ctx, "missing"); err == nil {
+		t.Fatal("expected error deleting nonexistent node")
+	}
+}

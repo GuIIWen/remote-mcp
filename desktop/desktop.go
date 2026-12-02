@@ -70,6 +70,7 @@ type Backend interface {
 	TestNode(context.Context, string) (string, error)
 	TestAll(context.Context) (string, error)
 	ReconnectNode(context.Context, string) (string, error)
+	DeleteNode(context.Context, string) (string, error)
 	ReconnectBastion(context.Context, string) (string, error)
 	ReconnectAll(context.Context) (string, error)
 	LoadConfig() (string, error)

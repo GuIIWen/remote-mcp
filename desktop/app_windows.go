@@ -69,6 +69,7 @@ type application struct {
 	testAll      *walk.PushButton
 	inspect      *walk.PushButton
 	reconnect    *walk.PushButton
+	deleteNode   *walk.PushButton
 	startAction    *walk.Action
 	stopAction     *walk.Action
 	relaunchAction *walk.Action
@@ -227,6 +228,7 @@ func (a *application) create() error {
 						PushButton{AssignTo: &a.testAll, Text: "测试全部", OnClicked: func() { a.operate("测试全部", a.backend.TestAll) }},
 						PushButton{AssignTo: &a.testNode, Text: "测试选中", OnClicked: func() { a.operateNode(false) }},
 						PushButton{AssignTo: &a.reconnect, Text: "重连选中", OnClicked: func() { a.operateNode(true) }},
+						PushButton{AssignTo: &a.deleteNode, Text: "删除选中", OnClicked: a.deleteSelectedNode},
 					}},
 					Label{AssignTo: &a.actionResult},
 					TextEdit{AssignTo: &a.actionDetail, ReadOnly: true, VScroll: true,
@@ -700,11 +702,15 @@ func (a *application) updateActions() {
 		}
 	}
 	nodeIndex := a.nodeTable.CurrentIndex() - len(a.data.Bastions)
-	aliasActive := running && !a.nodeBusy && nodeIndex >= 0 && nodeIndex < len(a.data.Nodes) && a.data.Nodes[nodeIndex].Access != "denied"
+	nodeSelected := running && !a.nodeBusy && nodeIndex >= 0 && nodeIndex < len(a.data.Nodes)
+	aliasActive := nodeSelected && a.data.Nodes[nodeIndex].Access != "denied"
 	if a.testNode != nil {
 		a.testAll.SetEnabled(running && len(a.data.Nodes) > 0 && !a.nodeBusy)
 		a.testNode.SetEnabled(aliasActive)
 		a.reconnect.SetEnabled(aliasActive)
+		if a.deleteNode != nil {
+			a.deleteNode.SetEnabled(nodeSelected)
+		}
 		a.inspect.SetEnabled(a.activity.CurrentIndex() >= 0)
 	}
 	if a.actionDetail != nil {
@@ -866,6 +872,22 @@ func (a *application) operateNode(reconnect bool) {
 	}
 	a.operate(label+" "+alias, func(ctx context.Context) (string, error) {
 		return action(ctx, alias)
+	})
+}
+
+func (a *application) deleteSelectedNode() {
+	alias := a.selectedNode()
+	if alias == "" || a.nodeBusy || a.state() != "running" {
+		return
+	}
+	msg := fmt.Sprintf("确定删除节点「%s」？\n\n将从 config.toml 移除该节点（原文件自动备份为 config.toml.bak）并立即热更新生效。", alias)
+	if walk.MsgBox(a.window, "删除节点", msg, walk.MsgBoxYesNo|walk.MsgBoxIconWarning) != walk.DlgCmdYes {
+		return
+	}
+	a.pinnedAlias = ""
+	a.pinnedDetail = ""
+	a.operate("删除节点 "+alias, func(ctx context.Context) (string, error) {
+		return a.backend.DeleteNode(ctx, alias)
 	})
 }
 

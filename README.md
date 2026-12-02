@@ -122,7 +122,7 @@ default_cwd = "<远端家目录>"
 
 ### 启动服务
 
-**图形界面（推荐）**：安装依赖后双击 `start-app.bat`，点 **服务 → 启动服务**（运行中可点 **服务 → 停止服务** 或 **服务 → 重启服务**）。启动脚本依次检查项目里的 `.venv` 和 `tools` 虚拟环境，找不到可用环境时会显示错误和安装命令。也可以在已安装依赖的 Python 环境里运行 `python app.py`。验证码和密码通过窗口输入。
+**图形界面（推荐）**：安装依赖后双击 `start-app.bat`，点 **服务 → 启动服务**（运行中可点 **服务 → 停止服务**；更新代码或修改启动级配置后可点 **服务 → 重启应用**，会自动关闭旧窗口并用最新代码重新打开，若重启前服务在运行还会自动拉起服务）。启动脚本依次检查项目里的 `.venv` 和 `tools` 虚拟环境，找不到可用环境时会显示错误和安装命令。也可以在已安装依赖的 Python 环境里运行 `python app.py`。验证码和密码通过窗口输入。
 
 - **检查 MCP 接入**：服务开始监听后，App 会自动执行一次 MCP 握手并读取工具列表与 Skills 扩展能力，结果显示在地址栏下方。可通过 **工具 → 检查 MCP 接入** 重测。握手成功表示本地 MCP 地址和协议可用，节点的 SSH 状态在右侧单独显示。
 - **Skills 管理**：顶部独立 **Skills** 菜单提供 **Skills 管理…**、**新建 Skill…**、**导入 Skill 文件夹…** 与 **打开本地 Skills 目录**。可在服务端本地 `skills/` 目录新建、导入、编辑或删除 Skill（内置与外部目录只读保护）；保存后立即通过 MCP 对外生效，运行中的服务无需重启，Agent 可直接获取。
@@ -272,7 +272,7 @@ bastion = "a"      # 绑定走哪台跳板机
 | `design/TODO.md` | 待办：局域网访问 |
 | `.claude/skills/remote-linux-mcp/` | 内置安装与使用 Skill |
 | `skills_ext.py` / `skills_ui.py` | MCP Skills 扩展（SEP-2640）服务端实现与桌面 Skills 管理窗口 |
-| `app.py` / `config_editor.py` / `config_io.py` | 图形界面：启动 / 停止 / 重启服务、托盘恢复、节点状态、配置编辑 |
+| `app.py` / `config_editor.py` / `config_io.py` | 图形界面：启动 / 停止服务、重启应用、托盘恢复、节点状态、配置编辑 |
 | `tests/` | 单元测试与本地 HTTP 端到端测试（`test_pool.py`、`test_daemon.py`、`test_tools.py`、`test_config_io.py`、`test_app.py`、`test_skills_ext.py`），不连真实 SSH |
 
 在项目根目录运行单元测试：

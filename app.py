@@ -11,6 +11,7 @@ import contextlib
 import logging
 import queue
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -18,6 +19,7 @@ import tkinter as tk
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from tkinter import messagebox, scrolledtext, ttk
 
 import httpx2
@@ -185,7 +187,8 @@ class App:
         self.port = 8765
         self.service_state = "stopped"
         self.stop_requested = threading.Event()
-        self.restart_pending = False
+        self._relaunch_on_exit = False
+        self._relaunch_autostart = False
         self.mcp_check_busy = False
         self.node_operation = None
         self.node_result = None
@@ -204,9 +207,9 @@ class App:
         self.svc_menu = tk.Menu(menubar, tearoff=False)
         self.svc_menu.add_command(label="启动服务", command=self.start)
         self.svc_menu.add_command(label="停止服务", command=self.stop, state="disabled")
-        self.svc_menu.add_command(label="重启服务", command=self.restart, state="disabled")
         self.svc_menu.add_command(label="重新连接节点", command=self.reconnect_nodes)
         self.svc_menu.add_separator()
+        self.svc_menu.add_command(label="重启应用", command=self.restart_app)
         self.svc_menu.add_command(label="退出", command=self.on_close)
         menubar.add_cascade(label="服务", menu=self.svc_menu)
 
@@ -351,7 +354,6 @@ class App:
         self.status.configure(text=text, fg=color)
         self.svc_menu.entryconfigure("启动服务", state="normal" if state == "stopped" else "disabled")
         self.svc_menu.entryconfigure("停止服务", state="normal" if state in ("starting", "running") else "disabled")
-        self.svc_menu.entryconfigure("重启服务", state="normal" if state in ("starting", "running") else "disabled")
         for item in ("检查 MCP 接入", "复制 MCP 地址", "复制 Claude Code 注册命令", "复制 Codex 注册命令"):
             self.tool_menu.entryconfigure(item, state="normal" if state == "running" else "disabled")
         if state == "stopped":
@@ -443,25 +445,8 @@ class App:
         self._recovery_connection = None
         self.set_state("stopped")
         print("服务已停止")
-        if self.restart_pending and not self.closing:
-            self.restart_pending = False
-            self.root.after(150, self._finish_restart)
 
-    def _finish_restart(self) -> None:
-        if not self.closing and self.service_state == "stopped":
-            self.start()
-
-    def restart(self) -> None:
-        if self.closing or self.service_state == "stopping":
-            return
-        if self.service_state == "stopped":
-            self.start()
-            return
-        print("正在重启服务…")
-        self.stop(restart=True)
-
-    def stop(self, *, restart: bool = False) -> None:
-        self.restart_pending = bool(restart) and not self.closing
+    def stop(self) -> None:
         self.stop_requested.set()
         self.set_state("stopping")
         if self.server is not None:
@@ -926,6 +911,29 @@ class App:
             return
         self.destroy_window()
 
+    def restart_app(self) -> None:
+        """Stop any running service cleanly, relaunch a fresh app.py process
+        (reloading any updated code/UI), and close this window."""
+        if self.closing:
+            return
+        running = bool(self.thread and self.thread.is_alive())
+        self.closing = True
+        self._relaunch_on_exit = True
+        self._relaunch_autostart = running
+        print("正在重启应用…")
+        if running:
+            self.stop()
+            self._wait_exit(time.monotonic() + 8)
+            return
+        self.destroy_window()
+
+    def _spawn_relaunch(self) -> None:
+        script = Path(__file__).resolve()
+        cmd = [sys.executable, "-B", str(script)]
+        if getattr(self, "_relaunch_autostart", False):
+            cmd.append("--autostart")
+        subprocess.Popen(cmd, cwd=str(script.parent), close_fds=True)
+
     def _wait_exit(self, deadline: float) -> None:
         if self.thread and self.thread.is_alive() and time.monotonic() < deadline:
             self.root.after(100, self._wait_exit, deadline)
@@ -933,6 +941,16 @@ class App:
             self.destroy_window()  # the service thread is a daemon: it can't outlive us
 
     def destroy_window(self) -> None:
+        if getattr(self, "_relaunch_on_exit", False):
+            try:
+                self._spawn_relaunch()
+            except Exception as exc:  # noqa: BLE001
+                self.closing = False
+                self._relaunch_on_exit = False
+                self._relaunch_autostart = False
+                print(f"重启应用失败：{exc}")
+                messagebox.showerror("重启应用失败", str(exc), parent=self.root)
+                return
         try:
             if self.tray:
                 self.tray.close()
@@ -942,7 +960,9 @@ class App:
 
 def main() -> None:
     root = tk.Tk()
-    App(root)
+    ui = App(root)
+    if "--autostart" in sys.argv[1:]:
+        root.after(200, ui.start)
     root.mainloop()
 
 

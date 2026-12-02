@@ -168,50 +168,59 @@ class InvalidNodeAccessTests(unittest.TestCase):
                 self.assertEqual(editor.cfg["host"]["test"]["access"], "read_only")
 
 
-class RestartServiceTests(unittest.TestCase):
-    def _ui(self, state="running"):
+class RestartAppTests(unittest.TestCase):
+    def _ui(self, *, running: bool):
+        thread = mock.Mock(**{"is_alive.return_value": running}) if running else None
         ui = SimpleNamespace(
             closing=False,
-            service_state=state,
-            restart_pending=False,
-            stop_requested=mock.Mock(),
-            server=SimpleNamespace(should_exit=False),
-            loop=None,
+            thread=thread,
+            tray=None,
             root=mock.Mock(),
-            start=mock.Mock(),
-            set_state=mock.Mock(),
+            stop=mock.Mock(),
+            _relaunch_on_exit=False,
+            _relaunch_autostart=False,
         )
-        ui.stop = lambda *, restart=False: app.App.stop(ui, restart=restart)
-        ui._finish_restart = lambda: app.App._finish_restart(ui)
+        ui._spawn_relaunch = mock.Mock()
+        ui._wait_exit = lambda deadline: app.App._wait_exit(ui, deadline)
+        ui.destroy_window = lambda: app.App.destroy_window(ui)
         return ui
 
-    def test_restart_while_running_stops_then_starts_after_stopped(self):
-        ui = self._ui("running")
-        app.App.restart(ui)
-        self.assertTrue(ui.restart_pending)
-        self.assertTrue(ui.server.should_exit)
-        ui.set_state.assert_called_with("stopping")
+    def test_restart_app_when_running_stops_waits_then_relaunches_with_autostart(self):
+        ui = self._ui(running=True)
+        app.App.restart_app(ui)
+        self.assertTrue(ui.closing)
+        self.assertTrue(ui._relaunch_on_exit)
+        self.assertTrue(ui._relaunch_autostart)
+        ui.stop.assert_called_once()
+        ui.root.after.assert_called_once()
+        ui._spawn_relaunch.assert_not_called()
 
-        ui.service_state = "stopped"
-        app.App._on_stopped(ui)
-        self.assertFalse(ui.restart_pending)
-        ui.root.after.assert_any_call(150, ui._finish_restart)
-        ui._finish_restart()
-        ui.start.assert_called_once()
+        # Once service thread exits, _wait_exit destroys old window after spawning new process
+        ui.thread.is_alive.return_value = False
+        app.App._wait_exit(ui, time.monotonic() + 100)
+        ui._spawn_relaunch.assert_called_once()
+        ui.root.destroy.assert_called_once()
 
-    def test_direct_stop_or_close_cancels_pending_restart(self):
-        ui = self._ui("running")
-        app.App.restart(ui)
-        self.assertTrue(ui.restart_pending)
-        ui.stop()
-        self.assertFalse(ui.restart_pending)
-        app.App._on_stopped(ui)
-        ui.start.assert_not_called()
+    def test_restart_app_when_stopped_relaunches_immediately_without_autostart(self):
+        ui = self._ui(running=False)
+        app.App.restart_app(ui)
+        self.assertTrue(ui._relaunch_on_exit)
+        self.assertFalse(ui._relaunch_autostart)
+        ui.stop.assert_not_called()
+        ui._spawn_relaunch.assert_called_once()
+        ui.root.destroy.assert_called_once()
 
-    def test_restart_when_stopped_starts_directly(self):
-        ui = self._ui("stopped")
-        app.App.restart(ui)
-        ui.start.assert_called_once()
+    def test_spawn_relaunch_command_adds_autostart_flag_when_needed(self):
+        for autostart in (False, True):
+            with self.subTest(autostart=autostart):
+                ui = SimpleNamespace(_relaunch_autostart=autostart)
+                with mock.patch.object(app.subprocess, "Popen") as popen:
+                    app.App._spawn_relaunch(ui)
+                cmd = popen.call_args.args[0]
+                self.assertEqual(cmd[0], app.sys.executable)
+                self.assertEqual(cmd[1], "-B")
+                self.assertTrue(cmd[2].endswith("app.py"))
+                self.assertEqual("--autostart" in cmd, autostart)
 
 
 class WindowCloseTrayPromptTests(unittest.TestCase):

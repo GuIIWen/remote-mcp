@@ -80,7 +80,7 @@ key  = ""
 port      = 8765
 audit_log = "D:/tools/remote-mcp/audit.jsonl"
 
-# 允许 Agent 访问的节点白名单。匹配的是下面 [host.xxx] 的节点名（不是 IP），支持通配符
+# 白名单匹配下方 [host.xxx] 的节点名，支持通配符。省略 allowed 不限制，allowed = [] 拒绝全部
 [hosts]
 allowed = ["dev1", "nmz01", "hop01", "hop01-ctr", "lab1"]
 
@@ -251,6 +251,7 @@ bastion = "a"      # 绑定走哪台跳板机
 ## 注意事项
 
 - 单次命令默认 60 秒超时。耗时较长的任务（编译、训练）请用 `nohup` 或 `setsid` 放到后台，再用 `tail` 查日志。
+- 本机等待命令结果超时时会报告超时。收到 SSH 退出状态时保留原始退出码。远端 `timeout` 和命令本身都可能返回 124 或 137。
 - 空闲一段时间后又要求输入验证码，是跳板机断开了连接。Daemon 窗口会打印原因提示（`hint:`）。
 - 容器模式下，超时只会结束跳板机上的 ssh / docker 客户端，容器里已启动的进程不一定被结束。
 - 目前没有命令黑名单，Daemon 也只监听 `127.0.0.1`，没有鉴权。请只把需要的节点放进 `[hosts] allowed`，重要机器谨慎授权。

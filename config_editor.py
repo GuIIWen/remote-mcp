@@ -240,11 +240,17 @@ class ConfigEditor(tk.Toplevel):
         elif name == SEC_HOSTS:
             self.title_lbl.configure(text="白名单 [hosts]")
             tk.Label(self.form, anchor="w", justify="left",
-                     text="允许访问的目标机，每行一个，支持 fnmatch 通配符（如 lab*）。\n"
-                          "留空表示不限制（生产环境建议显式配置）。").pack(fill="x")
+                     text="每行填写一个允许访问的节点或通配符（如 lab*）。\n"
+                          "启用白名单时留空，表示拒绝访问所有节点。").pack(fill="x")
+            hosts = self.cfg.get("hosts", {})
+            self.allow_all = tk.BooleanVar(master=self, value="allowed" not in hosts)
+            tk.Checkbutton(self.form, text="不限节点（关闭白名单）", variable=self.allow_all,
+                           command=self.on_allowlist_mode_changed).pack(anchor="w")
             self.allowed_text = tk.Text(self.form, height=14, width=40)
             self.allowed_text.pack(anchor="w", pady=6)
-            self.allowed_text.insert("1.0", "\n".join(self.cfg.get("hosts", {}).get("allowed", [])))
+            self.allowed_text.insert("1.0", "\n".join(hosts.get("allowed", [])))
+            if self.allow_all.get():
+                self.allowed_text.configure(state="disabled")
             self.allowed_text.edit_modified(False)
             self.allowed_text.bind("<<Modified>>", self.on_allowed_modified)
         elif kind == "bastion":
@@ -275,6 +281,10 @@ class ConfigEditor(tk.Toplevel):
             self.dirty = True
             event.widget.edit_modified(False)
 
+    def on_allowlist_mode_changed(self) -> None:
+        self.allowed_text.configure(state="disabled" if self.allow_all.get() else "normal")
+        self.dirty = True
+
     def layout_node_rows(self) -> None:
         via = self.vars["via"].get() or "bastion"
         for r in self.rows.values():
@@ -299,10 +309,14 @@ class ConfigEditor(tk.Toplevel):
             if kind == "node":
                 self._commit_node(name)
             elif name == SEC_HOSTS:
-                lines = [x.strip() for x in self.allowed_text.get("1.0", "end").splitlines()]
-                allowed = [x for x in lines if x]
-                if allowed:
-                    self.cfg["hosts"] = {**self.cfg.get("hosts", {}), "allowed": allowed}
+                hosts = dict(self.cfg.get("hosts", {}))
+                if self.allow_all.get():
+                    hosts.pop("allowed", None)
+                else:
+                    lines = self.allowed_text.get("1.0", "end").splitlines()
+                    hosts["allowed"] = [line.strip() for line in lines if line.strip()]
+                if hosts:
+                    self.cfg["hosts"] = hosts
                 else:
                     self.cfg.pop("hosts", None)
             elif kind == "bastion":
@@ -424,7 +438,7 @@ class ConfigEditor(tk.Toplevel):
         name = f"node{i}"
         self.cfg["host"][name] = {"access": "read_only"}
         allowed = self.cfg.get("hosts", {}).get("allowed")
-        if allowed is not None:
+        if allowed:
             allowed.append(name)  # keep the new node reachable under an explicit whitelist
         self.refresh_list()
         self.select(("node", name))

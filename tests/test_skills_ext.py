@@ -52,6 +52,27 @@ def _parse_mcp_http_response(resp: httpx2.Response) -> dict:
 
 
 class SkillCatalogTests(unittest.TestCase):
+    def test_date_metadata_is_listed_as_text_and_preserves_original_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp).resolve()
+            skill = local_dir / "dated-skill"
+            skill.mkdir()
+            raw = (
+                b"---\nname: dated-skill\ndescription: Dates in metadata\nmetadata:\n"
+                b"  released: 2026-12-02\n  build: [2026-12-02T01:00:00Z, 3, true]\n---\n"
+            )
+            (skill / "SKILL.md").write_bytes(raw)
+            catalog = skills_ext.SkillCatalog(
+                lambda: skills_ext.SkillsSettings(include_bundled=False), local_dir=local_dir,
+            )
+            entry, = catalog.list_skills()
+            self.assertEqual(entry.frontmatter["metadata"], {
+                "released": "2026-12-02", "build": ["2026-12-02T01:00:00Z", 3, True],
+            })
+            resource, data = catalog.read_file(entry.uri)
+            self.assertEqual(data, raw)
+            self.assertEqual(resource.digest, _sha256(raw))
+
     def test_discovers_bundled_remote_linux_mcp_skill(self):
         cat = skills_ext.SkillCatalog(lambda: skills_ext.SkillsSettings())
         skills = cat.list_skills()
@@ -508,6 +529,60 @@ class SkillsHttpE2ETests(unittest.IsolatedAsyncioTestCase):
 
 
 class LocalSkillCrudTests(unittest.TestCase):
+    def test_oversized_save_leaves_existing_skill_and_create_can_be_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local_dir = Path(tmp).resolve()
+            entry = skills_ext.create_local_skill("sample", "Sample", "Old body", skills_dir=local_dir)
+            original = entry.root_path / "SKILL.md"
+            old_bytes = original.read_bytes()
+            limit = len(old_bytes) + 100
+            with mock.patch.object(skills_ext, "MAX_TOTAL_SIZE", limit):
+                with self.assertRaisesRegex(skills_ext.SkillCatalogError, "exceeds"):
+                    skills_ext.update_local_skill("sample", "Sample", "A" * limit, skills_dir=local_dir)
+                with self.assertRaisesRegex(skills_ext.SkillCatalogError, "exceeds"):
+                    skills_ext.create_local_skill("new-sample", "New", "A" * limit, skills_dir=local_dir)
+            self.assertEqual(original.read_bytes(), old_bytes)
+            self.assertFalse((local_dir / "new-sample").exists())
+            created = skills_ext.create_local_skill("new-sample", "New", "Body", skills_dir=local_dir)
+            self.assertTrue(created.resources[0].file_path.is_file())
+
+    def test_overwrite_import_keeps_old_files_on_copy_or_publish_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            local = root / "local"
+            source = root / "external" / "sample"
+            old_entry = skills_ext.create_local_skill("sample", "Old", "Old body", skills_dir=local)
+            old_path = old_entry.root_path
+            (old_path / "old.txt").write_bytes(b"keep this")
+            old_bytes = (old_path / "SKILL.md").read_bytes()
+            source.mkdir(parents=True)
+            (source / "SKILL.md").write_bytes(skills_ext.render_skill_markdown(
+                {"name": "sample", "description": "New"}, "New body",
+            ))
+            (source / "new.txt").write_bytes(b"replacement")
+
+            rename = Path.rename
+
+            def fail_publish_once(path, target):
+                if Path(target) == old_path and (path / "new.txt").exists():
+                    raise OSError("injected publish failure")
+                return rename(path, target)
+
+            for failure in (
+                mock.patch.object(skills_ext.shutil, "copytree", side_effect=OSError("injected copy failure")),
+                mock.patch.object(Path, "rename", autospec=True, side_effect=fail_publish_once),
+            ):
+                with failure, self.assertRaisesRegex(OSError, "injected"):
+                    skills_ext.import_local_skill(source, skills_dir=local, overwrite=True)
+                self.assertEqual((old_path / "SKILL.md").read_bytes(), old_bytes)
+                self.assertEqual((old_path / "old.txt").read_bytes(), b"keep this")
+                self.assertEqual(list(local.iterdir()), [old_path])
+
+            entry = skills_ext.import_local_skill(source, skills_dir=local, overwrite=True)
+            self.assertEqual(entry.description, "New")
+            self.assertTrue(all(resource.file_path.is_file() for resource in entry.resources))
+            self.assertFalse((old_path / "old.txt").exists())
+
     def test_create_update_import_delete_local_skill(self):
         with tempfile.TemporaryDirectory() as tmp:
             local_dir = Path(tmp) / "skills"

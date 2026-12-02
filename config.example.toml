@@ -31,7 +31,7 @@ connect_timeout = 20     # 目标机建连超时（秒）；跳板机 120 秒，
 # cache_scope     = "private"  # "private" 或 "public"
 
 [hosts]
-# 允许访问的节点白名单，匹配 [host.xxx] 的节点名（不是 IP），支持通配符；留空表示不限制
+# 白名单匹配 [host.xxx] 的节点名，支持通配符。省略 allowed 不限制，allowed = [] 拒绝全部
 allowed = ["dev1", "dev2", "nmz01", "nmz01-ctr", "lab3", "lab4"]
 
 # 通用字段：user 登录用户名；default_cwd 相对路径的基准（远端 Linux 路径，先在远端 echo $HOME 确认）。

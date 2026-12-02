@@ -223,6 +223,13 @@ def validate_config(cfg: dict) -> tuple[list[str], list[str]]:
     v = cfg.get("daemon", {}).get("heartbeat_interval")
     if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
         errors.append(f"[daemon] heartbeat_interval 必须是 >= 0 的数字，当前是 {v!r}")
+    hosts_cfg = cfg.get("hosts", {})
+    if not isinstance(hosts_cfg, dict):
+        errors.append("[hosts] 必须是表")
+    elif "allowed" in hosts_cfg:
+        allowed = hosts_cfg["allowed"]
+        if not isinstance(allowed, list) or not all(isinstance(pattern, str) for pattern in allowed):
+            errors.append("[hosts] allowed 必须是字符串列表")
     skills_cfg = cfg.get("skills")
     if skills_cfg is not None:
         if not isinstance(skills_cfg, dict):
@@ -825,10 +832,8 @@ class _TargetClient(_InteractiveAuth, _TrackedClient):
 
 def _allowed(host: str, config: dict | None = None) -> bool:
     config = cfg if config is None else config
-    patterns: list[str] = config.get("hosts", {}).get("allowed", [])
-    if not patterns:
-        return True
-    return any(fnmatch.fnmatch(host, p) for p in patterns)
+    patterns: list[str] | None = config.get("hosts", {}).get("allowed")
+    return patterns is None or any(fnmatch.fnmatch(host, pattern) for pattern in patterns)
 
 
 def require_node_access(host: str, *, write: bool = False) -> None:
@@ -1209,11 +1214,8 @@ async def _run_hop(
     """Run one command on a hop host, by running `ssh <node> '<cmd>'` on the
     bastion connection.
 
-    Two semantics differ from the direct/bastion path on purpose:
-    - exit code 255 can indicate that the nested SSH connection failed or lost
-      its response. HopSSHError includes its stderr and prevents replay;
-    - a *remote* timeout (124/137) is ssh's exit status once the nested
-      `timeout` fires, so it maps to RemoteTimeout just like the local path.
+    Exit code 255 can indicate that the nested SSH connection failed or lost
+    its response. HopSSHError includes its stderr and prevents replay.
     """
     revision = check_node_request(host)
     bname = bastion_of(host)
@@ -1230,8 +1232,6 @@ async def _run_hop(
         raise HopSSHError(
             f"ssh to {host} on the bastion failed: {detail}"
         )
-    if result.returncode in (124, 137):
-        raise RemoteTimeout(timeout)
     return result
 
 
@@ -1250,6 +1250,8 @@ async def _wait_for_process(conn, command: str, timeout: int, stdin: str | None)
     # status or an exit signal. Output alone does not confirm the outcome.
     if result.returncode is None:
         raise RemoteResultUnknown("the SSH channel closed without an exit status or signal")
+    # The remote timeout utility and the command can return the same exit code.
+    # Only the local wait expiring above establishes a timeout here.
     return result
 
 
@@ -1267,10 +1269,7 @@ async def run(
         async with sem:
             check_node_request(host, revision)
             with _in_use_host(host, conn):
-                result = await _wait_for_process(conn, _timeout_wrap(cmd, timeout), timeout, stdin)
-            if result.returncode in (124, 137):
-                raise RemoteTimeout(timeout)
-            return result
+                return await _wait_for_process(conn, _timeout_wrap(cmd, timeout), timeout, stdin)
 
     if _route(host) == "hop":
         # Reconnect only if the bastion transport drops before opening the
@@ -1691,7 +1690,7 @@ def apply_config(new_cfg: dict) -> dict:
     removed = sorted(old_hosts.keys() - new_hosts.keys())
     changed = sorted(h for h in new_hosts.keys() & old_hosts.keys() if new_hosts[h] != old_hosts[h])
     allowed_changed = (
-        old.get("hosts", {}).get("allowed", []) != merged.get("hosts", {}).get("allowed", [])
+        old.get("hosts", {}).get("allowed") != merged.get("hosts", {}).get("allowed")
     )
     revised = added + removed + changed
     if allowed_changed:

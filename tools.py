@@ -366,11 +366,11 @@ async def list_hosts() -> str:
         bastion_lines.append(f"{label}: {addr} ({'connected' if up else 'disconnected'})")
     if not bastion_lines:
         bastion_lines = ["bastion: (not configured)"]
-    allowed = pool.cfg.get("hosts", {}).get("allowed", [])
+    allowed = pool.cfg.get("hosts", {}).get("allowed")
 
     lines = [
         *bastion_lines,
-        f"allowed: {allowed if allowed else '(unrestricted)'}",
+        f"allowed: {allowed if allowed is not None else '(unrestricted)'}",
         "configured hosts:",
     ]
     configured = sorted(pool.cfg.get("host", {}).keys())

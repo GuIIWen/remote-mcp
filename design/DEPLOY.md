@@ -87,7 +87,7 @@ connect_timeout = 20           # 目标机建连超时（秒）；跳板机固�
 # heartbeat_interval = 60      # 可选：跳板机心跳间隔（秒），0 关闭。默认 60
 
 [hosts]
-allowed = ["dev1", "lab3", "lab4"]   # 允许访问的目标机白名单，支持 fnmatch 通配符（如 "10.0.*"）；留空表示不限制
+allowed = ["dev1", "lab3", "lab4"]   # 支持 fnmatch 通配符；省略 allowed 不限制，allowed = [] 拒绝全部
 
 # 走跳板机的节点：省略 via，或写 via = "bastion"
 [host.dev1]

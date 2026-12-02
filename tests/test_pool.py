@@ -157,7 +157,7 @@ class NodeRevisionTests(PoolTestCase):
                         conn.create_process.assert_not_awaited()
 
     async def test_missing_exit_status_is_unknown_but_explicit_results_are_retained(self):
-        for returncode in (None, 0, 2, -15):
+        for returncode in (None, 0, 2, -15, 124, 137):
             with self.subTest(returncode=returncode):
                 result = SimpleNamespace(returncode=returncode, stdout="started")
                 process = SimpleNamespace(wait=mock.AsyncMock(return_value=result))
@@ -170,6 +170,47 @@ class NodeRevisionTests(PoolTestCase):
                     else:
                         self.assertIs(await pool.run("command", "true"), result)
                 conn.create_process.assert_awaited_once()
+
+
+class AllowlistTests(PoolTestCase):
+    def test_empty_rules_deny_all_and_reload_updates_the_revision(self):
+        pool.cfg = {"host": {"sample": {"via": "direct", "address": "sample.invalid"}}}
+        self.assertTrue(pool._allowed("sample"))
+        previous_revision = pool.check_node_request("sample")
+        result = pool.apply_config({**pool.cfg, "hosts": {"allowed": []}})
+        self.assertTrue(result["allowed_changed"])
+        self.assertFalse(pool._allowed("sample"))
+        self.assertTrue(pool.apply_config({"host": pool.cfg["host"]})["allowed_changed"])
+        self.assertNotEqual(pool.check_node_request("sample"), previous_revision)
+
+    def test_invalid_rules_do_not_pass_validation(self):
+        for allowed in ("sample", [1], {"sample": True}):
+            with self.subTest(allowed=allowed):
+                errors, _ = pool.validate_config({"hosts": {"allowed": allowed}})
+                self.assertTrue(any("allowed" in error for error in errors))
+
+
+class CommandResultTests(PoolTestCase):
+    async def test_hop_keeps_ambiguous_exit_codes(self):
+        pool.cfg["host"] = {"sample": {"via": "hop"}}
+        conn = FakeConn()
+        for code in (124, 137):
+            with self.subTest(code=code):
+                result = SimpleNamespace(returncode=code)
+                process = SimpleNamespace(wait=mock.AsyncMock(return_value=result))
+                conn.create_process = mock.AsyncMock(return_value=process)
+                with mock.patch.object(pool, "_ensure_bastion", return_value=conn):
+                    self.assertIs(await pool.run("sample", "true"), result)
+                conn.create_process.assert_awaited_once()
+
+    async def test_expired_local_wait_still_reports_timeout(self):
+        process = SimpleNamespace(wait=mock.AsyncMock(side_effect=TimeoutError))
+        conn = FakeConn()
+        conn.create_process = mock.AsyncMock(return_value=process)
+        with mock.patch.object(pool, "_kill_process", new_callable=mock.AsyncMock) as kill:
+            with self.assertRaises(pool.RemoteTimeout):
+                await pool._wait_for_process(conn, "true", 1, None)
+        kill.assert_awaited_once_with(process)
 
 
 class ClassifyDropTests(unittest.TestCase):

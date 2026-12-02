@@ -19,9 +19,11 @@ import logging
 import mimetypes
 import re
 import shutil
+import tempfile
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
+from threading import RLock
 from typing import Any, Literal
 from urllib.parse import quote, unquote, urlsplit
 
@@ -60,6 +62,8 @@ MAX_RESOURCES_PER_SKILL = 512
 MAX_TOTAL_SIZE = 16 * 1024 * 1024  # 16 MiB
 
 _NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_STAGING_PREFIX = ".remote-mcp-skill-"
+_LOCAL_SKILLS_LOCK = RLock()
 
 # Explicit MIME overrides because Windows registry often omits .md / .toml / .yaml.
 _MIME_OVERRIDES: dict[str, str] = {
@@ -232,6 +236,14 @@ def _assert_safe_file(path: Path, skill_root: Path) -> None:
         raise SkillCatalogError(f"skill resource is not a regular file: {path}")
 
 
+class _SkillFrontmatterLoader(yaml.SafeLoader):
+    pass
+
+
+# Keep date and timestamp text, including values nested in optional metadata.
+_SkillFrontmatterLoader.add_constructor("tag:yaml.org,2002:timestamp", yaml.SafeLoader.construct_scalar)
+
+
 def _parse_frontmatter(data: bytes) -> dict[str, Any]:
     try:
         text = data.decode("utf-8")
@@ -248,7 +260,7 @@ def _parse_frontmatter(data: bytes) -> dict[str, Any]:
         raise SkillCatalogError("SKILL.md frontmatter is not terminated") from exc
 
     try:
-        loaded = yaml.safe_load("\n".join(lines[1:closing]))
+        loaded = yaml.load("\n".join(lines[1:closing]), Loader=_SkillFrontmatterLoader)
     except yaml.YAMLError as exc:
         raise SkillCatalogError(f"invalid SKILL.md YAML frontmatter: {exc}") from exc
 
@@ -284,30 +296,32 @@ def _validate_frontmatter(frontmatter: dict[str, Any], directory_name: str) -> t
     return name, description
 
 
-def _build_entry(skill_root: Path, skill_path: str) -> SkillEntry:
+def _build_entry(skill_root: Path, skill_path: str, *, markdown: bytes | None = None) -> SkillEntry:
     if skill_root.is_symlink():
         raise SkillCatalogError(f"symlinks are not allowed in skills: {skill_root}")
     resolved_root = skill_root.resolve(strict=True)
     skill_md = resolved_root / "SKILL.md"
-    _assert_safe_file(skill_md, resolved_root)
-    skill_bytes = skill_md.read_bytes()
+    if markdown is None or skill_md.exists() or skill_md.is_symlink():
+        _assert_safe_file(skill_md, resolved_root)
+    skill_bytes = skill_md.read_bytes() if markdown is None else markdown
     frontmatter = _parse_frontmatter(skill_bytes)
     name, description = _validate_frontmatter(frontmatter, resolved_root.name)
 
     resources: list[SkillFile] = []
     total_size = 0
 
-    for item in sorted(resolved_root.rglob("*"), key=lambda p: p.relative_to(resolved_root).as_posix()):
-        if item.is_symlink():
-            raise SkillCatalogError(f"symlinks are not allowed in skills: {item}")
-        if item.is_dir():
-            continue
-        if not item.is_file():
-            continue
-
-        _assert_safe_file(item, resolved_root)
+    items = set(resolved_root.rglob("*")) | {skill_md}
+    for item in sorted(items, key=lambda p: p.relative_to(resolved_root).as_posix()):
+        if item == skill_md:
+            raw = skill_bytes
+        else:
+            if item.is_symlink():
+                raise SkillCatalogError(f"symlinks are not allowed in skills: {item}")
+            if not item.is_file():
+                continue
+            _assert_safe_file(item, resolved_root)
+            raw = item.read_bytes()
         rel = item.relative_to(resolved_root).as_posix()
-        raw = item.read_bytes()
         total_size += len(raw)
         resources.append(
             SkillFile(
@@ -316,7 +330,7 @@ def _build_entry(skill_root: Path, skill_path: str) -> SkillEntry:
                 digest=_digest(raw),
                 size=len(raw),
                 mime_type=_mime_type(item),
-                file_path=item.resolve(strict=True),
+                file_path=item.resolve(strict=item != skill_md or markdown is None),
             )
         )
 
@@ -352,7 +366,7 @@ def _walk_skill_dirs(root: Path) -> list[tuple[Path, str]]:
         except OSError:
             return
         for child in children:
-            if child.is_symlink() or not child.is_dir():
+            if child.name.startswith(_STAGING_PREFIX) or child.is_symlink() or not child.is_dir():
                 continue
             parts = (*rel_parts, child.name)
             skill_md = child / "SKILL.md"
@@ -430,6 +444,10 @@ class SkillCatalog:
         return unique
 
     def _snapshot(self) -> tuple[tuple[SkillEntry, ...], dict[str, SkillEntry], dict[str, tuple[SkillEntry, SkillFile]]]:
+        with _LOCAL_SKILLS_LOCK:
+            return self._scan()
+
+    def _scan(self) -> tuple[tuple[SkillEntry, ...], dict[str, SkillEntry], dict[str, tuple[SkillEntry, SkillFile]]]:
         by_uri: dict[str, SkillEntry] = {}
         files_by_uri: dict[str, tuple[SkillEntry, SkillFile]] = {}
 
@@ -442,7 +460,7 @@ class SkillCatalog:
             for skill_dir, skill_path in _walk_skill_dirs(root):
                 try:
                     entry = _build_entry(skill_dir, skill_path)
-                except SkillCatalogError as exc:
+                except (SkillCatalogError, OSError) as exc:
                     logger.warning("Skipping invalid skill at %s: %s", skill_dir, exc)
                     continue
                 if entry.uri in by_uri:
@@ -477,18 +495,22 @@ class SkillCatalog:
         return out
 
     def read_file(self, uri: str) -> tuple[SkillFile, bytes]:
-        _, _, files_by_uri = self._snapshot()
-        try:
-            entry, res = files_by_uri[uri]
-        except KeyError as exc:
-            raise SkillCatalogError(f"Unknown skill resource URI: {uri}") from exc
+        with _LOCAL_SKILLS_LOCK:
+            _, _, files_by_uri = self._scan()
+            try:
+                entry, res = files_by_uri[uri]
+            except KeyError as exc:
+                raise SkillCatalogError(f"Unknown skill resource URI: {uri}") from exc
 
-        _assert_safe_file(res.file_path, entry.root_path)
-        data = res.file_path.read_bytes()
-        return res, data
+            _assert_safe_file(res.file_path, entry.root_path)
+            return res, res.file_path.read_bytes()
 
     def read_directory(self, uri: str) -> list[DirectoryChild]:
         """Return direct children of a skill directory URI (no trailing slash)."""
+        with _LOCAL_SKILLS_LOCK:
+            return self._read_directory(uri)
+
+    def _read_directory(self, uri: str) -> list[DirectoryChild]:
         parts = urlsplit(uri)
         if parts.scheme != "skill" or parts.query or parts.fragment or uri.endswith("/"):
             raise SkillCatalogError(f"{uri} is not a directory resource")
@@ -501,7 +523,7 @@ class SkillCatalog:
         if any(seg in ("", ".", "..") or "/" in seg or "\\" in seg for seg in segments):
             raise SkillCatalogError(f"{uri} is not a directory resource")
 
-        ordered, _, _ = self._snapshot()
+        ordered, _, _ = self._scan()
         # Find the most specific skill whose skill_path is a prefix of segments.
         matched_entry: SkillEntry | None = None
         sub_segments: list[str] = []
@@ -847,12 +869,69 @@ def render_skill_markdown(frontmatter: dict[str, Any], body: str) -> bytes:
 def _safe_local_skill_dir(name: str, skills_dir: Path | None) -> tuple[Path, Path]:
     valid_name = validate_skill_name(name)
     root = (skills_dir if skills_dir is not None else DEFAULT_LOCAL_SKILLS_DIR)
-    if root.exists() and root.is_symlink():
+    if root.is_symlink():
         raise SkillCatalogError(f"本地 Skills 目录不能是符号链接：{root}")
+    root = root.resolve()
     target = root / valid_name
-    if target.exists() and target.is_symlink():
-        raise SkillCatalogError(f"目标 Skill 目录不能是符号链接：{target}")
+    if target.is_symlink() or target.resolve() != target:
+        raise SkillCatalogError(f"目标 Skill 目录不能是链接：{target}")
+    if target.exists() and not target.is_dir():
+        raise SkillCatalogError(f"目标 Skill 路径不是目录：{target}")
     return root, target
+
+
+def _entry_at(entry: SkillEntry, root: Path) -> SkillEntry:
+    resources = tuple(replace(resource, file_path=root / resource.relative_path) for resource in entry.resources)
+    return replace(entry, root_path=root, resources=resources)
+
+
+def _save_skill_markdown(target: Path, raw: bytes) -> SkillEntry:
+    """Validate the new manifest before publishing the file or the new directory."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=_STAGING_PREFIX, dir=target.parent, ignore_cleanup_errors=True) as temp:
+        stage = Path(temp)
+        if target.exists():
+            entry = _build_entry(target, target.name, markdown=raw)
+            markdown = stage / "SKILL.md"
+            markdown.write_bytes(raw)
+            markdown.replace(target / "SKILL.md")
+            return entry
+
+        candidate = stage / target.name
+        candidate.mkdir()
+        (candidate / "SKILL.md").write_bytes(raw)
+        entry = _entry_at(_build_entry(candidate, target.name), target)
+        candidate.rename(target)
+        return entry
+
+
+def _replace_skill_directory(candidate: Path, target: Path) -> None:
+    if not target.exists():
+        candidate.rename(target)
+        return
+
+    # Windows cannot replace a populated directory in one rename. Keep the old
+    # directory until the candidate is installed or the old directory is restored.
+    backup_dir = Path(tempfile.mkdtemp(prefix=_STAGING_PREFIX, dir=target.parent))
+    backup = backup_dir / target.name
+    published = False
+    try:
+        target.rename(backup)
+        try:
+            candidate.rename(target)
+        except BaseException:
+            try:
+                backup.rename(target)
+            except OSError as exc:
+                raise SkillCatalogError(f"无法恢复原 Skill，备份保留在：{backup}") from exc
+            raise
+        published = True
+    finally:
+        if published or not backup.exists():
+            try:
+                shutil.rmtree(backup_dir)
+            except OSError:
+                logger.warning("Could not clean up skill staging directory: %s", backup_dir, exc_info=True)
 
 
 def create_local_skill(
@@ -866,19 +945,16 @@ def create_local_skill(
 ) -> SkillEntry:
     """Create (or overwrite) a local server-managed skill in ``skills/<name>/SKILL.md``."""
     valid_name = validate_skill_name(name)
-    root, target = _safe_local_skill_dir(valid_name, skills_dir)
-    if target.exists() and not overwrite:
-        raise SkillCatalogError(f"本地已存在同名 Skill：{valid_name}")
-
     fm: dict[str, Any] = dict(extra_frontmatter or {})
     fm["name"] = valid_name
     fm["description"] = description.strip()
     raw = render_skill_markdown(fm, body)
 
-    root.mkdir(parents=True, exist_ok=True)
-    target.mkdir(parents=True, exist_ok=True)
-    (target / "SKILL.md").write_bytes(raw)
-    return _build_entry(target, valid_name)
+    with _LOCAL_SKILLS_LOCK:
+        _, target = _safe_local_skill_dir(valid_name, skills_dir)
+        if target.exists() and not overwrite:
+            raise SkillCatalogError(f"本地已存在同名 Skill：{valid_name}")
+        return _save_skill_markdown(target, raw)
 
 
 def update_local_skill(
@@ -891,19 +967,19 @@ def update_local_skill(
 ) -> SkillEntry:
     """Update ``SKILL.md`` of an existing local server-managed skill while keeping supporting files."""
     valid_name = validate_skill_name(name)
-    _, target = _safe_local_skill_dir(valid_name, skills_dir)
-    if not (target / "SKILL.md").is_file():
-        raise SkillCatalogError(f"本地不存在该 Skill：{valid_name}")
+    with _LOCAL_SKILLS_LOCK:
+        _, target = _safe_local_skill_dir(valid_name, skills_dir)
+        markdown = target / "SKILL.md"
+        if not markdown.is_file():
+            raise SkillCatalogError(f"本地不存在该 Skill：{valid_name}")
 
-    existing_fm, _ = split_skill_markdown((target / "SKILL.md").read_bytes())
-    merged_fm = dict(existing_fm)
-    if extra_frontmatter:
-        merged_fm.update(extra_frontmatter)
-    merged_fm["name"] = valid_name
-    merged_fm["description"] = description.strip()
-    raw = render_skill_markdown(merged_fm, body)
-    (target / "SKILL.md").write_bytes(raw)
-    return _build_entry(target, valid_name)
+        _assert_safe_file(markdown, target)
+        merged_fm, _ = split_skill_markdown(markdown.read_bytes())
+        if extra_frontmatter:
+            merged_fm.update(extra_frontmatter)
+        merged_fm["name"] = valid_name
+        merged_fm["description"] = description.strip()
+        return _save_skill_markdown(target, render_skill_markdown(merged_fm, body))
 
 
 def import_local_skill(
@@ -919,30 +995,30 @@ def import_local_skill(
     if not (src / "SKILL.md").is_file():
         raise SkillCatalogError(f"所选文件夹根目录缺少 SKILL.md：{src}")
 
-    # Validate everything (frontmatter, name match, symlinks, file/size limits) before copying.
-    validated = _build_entry(src, src.name)
-    root, target = _safe_local_skill_dir(validated.name, skills_dir)
-
-    if target.exists():
-        if src.resolve() == target.resolve():
+    with _LOCAL_SKILLS_LOCK:
+        validated = _build_entry(src, src.name)
+        root, target = _safe_local_skill_dir(validated.name, skills_dir)
+        if validated.root_path == target:
             return validated
-        if not overwrite:
+        if target.exists() and not overwrite:
             raise SkillCatalogError(f"服务端本地已存在同名 Skill：{validated.name}")
-        shutil.rmtree(target)
+        if root.is_relative_to(validated.root_path):
+            raise SkillCatalogError("导入来源不能包含本地 Skills 目录")
 
-    root.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(src, target, symlinks=False)
-    return _build_entry(target, validated.name)
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=_STAGING_PREFIX, dir=root, ignore_cleanup_errors=True) as temp:
+            candidate = Path(temp) / validated.name
+            shutil.copytree(validated.root_path, candidate, symlinks=True)
+            entry = _entry_at(_build_entry(candidate, validated.name), target)
+            _replace_skill_directory(candidate, target)
+            return entry
 
 
 def delete_local_skill(name: str, *, skills_dir: Path | None = None) -> None:
     """Delete a local server-managed skill directory under ``skills/``."""
     valid_name = validate_skill_name(name)
-    root, target = _safe_local_skill_dir(valid_name, skills_dir)
-    if not target.exists():
-        raise SkillCatalogError(f"本地不存在该 Skill：{valid_name}")
-    resolved_root = root.resolve(strict=True)
-    resolved_target = target.resolve(strict=True)
-    if resolved_target.parent != resolved_root:
-        raise SkillCatalogError(f"拒绝删除目录外的路径：{target}")
-    shutil.rmtree(resolved_target)
+    with _LOCAL_SKILLS_LOCK:
+        _, target = _safe_local_skill_dir(valid_name, skills_dir)
+        if not target.exists():
+            raise SkillCatalogError(f"本地不存在该 Skill：{valid_name}")
+        shutil.rmtree(target)

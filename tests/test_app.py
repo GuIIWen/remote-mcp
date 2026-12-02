@@ -77,6 +77,30 @@ class CopyNodeTests(unittest.TestCase):
         self.assertTrue(editor.dirty)
 
 
+class AllowlistEditorTests(unittest.TestCase):
+    def test_empty_restriction_survives_save_and_can_be_disabled_explicitly(self):
+        editor = SimpleNamespace(
+            current=("sec", config_editor.SEC_HOSTS),
+            cfg={"hosts": {"allowed": ["sample"]}},
+            allowed_text=mock.Mock(**{"get.return_value": " \n "}),
+            allow_all=mock.Mock(**{"get.return_value": False}),
+        )
+        self.assertTrue(ConfigEditor.commit(editor))
+        self.assertEqual(editor.cfg["hosts"]["allowed"], [])
+        editor.allow_all.get.return_value = True
+        self.assertTrue(ConfigEditor.commit(editor))
+        self.assertNotIn("hosts", editor.cfg)
+
+    def test_add_node_preserves_deny_all(self):
+        editor = SimpleNamespace(
+            cfg={"host": {}, "hosts": {"allowed": []}},
+            commit=mock.Mock(return_value=True), refresh_list=mock.Mock(), select=mock.Mock(),
+        )
+        ConfigEditor.add_node(editor)
+        self.assertEqual(editor.cfg["hosts"]["allowed"], [])
+        self.assertEqual(editor.cfg["host"]["node1"]["access"], "read_only")
+
+
 class AuthRecoveryTests(unittest.TestCase):
     def test_pending_auth_recovers_normal_minimization_but_respects_tray(self):
         for in_tray, bastion in ((False, None), (False, "jump-a"), (True, None)):

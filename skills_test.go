@@ -227,6 +227,11 @@ func TestSkillsExtensionOverHTTP(t *testing.T) {
 
 func testSkillsRPC(t *testing.T, server *httptest.Server, version, method string, params map[string]any) map[string]any {
 	t.Helper()
+	return testSkillsRPCStatus(t, server, version, method, params, http.StatusOK)
+}
+
+func testSkillsRPCStatus(t *testing.T, server *httptest.Server, version, method string, params map[string]any, wantStatus int) map[string]any {
+	t.Helper()
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -251,6 +256,10 @@ func testSkillsRPC(t *testing.T, server *httptest.Server, version, method string
 		req.Header.Set("Mcp-Method", method)
 		if method == "resources/read" {
 			req.Header.Set("Mcp-Name", params["uri"].(string))
+		} else if method == "prompts/get" {
+			if name, ok := params["name"].(string); ok {
+				req.Header.Set("Mcp-Name", name)
+			}
 		}
 	}
 	response, err := server.Client().Do(req)
@@ -262,12 +271,161 @@ func testSkillsRPC(t *testing.T, server *httptest.Server, version, method string
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.StatusCode != http.StatusOK {
-		t.Fatal(fmt.Errorf("%s status %d: %q", method, response.StatusCode, raw))
+	if response.StatusCode != wantStatus {
+		t.Fatal(fmt.Errorf("%s status %d (want %d): %q", method, response.StatusCode, wantStatus, raw))
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		t.Fatalf("%s invalid body %q: %v", method, raw, err)
 	}
 	return payload
+}
+
+func TestNestedSkillMDIsSubTemplateNotExtraSkill(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "parent-skill")
+	testSkillFile(t, filepath.Join(parent, skillManifest), []byte("---\nname: parent-skill\ndescription: Parent\n---\n# P\n"))
+	childBytes := []byte("---\nname: child-skill\ndescription: Child\n---\n# C\n")
+	testSkillFile(t, filepath.Join(parent, "examples", "child-skill", skillManifest), childBytes)
+	testSkillFile(t, filepath.Join(parent, "examples", "deep", "x", skillManifest), []byte("# not a template\n"))
+
+	include := false
+	cat := newSkillsCatalog(filepath.Join(root, "__unused_local__"), func() SkillsConfig {
+		return SkillsConfig{Dirs: []string{root}, IncludeBundled: &include}
+	})
+	entries := cat.List()
+	if len(entries) != 1 || entries[0].Name != "parent-skill" {
+		t.Fatalf("expected only parent-skill, got %#v", entries)
+	}
+	templates := skillTemplates(entries[0])
+	if len(templates) != 1 || templates[0] != "child-skill" {
+		t.Fatalf("unexpected sub-templates: %#v", templates)
+	}
+	_, data, err := cat.Read("skill://parent-skill/examples/child-skill/SKILL.md")
+	if err != nil || !bytes.Equal(data, childBytes) {
+		t.Fatalf("failed reading sub-template SKILL.md: %q %v", data, err)
+	}
+}
+
+func TestSkillPromptsAndInstructionsOverHTTP(t *testing.T) {
+	skillsRoot := t.TempDir()
+	localDir := t.TempDir()
+
+	testSkillFile(t, filepath.Join(skillsRoot, "alpha-skill", skillManifest), []byte("---\nname: alpha-skill\ndescription: Alpha test skill\n---\n\n# Alpha\n"))
+	testSkillFile(t, filepath.Join(skillsRoot, "beta-skill", skillManifest), []byte("---\nname: beta-skill\ndescription: Beta test skill\n---\n\n# Beta\n"))
+	testSkillFile(t, filepath.Join(skillsRoot, "beta-skill", "examples", "tpl-one", skillManifest), []byte("---\nname: tpl-one\ndescription: Template one\n---\n\n# Tpl One Body\n"))
+	testSkillFile(t, filepath.Join(skillsRoot, "beta-skill", "examples", "tpl-two", skillManifest), []byte("# Tpl Two Without Frontmatter\n"))
+
+	catalog := newSkillsCatalog(localDir, func() SkillsConfig {
+		return SkillsConfig{Dirs: []string{skillsRoot}}
+	})
+	server := mcp.NewServer(&mcp.Implementation{Name: "remote-linux", Version: "0.2.0"}, &mcp.ServerOptions{Capabilities: skillsCapabilities()})
+	catalog.Register(server, "remote-linux")
+	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	httpServer := httptest.NewServer(catalog.Wrap(stream))
+	defer httpServer.Close()
+
+	modern := func(method string, args map[string]any) map[string]any {
+		t.Helper()
+		return testSkillsRPC(t, httpServer, modernSkillsProtocol, method, args)
+	}
+	readResult := func(response map[string]any) map[string]any {
+		t.Helper()
+		res, ok := response["result"].(map[string]any)
+		if !ok {
+			t.Fatalf("expected result, got %#v", response)
+		}
+		return res
+	}
+
+	disc := readResult(modern("server/discover", nil))
+	instr, _ := disc["instructions"].(string)
+	for _, want := range []string{
+		"ReadMcpResourceTool",
+		"- alpha-skill: Alpha test skill (skill://alpha-skill/SKILL.md)",
+		"tpl-one, tpl-two",
+	} {
+		if !strings.Contains(instr, want) {
+			t.Fatalf("server/discover instructions missing %q:\n%s", want, instr)
+		}
+	}
+	if strings.Contains(instr, "skill://beta-skill/examples/tpl-one/SKILL.md)") {
+		t.Fatalf("sub-template should not be listed as top-level skill:\n%s", instr)
+	}
+
+	// Legacy initialize also carries live instructions.
+	legacyInit := readResult(testSkillsRPC(t, httpServer, legacySkillsProtocol, "initialize", map[string]any{
+		"protocolVersion": legacySkillsProtocol,
+		"clientInfo":      map[string]any{"name": "legacy-client", "version": "1.0.0"},
+		"capabilities":    map[string]any{},
+	}))
+	legacyInstr, _ := legacyInit["instructions"].(string)
+	if !strings.Contains(legacyInstr, "- beta-skill: Beta test skill (skill://beta-skill/SKILL.md)") || !strings.Contains(legacyInstr, "tpl-one, tpl-two") {
+		t.Fatalf("legacy initialize instructions unexpected:\n%s", legacyInstr)
+	}
+
+	// prompts/list exposes each skill + optional template arg for beta-skill.
+	promptsRaw := readResult(modern("prompts/list", nil))["prompts"].([]any)
+	prompts := map[string]map[string]any{}
+	for _, item := range promptsRaw {
+		p := item.(map[string]any)
+		prompts[p["name"].(string)] = p
+	}
+	for _, name := range []string{"alpha-skill", "beta-skill", "remote-linux-mcp"} {
+		if _, ok := prompts[name]; !ok {
+			t.Fatalf("prompts/list missing %q: %#v", name, prompts)
+		}
+	}
+	if args, _ := prompts["alpha-skill"]["arguments"].([]any); len(args) != 0 {
+		t.Fatalf("alpha-skill should have no arguments: %#v", args)
+	}
+	betaArgs := prompts["beta-skill"]["arguments"].([]any)
+	if len(betaArgs) != 1 || betaArgs[0].(map[string]any)["name"] != "template" || !strings.Contains(betaArgs[0].(map[string]any)["description"].(string), "tpl-one, tpl-two") {
+		t.Fatalf("unexpected beta-skill prompt arguments: %#v", betaArgs)
+	}
+
+	promptText := func(res map[string]any) string {
+		msgs := readResult(res)["messages"].([]any)
+		return msgs[0].(map[string]any)["content"].(map[string]any)["text"].(string)
+	}
+
+	body := promptText(modern("prompts/get", map[string]any{"name": "beta-skill"}))
+	if !strings.Contains(strings.Split(body, "\n")[0], `uri="skill://beta-skill/<相对路径>"`) || !strings.Contains(body, "# Beta") || strings.Contains(body, "description:") {
+		t.Fatalf("unexpected beta-skill prompt body:\n%s", body)
+	}
+
+	tplOne := promptText(modern("prompts/get", map[string]any{"name": "beta-skill", "arguments": map[string]any{"template": "tpl-one"}}))
+	if !strings.Contains(strings.Split(tplOne, "\n")[0], `uri="skill://beta-skill/examples/tpl-one/<相对路径>"`) || !strings.Contains(tplOne, "# Tpl One Body") {
+		t.Fatalf("unexpected tpl-one prompt body:\n%s", tplOne)
+	}
+
+	tplTwo := promptText(modern("prompts/get", map[string]any{"name": "beta-skill", "arguments": map[string]any{"template": "tpl-two"}}))
+	if !strings.Contains(tplTwo, "# Tpl Two Without Frontmatter") {
+		t.Fatalf("unexpected tpl-two prompt body:\n%s", tplTwo)
+	}
+
+	// Invalid template returns HTTP 400 + JSON-RPC -32602 listing valid templates.
+	bad := testSkillsRPCStatus(t, httpServer, modernSkillsProtocol, "prompts/get", map[string]any{"name": "beta-skill", "arguments": map[string]any{"template": "nope"}}, http.StatusBadRequest)
+	errObj, ok := bad["error"].(map[string]any)
+	if !ok || errObj["code"] != float64(-32602) || !strings.Contains(errObj["message"].(string), "tpl-one, tpl-two") {
+		t.Fatalf("expected invalid template error, got %#v", bad)
+	}
+
+	// Live update: newly created local skill appears immediately in prompts/list and next handshake instructions.
+	if _, err := catalog.Create("gamma-skill", "Gamma live", "# G\n"); err != nil {
+		t.Fatal(err)
+	}
+	foundGamma := false
+	for _, item := range readResult(modern("prompts/list", nil))["prompts"].([]any) {
+		if item.(map[string]any)["name"] == "gamma-skill" {
+			foundGamma = true
+		}
+	}
+	if !foundGamma {
+		t.Fatal("newly created gamma-skill missing from live prompts/list")
+	}
+	nextInstr := readResult(modern("server/discover", nil))["instructions"].(string)
+	if !strings.Contains(nextInstr, "- gamma-skill: Gamma live") {
+		t.Fatalf("newly created gamma-skill missing from live instructions:\n%s", nextInstr)
+	}
 }

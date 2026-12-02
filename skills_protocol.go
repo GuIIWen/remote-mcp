@@ -9,6 +9,8 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -26,6 +28,7 @@ const (
 
 func skillsCapabilities() *mcp.ServerCapabilities {
 	return &mcp.ServerCapabilities{
+		Prompts:    &mcp.PromptCapabilities{},
 		Extensions: map[string]any{skillsExtensionID: map[string]any{"directoryRead": true}},
 	}
 }
@@ -50,7 +53,11 @@ func skillWire(entry SkillEntry) skillWireEntry {
 	return out
 }
 
-func (c *skillsCatalog) Register(srv *mcp.Server) {
+func (c *skillsCatalog) Register(srv *mcp.Server, serverName ...string) {
+	name := "remote-linux"
+	if len(serverName) > 0 && serverName[0] != "" {
+		name = serverName[0]
+	}
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
 		URITemplate: "skill://{+path}", Name: "skill-file",
 		Description: "Read a file belonging to a skill published by this server.",
@@ -75,32 +82,134 @@ func (c *skillsCatalog) Register(srv *mcp.Server) {
 
 	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method != "resources/list" {
-				return next(ctx, method, req)
-			}
-			base, err := next(ctx, method, req)
-			if err != nil {
-				return nil, err
-			}
-			result := base.(*mcp.ListResourcesResult)
-			seen := make(map[string]bool, len(result.Resources))
-			for _, resource := range result.Resources {
-				seen[resource.URI] = true
-			}
-			for _, entry := range c.List() {
-				for _, file := range entry.Resources {
-					if seen[file.URI] {
+			switch method {
+			case "initialize":
+				base, err := next(ctx, method, req)
+				if err != nil {
+					return nil, err
+				}
+				if result, ok := base.(*mcp.InitializeResult); ok {
+					result.Instructions = c.Instructions(name)
+				}
+				return base, nil
+			case "server/discover":
+				base, err := next(ctx, method, req)
+				if err != nil {
+					return nil, err
+				}
+				if result, ok := base.(*mcp.DiscoverResult); ok {
+					result.Instructions = c.Instructions(name)
+				}
+				return base, nil
+			case "resources/list":
+				base, err := next(ctx, method, req)
+				if err != nil {
+					return nil, err
+				}
+				result := base.(*mcp.ListResourcesResult)
+				seen := make(map[string]bool, len(result.Resources))
+				for _, resource := range result.Resources {
+					seen[resource.URI] = true
+				}
+				for _, entry := range c.List() {
+					for _, file := range entry.Resources {
+						if seen[file.URI] {
+							continue
+						}
+						seen[file.URI] = true
+						resName, desc := file.RelativePath, "Agent Skill file for "+entry.Name
+						if file.RelativePath == skillManifest {
+							resName, desc = entry.Name, entry.Description
+						}
+						result.Resources = append(result.Resources, &mcp.Resource{URI: file.URI, Name: resName, Description: desc, MIMEType: file.MIMEType})
+					}
+				}
+				return result, nil
+			case "prompts/list":
+				base, err := next(ctx, method, req)
+				if err != nil {
+					return nil, err
+				}
+				result := base.(*mcp.ListPromptsResult)
+				seen := make(map[string]bool, len(result.Prompts))
+				for _, prompt := range result.Prompts {
+					seen[prompt.Name] = true
+				}
+				for _, entry := range c.List() {
+					if seen[entry.Name] {
 						continue
 					}
-					seen[file.URI] = true
-					name, desc := file.RelativePath, "Agent Skill file for "+entry.Name
-					if file.RelativePath == skillManifest {
-						name, desc = entry.Name, entry.Description
+					seen[entry.Name] = true
+					var args []*mcp.PromptArgument
+					if templates := skillTemplates(entry); len(templates) > 0 {
+						args = []*mcp.PromptArgument{{
+							Name:        "template",
+							Required:    false,
+							Description: "可选子模板：" + strings.Join(templates, ", "),
+						}}
 					}
-					result.Resources = append(result.Resources, &mcp.Resource{URI: file.URI, Name: name, Description: desc, MIMEType: file.MIMEType})
+					result.Prompts = append(result.Prompts, &mcp.Prompt{
+						Name:        entry.Name,
+						Description: entry.Description,
+						Arguments:   args,
+					})
 				}
+				return result, nil
+			case "prompts/get":
+				base, err := next(ctx, method, req)
+				if err == nil {
+					return base, nil
+				}
+				params, ok := req.GetParams().(*mcp.GetPromptParams)
+				if !ok || params == nil {
+					return nil, err
+				}
+				var matched *SkillEntry
+				for _, entry := range c.List() {
+					if entry.Name == params.Name {
+						copied := entry
+						matched = &copied
+						break
+					}
+				}
+				if matched == nil {
+					return nil, err
+				}
+				template := ""
+				if params.Arguments != nil {
+					template = params.Arguments["template"]
+				}
+				templates := skillTemplates(*matched)
+				if template != "" && !slices.Contains(templates, template) {
+					available := "（无）"
+					if len(templates) > 0 {
+						available = strings.Join(templates, ", ")
+					}
+					return nil, &jsonrpc.Error{
+						Code:    jsonrpc.CodeInvalidParams,
+						Message: fmt.Sprintf("skill %q 没有子模板 %q；可选：%s", matched.Name, template, available),
+					}
+				}
+				dirRel := matched.relative
+				if template != "" {
+					dirRel = path.Join(matched.relative, "examples", template)
+				}
+				dirURI := skillURI(dirRel)
+				_, data, readErr := c.Read(dirURI + "/" + skillManifest)
+				if readErr != nil {
+					return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: readErr.Error()}
+				}
+				hint := fmt.Sprintf("本 skill 的附属文件（references/ 等）用 ReadMcpResourceTool(server=%q, uri=\"%s/<相对路径>\") 读取。", name, dirURI)
+				return &mcp.GetPromptResult{
+					Description: matched.Description,
+					Messages: []*mcp.PromptMessage{{
+						Role:    "user",
+						Content: &mcp.TextContent{Text: hint + "\n\n" + markdownBody(data)},
+					}},
+				}, nil
+			default:
+				return next(ctx, method, req)
 			}
-			return result, nil
 		}
 	})
 }

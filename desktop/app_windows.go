@@ -71,7 +71,6 @@ type application struct {
 	reconnect    *walk.PushButton
 	startAction    *walk.Action
 	stopAction     *walk.Action
-	restart        *walk.Action
 	relaunchAction *walk.Action
 	reconnectAll   *walk.Action
 	check          *walk.Action
@@ -161,12 +160,11 @@ func (a *application) create() error {
 			Menu{Text: "服务", Items: []MenuItem{
 				Action{AssignTo: &a.startAction, Text: "启动服务", OnTriggered: a.start},
 				Action{AssignTo: &a.stopAction, Text: "停止服务", OnTriggered: a.stop},
-				Action{AssignTo: &a.restart, Text: "重启服务", OnTriggered: a.restartService},
-				Action{AssignTo: &a.relaunchAction, Text: "重启应用", OnTriggered: a.relaunchApp},
 				Action{AssignTo: &a.reconnectAll, Text: "重新连接节点", OnTriggered: func() {
 					a.operate("重新连接节点", a.backend.ReconnectAll)
 				}},
 				Separator{},
+				Action{AssignTo: &a.relaunchAction, Text: "重启应用", OnTriggered: a.relaunchApp},
 				Action{Text: "退出", OnTriggered: a.requestExit},
 			}},
 			Menu{Text: "配置", Items: []MenuItem{
@@ -414,15 +412,6 @@ func (a *application) startBackend() error {
 }
 
 func (a *application) stop() { a.lifecycle("stopping", a.backend.Stop) }
-
-func (a *application) restartService() {
-	a.lifecycle("starting", func() error {
-		if err := a.backend.Stop(); err != nil {
-			return err
-		}
-		return a.startBackend()
-	})
-}
 
 func (a *application) relaunchApp() {
 	if a.closing.Load() {
@@ -701,7 +690,7 @@ func (a *application) updateActions() {
 		action  *walk.Action
 		enabled bool
 	}{
-		{a.startAction, state == "stopped"}, {a.stopAction, running}, {a.restart, running},
+		{a.startAction, state == "stopped"}, {a.stopAction, running},
 		{a.relaunchAction, a.uiTransition == ""},
 		{a.reconnectAll, running && !a.nodeBusy}, {a.check, running && !a.checking},
 		{a.copyURL, running}, {a.copyClaude, running}, {a.copyCodex, running}, {a.trayStop, running},

@@ -191,6 +191,10 @@ func (c *skillsCatalog) scan(settings SkillsConfig) []SkillEntry {
 					}
 					entries = append(entries, entry)
 				}
+				// A skill directory is not searched further: SKILL.md files
+				// nested inside it (e.g. examples/<name>/SKILL.md sub-templates)
+				// stay plain skill files rather than becoming extra skills.
+				return fs.SkipDir
 			}
 			return nil
 		})
@@ -535,4 +539,64 @@ func buildSkillEntry(filesystem fs.FS, root, relative, origin, diskDir string, r
 	}
 	sort.Slice(entry.Resources, func(i, j int) bool { return entry.Resources[i].RelativePath < entry.Resources[j].RelativePath })
 	return entry, nil
+}
+
+// skillTemplates returns the sorted sub-template names under examples/<name>/SKILL.md.
+func skillTemplates(entry SkillEntry) []string {
+	var templates []string
+	for _, res := range entry.Resources {
+		parts := strings.Split(res.RelativePath, "/")
+		if len(parts) == 3 && parts[0] == "examples" && parts[2] == skillManifest {
+			templates = append(templates, parts[1])
+		}
+	}
+	return templates
+}
+
+func markdownBody(data []byte) string {
+	if _, body, err := splitSkillMarkdown(data); err == nil {
+		return body
+	}
+	return strings.ToValidUTF8(string(data), "\uFFFD")
+}
+
+func truncateSkillRunes(s string, maxRunes int) string {
+	end := 0
+	for range maxRunes {
+		if end >= len(s) {
+			break
+		}
+		_, size := utf8.DecodeRuneInString(s[end:])
+		end += size
+	}
+	return s[:end]
+}
+
+// Instructions builds the live skill-directory server instructions sent on
+// initialize and server/discover handshakes.
+func (c *skillsCatalog) Instructions(serverName string) string {
+	entries := c.List()
+	if len(entries) == 0 {
+		return ""
+	}
+	if serverName == "" {
+		serverName = "remote-linux"
+	}
+	lines := []string{
+		fmt.Sprintf(
+			"以下 Agent Skills 通过 %s MCP 提供。任务匹配某个 skill 时，用 ReadMcpResourceTool(server=%q, uri=\"skill://<名字>/SKILL.md\") 读取（URI 见每行末尾），也可用 /mcp__%s__<名字> 调用。",
+			serverName, serverName, serverName,
+		),
+	}
+	for _, entry := range entries {
+		desc := strings.Join(strings.Fields(entry.Description), " ")
+		if utf8.RuneCountInString(desc) > 200 {
+			desc = truncateSkillRunes(desc, 200) + "…"
+		}
+		lines = append(lines, fmt.Sprintf("- %s: %s (%s)", entry.Name, desc, entry.URI))
+		if templates := skillTemplates(entry); len(templates) > 0 {
+			lines = append(lines, "  子模板（template 参数）: "+strings.Join(templates, ", "))
+		}
+	}
+	return strings.Join(lines, "\n")
 }

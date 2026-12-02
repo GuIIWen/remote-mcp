@@ -1,6 +1,8 @@
 # Local configuration and credentials
 config.toml
 config.toml.bak
+nodes.yaml
+/skills/
 /fixture_ed25519
 /fixture_known_hosts
 

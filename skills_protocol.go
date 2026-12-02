@@ -1,0 +1,319 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	skillsExtensionID    = "io.modelcontextprotocol/skills"
+	modernSkillsProtocol = "2026-07-28"
+	legacySkillsProtocol = "2025-11-25"
+	skillsVersionKey     = "io.modelcontextprotocol/protocolVersion"
+)
+
+func skillsCapabilities() *mcp.ServerCapabilities {
+	return &mcp.ServerCapabilities{
+		Extensions: map[string]any{skillsExtensionID: map[string]any{"directoryRead": true}},
+	}
+}
+
+type skillWireEntry struct {
+	URI         string          `json:"uri"`
+	Frontmatter map[string]any  `json:"frontmatter"`
+	Resources   []skillWireFile `json:"resources"`
+}
+
+type skillWireFile struct {
+	URI    string `json:"uri"`
+	Digest string `json:"digest"`
+	Size   int    `json:"size"`
+}
+
+func skillWire(entry SkillEntry) skillWireEntry {
+	out := skillWireEntry{URI: entry.URI, Frontmatter: entry.Frontmatter, Resources: make([]skillWireFile, len(entry.Resources))}
+	for i, file := range entry.Resources {
+		out.Resources[i] = skillWireFile{file.URI, file.Digest, file.Size}
+	}
+	return out
+}
+
+func (c *skillsCatalog) Register(srv *mcp.Server) {
+	srv.AddResourceTemplate(&mcp.ResourceTemplate{
+		URITemplate: "skill://{+path}", Name: "skill-file",
+		Description: "Read a file belonging to a skill published by this server.",
+		MIMEType:    "text/markdown",
+	}, func(_ context.Context, request *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		uri := request.Params.URI
+		file, raw, err := c.Read(uri)
+		if err != nil {
+			return nil, &jsonrpc.Error{Code: mcp.CodeResourceNotFound, Message: "skill resource is unavailable"}
+		}
+		response := &mcp.ResourceContents{URI: uri, MIMEType: file.MIMEType}
+		if textualSkillMIME(file.MIMEType) {
+			if !utf8.Valid(raw) {
+				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "skill text resource must be valid UTF-8"}
+			}
+			response.Text = string(raw)
+		} else {
+			response.Blob = raw
+		}
+		return &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{response}}, nil
+	})
+
+	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			if method != "resources/list" {
+				return next(ctx, method, req)
+			}
+			base, err := next(ctx, method, req)
+			if err != nil {
+				return nil, err
+			}
+			result := base.(*mcp.ListResourcesResult)
+			seen := make(map[string]bool, len(result.Resources))
+			for _, resource := range result.Resources {
+				seen[resource.URI] = true
+			}
+			for _, entry := range c.List() {
+				for _, file := range entry.Resources {
+					if seen[file.URI] {
+						continue
+					}
+					seen[file.URI] = true
+					name, desc := file.RelativePath, "Agent Skill file for "+entry.Name
+					if file.RelativePath == skillManifest {
+						name, desc = entry.Name, entry.Description
+					}
+					result.Resources = append(result.Resources, &mcp.Resource{URI: file.URI, Name: name, Description: desc, MIMEType: file.MIMEType})
+				}
+			}
+			return result, nil
+		}
+	})
+}
+
+func textualSkillMIME(kind string) bool {
+	switch kind {
+	case "application/json", "application/xml", "application/toml", "application/javascript":
+		return true
+	}
+	return strings.HasPrefix(kind, "text/") || strings.HasSuffix(kind, "+json") || strings.HasSuffix(kind, "+xml")
+}
+
+type skillRPC struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type skillRPCParams struct {
+	URI    string                     `json:"uri"`
+	Cursor *string                    `json:"cursor"`
+	Meta   map[string]json.RawMessage `json:"_meta"`
+}
+
+type skillRPCError struct {
+	Code    int64  `json:"code"`
+	Message string `json:"message"`
+}
+
+func isSkillsMethod(method string) bool {
+	switch method {
+	case "skills/list", "skills/get", "resources/directory/read":
+		return true
+	}
+	return false
+}
+
+// Wrap only handles the three extension methods. The pinned SDK handles base
+// methods and owns session negotiation, resources/read, and resources/list.
+func (c *skillsCatalog) Wrap(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		method := r.Header.Get("Mcp-Method")
+		if r.Method != http.MethodPost || method != "" && !isSkillsMethod(method) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			var overLimit *http.MaxBytesError
+			if errors.As(err, &overLimit) {
+				http.Error(w, "MCP request body exceeds the limit", http.StatusRequestEntityTooLarge)
+			} else {
+				http.Error(w, "cannot read MCP request", http.StatusBadRequest)
+			}
+			return
+		}
+		_ = r.Body.Close()
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		var request skillRPC
+		if json.Unmarshal(body, &request) != nil || !isSkillsMethod(request.Method) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		contentType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if contentType != "application/json" || request.JSONRPC != "2.0" {
+			http.Error(w, "invalid MCP extension request", http.StatusBadRequest)
+			return
+		}
+		accept := r.Header.Get("Accept")
+		if !strings.Contains(accept, "application/json") && !strings.Contains(accept, "*/*") {
+			http.Error(w, "MCP extension requires an application/json response", http.StatusNotAcceptable)
+			return
+		}
+		// Like other MCP requests, notifications receive a transport acknowledgement.
+		if len(request.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		var params skillRPCParams
+		if len(request.Params) != 0 {
+			if err := json.Unmarshal(request.Params, &params); err != nil {
+				writeSkillRPC(w, request.ID, nil, invalidSkillParams("invalid extension parameters"))
+				return
+			}
+		}
+		headerVersion := r.Header.Get("Mcp-Protocol-Version")
+		var metaVersion string
+		if raw, ok := params.Meta[skillsVersionKey]; ok && json.Unmarshal(raw, &metaVersion) != nil {
+			http.Error(w, "invalid MCP version metadata", http.StatusBadRequest)
+			return
+		}
+		modern := headerVersion == modernSkillsProtocol || metaVersion != ""
+		if modern {
+			if metaVersion != modernSkillsProtocol || headerVersion != modernSkillsProtocol || method != request.Method {
+				http.Error(w, "inconsistent MCP extension protocol metadata", http.StatusBadRequest)
+				return
+			}
+		} else if headerVersion != "" && headerVersion != legacySkillsProtocol {
+			http.Error(w, "unsupported MCP extension protocol", http.StatusBadRequest)
+			return
+		}
+		result, rpcErr := c.extensionResult(request.Method, params, modern)
+		writeSkillRPC(w, request.ID, result, rpcErr)
+	})
+}
+
+func writeSkillRPC(w http.ResponseWriter, id json.RawMessage, result map[string]any, failure *skillRPCError) {
+	w.Header().Set("Content-Type", "application/json")
+	response := map[string]any{"jsonrpc": "2.0", "id": id}
+	if failure != nil {
+		response["error"] = failure
+	} else {
+		response["result"] = result
+	}
+	_ = json.NewEncoder(w).Encode(response)
+}
+
+func invalidSkillParams(message string) *skillRPCError {
+	return &skillRPCError{Code: jsonrpc.CodeInvalidParams, Message: message}
+}
+
+func (c *skillsCatalog) extensionResult(method string, params skillRPCParams, modern bool) (map[string]any, *skillRPCError) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	config := c.current()
+	entries := c.scan(config)
+	result := map[string]any{}
+	if modern {
+		ttl, scope := config.cacheInfo()
+		result["resultType"], result["ttlMs"], result["cacheScope"] = "complete", ttl, scope
+	}
+
+	switch method {
+	case "skills/list":
+		start, end, err := pageSkillResources(params.Cursor, len(entries), config.pageSize())
+		if err != nil {
+			return nil, invalidSkillParams(err.Error())
+		}
+		items := make([]skillWireEntry, 0, end-start)
+		for _, entry := range entries[start:end] {
+			items = append(items, skillWire(entry))
+		}
+		result["skills"] = items
+		if end < len(entries) {
+			result["nextCursor"] = strconv.Itoa(end)
+		}
+	case "skills/get":
+		parts, valid := skillURIParts(params.URI)
+		if !valid || len(parts) < 2 || parts[len(parts)-1] != skillManifest {
+			return nil, invalidSkillParams("expected a skill URI ending in /SKILL.md")
+		}
+		for _, entry := range entries {
+			if entry.URI == params.URI {
+				result["skill"] = skillWire(entry)
+				return result, nil
+			}
+		}
+		return nil, invalidSkillParams("no skill is served at that URI")
+	case "resources/directory/read":
+		children, found := skillDirectory(entries, params.URI)
+		if !found {
+			return nil, invalidSkillParams("URI is not a skill directory resource")
+		}
+		start, end, err := pageSkillResources(params.Cursor, len(children), config.pageSize())
+		if err != nil {
+			return nil, invalidSkillParams(err.Error())
+		}
+		result["resources"] = append(make([]skillDirectoryResource, 0, end-start), children[start:end]...)
+		if end < len(children) {
+			result["nextCursor"] = strconv.Itoa(end)
+		}
+	default:
+		return nil, &skillRPCError{Code: jsonrpc.CodeMethodNotFound, Message: "unknown extension method"}
+	}
+	return result, nil
+}
+
+func pageSkillResources(cursor *string, total, size int) (start, end int, err error) {
+	if cursor != nil {
+		if *cursor == "" || strings.IndexFunc(*cursor, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
+			return 0, 0, errors.New("invalid cursor")
+		}
+		start, err = strconv.Atoi(*cursor)
+		if err != nil || start >= max(1, total) {
+			return 0, 0, fmt.Errorf("invalid cursor %q", *cursor)
+		}
+	}
+	return start, start + min(size, total-start), nil
+}
+
+func skillDirectory(entries []SkillEntry, uri string) ([]skillDirectoryResource, bool) {
+	parts, valid := skillURIParts(uri)
+	if !valid {
+		return nil, false
+	}
+	dir := strings.Join(parts, "/")
+	var longest int
+	var closest *SkillEntry
+	for i := range entries {
+		entry := &entries[i]
+		if (dir == entry.relative || strings.HasPrefix(dir, entry.relative+"/")) && len(entry.relative) > longest {
+			closest, longest = entry, len(entry.relative)
+		}
+	}
+	if closest == nil {
+		return nil, false
+	}
+	relative := strings.TrimPrefix(dir, closest.relative)
+	relative = strings.TrimPrefix(relative, "/")
+	if relative == "" {
+		relative = "."
+	}
+	children, exists := closest.dirs[relative]
+	return children, exists
+}

@@ -50,7 +50,10 @@ func TestLegacyAndModernMCP(t *testing.T) {
 			names = append(names, tool.Name)
 		}
 		slices.Sort(names)
-		if !slices.Equal(names, []string{"list_hosts", "read_file"}) {
+		if !slices.Equal(names, []string{
+			"edit_file", "exec", "glob_files", "grep", "list_hosts",
+			"read_file", "reload_config", "reset_connections", "write_file",
+		}) {
 			t.Fatalf("%s tools = %v", version, names)
 		}
 	}
@@ -62,7 +65,8 @@ func TestMCPReadThroughSSHAndSFTP(t *testing.T) {
 	server := startHTTP(t, cfg, 5*time.Second)
 
 	hosts, failed := callTool(t, server, "list_hosts", map[string]any{})
-	if failed || !strings.Contains(hosts, "lab-1: direct, access=read_only") || strings.Contains(hosts, key) {
+	if failed || !strings.Contains(hosts, "lab-1: direct ") ||
+		!strings.Contains(hosts, "access=full") || strings.Contains(hosts, key) {
 		t.Fatalf("list_hosts returned %q error=%v", hosts, failed)
 	}
 	if accepted.Load() != 0 {
@@ -125,7 +129,7 @@ func TestSSHDeadlineClosesTransport(t *testing.T) {
 	}()
 
 	got, failed := callTool(t, httpServer, "read_file", map[string]any{"host": "lab-1", "path": "note.txt"})
-	if !failed || !strings.Contains(got, "request timed out") {
+	if !failed || !strings.Contains(got, "timed out") {
 		t.Fatalf("stalled handshake got %q error=%v", got, failed)
 	}
 	select {
@@ -165,13 +169,15 @@ func TestHTTPRejectsUnexpectedHostAndOrigin(t *testing.T) {
 	}
 }
 
-func TestConfigurationRejectsIncompatibleGlobSyntax(t *testing.T) {
-	for _, pattern := range []string{`"[!a]"`, `"[^a]"`, `'lab\*'`} {
-		filename := filepath.Join(t.TempDir(), "fixture.toml")
-		fixtureFile(t, filename, []byte("[hosts]\nallowed = ["+pattern+"]\n"))
-		if _, err := loadConfig(filename); err == nil || !strings.Contains(err.Error(), "wildcards") {
-			t.Errorf("pattern %s got %v", pattern, err)
-		}
+func TestConfigurationUsesPythonFnmatchSemantics(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "fixture.toml")
+	fixtureFile(t, filename, []byte("[hosts]\nallowed = [\"lab-[!a]\"]\n"))
+	cfg, err := loadConfig(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.allowed("lab-a") || !cfg.allowed("lab-b") {
+		t.Fatal("Python-style allowlist negation did not match")
 	}
 }
 

@@ -10,6 +10,8 @@ if not exist "%config%" (
 )
 set "listen=%~2"
 if not defined listen set "listen=127.0.0.1:8766"
+set "mode="
+if /i "%~3"=="-desktop" set "mode=-desktop"
 
 set "go_exe=%REMOTE_MCP_GO_EXE%"
 set "portable=%~dp0..\.tmp\remote-mcp-go-tools"
@@ -28,7 +30,7 @@ if errorlevel 1 (
 
 pushd "%~dp0"
 if errorlevel 1 exit /b 1
-"%go_exe%" run -mod=readonly . -config "%config%" -listen "%listen%"
+"%go_exe%" run -mod=readonly . -config "%config%" -listen "%listen%" %mode%
 set "result=%errorlevel%"
 popd
 exit /b %result%

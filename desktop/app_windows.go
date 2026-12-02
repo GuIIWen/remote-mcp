@@ -1,0 +1,882 @@
+//go:build windows
+
+package desktop
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/lxn/walk"
+	. "github.com/lxn/walk/declarative"
+	"github.com/lxn/win"
+)
+
+const mcpVersion = "2026-07-28"
+
+type rows struct {
+	walk.TableModelBase
+	items [][]string
+}
+
+func (r *rows) RowCount() int { return len(r.items) }
+
+func (r *rows) Value(row, column int) any {
+	return r.items[row][column]
+}
+
+func (r *rows) set(items [][]string) {
+	if reflect.DeepEqual(r.items, items) {
+		return
+	}
+	r.items = items
+	r.PublishRowsReset()
+}
+
+type application struct {
+	backend Backend
+	ctx     context.Context
+	cancel  context.CancelFunc
+	closing atomic.Bool
+	service sync.Mutex
+
+	window       *walk.MainWindow
+	tray         *walk.NotifyIcon
+	status       *walk.Label
+	url          *walk.LineEdit
+	health       *walk.Label
+	actionDetail *walk.Label
+	recovery     *walk.Label
+	recover      *walk.PushButton
+	logView      *walk.TextEdit
+	nodePanel    *walk.Composite
+	nodeTable    *walk.TableView
+	activity     *walk.TableView
+	testNode     *walk.PushButton
+	inspect      *walk.PushButton
+	reconnect    *walk.PushButton
+	startAction  *walk.Action
+	stopAction   *walk.Action
+	restart      *walk.Action
+	reconnectAll *walk.Action
+	check        *walk.Action
+	copyURL      *walk.Action
+	copyClaude   *walk.Action
+	copyCodex    *walk.Action
+	trayStop     *walk.Action
+
+	data          Status
+	uiTransition  string
+	nodeBusy      bool
+	checking      bool
+	allowClose    bool
+	minimizeAgain bool
+	inTray        bool
+	promptGate    chan struct{}
+	pendingAuth   *authentication
+	credentials   *walk.Dialog
+	logCh         chan string
+	logLines      []string
+	nodeRows      rows
+	activityRows  rows
+}
+
+type authentication struct {
+	ctx      context.Context
+	text     string
+	echo     bool
+	complete func(string, error)
+}
+
+// Run opens the Windows desktop application on its own locked UI thread.
+func Run(backend Backend) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	release, err := activateCommonControls()
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := &application{backend: backend, ctx: ctx, cancel: cancel, promptGate: make(chan struct{}, 1), logCh: make(chan string, 256)}
+	if err := a.create(); err != nil {
+		return err
+	}
+	if err := a.createTray(); err != nil {
+		a.log("初始化系统托盘失败: " + err.Error())
+	}
+	if a.tray != nil {
+		defer a.tray.Dispose()
+	}
+	a.refresh()
+	go a.tick()
+	a.window.Run()
+	a.closing.Store(true)
+	return nil
+}
+
+func (a *application) create() error {
+	return (MainWindow{
+		AssignTo: &a.window,
+		Title:    "Remote MCP",
+		Size:     Size{Width: 934, Height: 632},
+		MinSize:  Size{Width: 754, Height: 486},
+		Layout:   VBox{},
+		MenuItems: []MenuItem{
+			Menu{Text: "服务", Items: []MenuItem{
+				Action{AssignTo: &a.startAction, Text: "启动服务", OnTriggered: a.start},
+				Action{AssignTo: &a.stopAction, Text: "停止服务", OnTriggered: a.stop},
+				Action{AssignTo: &a.restart, Text: "重启服务", OnTriggered: a.restartService},
+				Action{AssignTo: &a.reconnectAll, Text: "重新连接节点", OnTriggered: func() {
+					a.operate("重新连接节点", a.backend.ReconnectAll)
+				}},
+				Separator{},
+				Action{Text: "退出", OnTriggered: a.requestExit},
+			}},
+			Menu{Text: "配置", Items: []MenuItem{
+				Action{Text: "配置编辑…", OnTriggered: a.openConfig},
+			}},
+			Menu{Text: "工具", Items: []MenuItem{
+				Action{AssignTo: &a.check, Text: "检查 MCP 接入", OnTriggered: a.checkMCP},
+				Action{AssignTo: &a.copyURL, Text: "复制 MCP 地址", OnTriggered: func() { a.copy(a.data.URL) }},
+				Action{AssignTo: &a.copyClaude, Text: "复制 Claude Code 注册命令", OnTriggered: func() {
+					a.copy("claude mcp add --transport http --scope user remote-linux " + a.data.URL)
+				}},
+				Action{AssignTo: &a.copyCodex, Text: "复制 Codex 注册命令", OnTriggered: func() {
+					a.copy("codex mcp add remote-linux --url " + a.data.URL)
+				}},
+				Separator{},
+				Action{Text: "清空日志", OnTriggered: a.clearLog},
+			}},
+			Menu{Text: "Skills", Items: []MenuItem{
+				Action{Text: "Skills 管理…", OnTriggered: func() { a.openSkills(skillManage) }},
+				Action{Text: "新建 Skill…", OnTriggered: func() { a.openSkills(skillNew) }},
+				Action{Text: "导入 Skill 文件夹…", OnTriggered: func() { a.openSkills(skillImport) }},
+				Separator{},
+				Action{Text: "打开本地 Skills 目录", OnTriggered: a.openSkillsRoot},
+			}},
+		},
+		Children: []Widget{
+			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+				Label{AssignTo: &a.status, Text: "未启动", MinSize: Size{Width: 94}},
+				LineEdit{AssignTo: &a.url, ReadOnly: true, CueBanner: "服务启动后显示地址"},
+			}},
+			Label{AssignTo: &a.health},
+			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+				Label{AssignTo: &a.recovery},
+				PushButton{AssignTo: &a.recover, Text: "重新验证", OnClicked: a.recoverBastion},
+			}},
+			HSplitter{Children: []Widget{
+				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
+					Label{Text: "最近的 AI 操作"},
+					TableView{AssignTo: &a.activity, Model: &a.activityRows,
+						MinSize: Size{Height: 100}, MaxSize: Size{Height: 124},
+						Columns: []TableViewColumn{{Title: "时间", Width: 78}, {Title: "节点", Width: 100},
+							{Title: "操作", Width: 85}, {Title: "结果", Width: 100}},
+						OnCurrentIndexChanged: a.updateActions,
+					},
+					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+						PushButton{AssignTo: &a.inspect, Text: "查看节点状态", OnClicked: a.inspectActivity},
+						HSpacer{},
+						PushButton{Text: "节点面板", OnClicked: func() { a.nodePanel.SetVisible(!a.nodePanel.Visible()) }},
+					}},
+					TextEdit{AssignTo: &a.logView, ReadOnly: true, VScroll: true, MinSize: Size{Height: 145}},
+				}},
+				Composite{AssignTo: &a.nodePanel, Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 320}, Children: []Widget{
+					Label{Text: "节点状态"},
+					TableView{AssignTo: &a.nodeTable, Model: &a.nodeRows, MinSize: Size{Height: 125}, Columns: []TableViewColumn{
+						{Title: "节点", Width: 100}, {Title: "路由", Width: 68}, {Title: "状态", Width: 82}, {Title: "AI 权限", Width: 92},
+					}, OnCurrentIndexChanged: a.updateActions},
+					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+						PushButton{AssignTo: &a.testNode, Text: "测试连接", OnClicked: func() { a.operateNode(false) }},
+						PushButton{AssignTo: &a.reconnect, Text: "重连节点", OnClicked: func() { a.operateNode(true) }},
+					}},
+					Label{AssignTo: &a.actionDetail},
+				}},
+			}},
+		},
+	}).Create()
+}
+
+func (a *application) createTray() error {
+	a.window.Closing().Attach(func(canceled *bool, reason walk.CloseReason) {
+		if a.allowClose {
+			return
+		}
+		*canceled = true
+		if reason != walk.CloseReasonUnknown || a.tray == nil {
+			a.requestExit()
+			return
+		}
+		if a.minimizeAgain {
+			a.hide()
+			return
+		}
+		switch walk.MsgBox(a.window, "关闭窗口", "是否隐藏到系统托盘？\n\n是：隐藏。否：退出应用。取消：保持打开。",
+			walk.MsgBoxYesNoCancel|walk.MsgBoxIconQuestion) {
+		case walk.DlgCmdYes:
+			a.hide()
+		case walk.DlgCmdNo:
+			a.exit(false)
+		}
+	})
+	icon, err := walk.NewIconFromSysDLL("shell32", 18)
+	if err != nil {
+		return err
+	}
+	tray, err := walk.NewNotifyIcon(a.window)
+	if err != nil {
+		icon.Dispose()
+		return err
+	}
+	succeeded := false
+	defer func() {
+		if !succeeded {
+			_ = tray.Dispose()
+			icon.Dispose()
+		}
+	}()
+	if err = tray.SetIcon(icon); err != nil {
+		return err
+	}
+	if err = tray.SetToolTip("Remote MCP"); err != nil {
+		return err
+	}
+	tray.MouseUp().Attach(func(_, _ int, button walk.MouseButton) {
+		if button == walk.LeftButton {
+			a.restore()
+		}
+	})
+	tray.MessageClicked().Attach(a.restore)
+	for _, item := range []struct {
+		label   string
+		handler func()
+	}{
+		{"打开窗口", a.restore}, {"停止服务", a.stop}, {"退出", a.requestExit},
+	} {
+		action := walk.NewAction()
+		_ = action.SetText(item.label)
+		action.Triggered().Attach(item.handler)
+		if err := tray.ContextMenu().Actions().Add(action); err != nil {
+			return err
+		}
+		if item.label == "停止服务" {
+			a.trayStop = action
+		}
+	}
+	a.tray = tray
+	a.window.Disposing().Attach(func() {
+		_ = tray.Dispose()
+		icon.Dispose()
+	})
+	succeeded = true
+	return nil
+}
+
+func (a *application) hide() {
+	if a.tray == nil {
+		return
+	}
+	if err := a.tray.SetVisible(true); err != nil {
+		a.report("收起到系统托盘", err)
+		return
+	}
+	a.minimizeAgain = true
+	a.inTray = true
+	a.window.Hide()
+}
+
+func (a *application) restore() {
+	a.reveal()
+	a.openPendingAuth()
+}
+
+func (a *application) reveal() {
+	a.window.Show()
+	if win.IsIconic(a.window.Handle()) {
+		win.ShowWindow(a.window.Handle(), win.SW_RESTORE)
+	}
+	_ = a.window.Activate()
+	a.inTray = false
+	if a.tray != nil {
+		_ = a.tray.SetVisible(false)
+	}
+}
+
+func (a *application) requestExit() { a.exit(true) }
+
+func (a *application) exit(confirm bool) {
+	if a.closing.Load() {
+		return
+	}
+	if confirm && a.state() != "stopped" && walk.MsgBox(a.window, "退出 Remote MCP", "关闭应用并停止 Go 服务？",
+		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
+		return
+	}
+	a.closing.Store(true)
+	a.cancel()
+	if a.credentials != nil {
+		a.credentials.Cancel()
+	}
+	if a.pendingAuth != nil {
+		a.finishAuth(a.pendingAuth, "", ErrPromptCanceled)
+	}
+	go func() {
+		a.service.Lock()
+		err := a.backend.Stop()
+		a.service.Unlock()
+		a.window.Synchronize(func() {
+			if err != nil {
+				a.report("停止服务", err)
+			}
+			a.allowClose = true
+			_ = a.window.Close()
+		})
+	}()
+}
+
+func (a *application) state() string {
+	if a.uiTransition != "" {
+		return a.uiTransition
+	}
+	if a.data.State == "" {
+		return "stopped"
+	}
+	return a.data.State
+}
+
+func (a *application) start() { a.lifecycle("starting", a.startBackend) }
+
+func (a *application) startBackend() error {
+	url, err := a.backend.Start(a.prompt, a.log)
+	if err == nil {
+		a.log("正在监听 " + url)
+	}
+	return err
+}
+
+func (a *application) stop() { a.lifecycle("stopping", a.backend.Stop) }
+
+func (a *application) restartService() {
+	a.lifecycle("starting", func() error {
+		if err := a.backend.Stop(); err != nil {
+			return err
+		}
+		return a.startBackend()
+	})
+}
+
+func (a *application) lifecycle(transition string, operation func() error) {
+	if a.closing.Load() || a.uiTransition != "" {
+		return
+	}
+	a.uiTransition = transition
+	a.updateActions()
+	go func() {
+		a.service.Lock()
+		var err error
+		if !a.closing.Load() {
+			err = operation()
+		}
+		a.service.Unlock()
+		a.dispatch(func() {
+			a.uiTransition = ""
+			a.refresh()
+			if err != nil {
+				a.report("服务操作", err)
+			} else if a.state() == "running" {
+				a.checkMCP()
+			}
+		})
+	}()
+}
+
+func (a *application) dispatch(callback func()) {
+	if !a.closing.Load() {
+		a.window.Synchronize(func() {
+			if !a.closing.Load() {
+				callback()
+			}
+		})
+	}
+}
+
+func (a *application) refresh() {
+	a.render(a.backend.Status())
+}
+
+func (a *application) render(next Status) {
+	if reflect.DeepEqual(a.data, next) {
+		a.updateActions()
+		return
+	}
+	selected := a.selectedNode()
+	currentActivity := a.activity.CurrentIndex()
+	a.data = next
+	nodes := make([][]string, 0, len(next.Nodes))
+	for _, node := range next.Nodes {
+		nodes = append(nodes, []string{node.Alias, node.Route, node.Connection, node.Access})
+	}
+	a.nodeRows.set(nodes)
+	if selected != "" {
+		a.selectNode(selected)
+	}
+	activities := make([][]string, 0, len(next.Activity))
+	for _, action := range next.Activity {
+		activities = append(activities, []string{action.At.Format("15:04:05"), action.Alias, action.Action, action.Result})
+	}
+	a.activityRows.set(activities)
+	if currentActivity >= 0 && currentActivity < len(activities) {
+		_ = a.activity.SetCurrentIndex(currentActivity)
+	}
+	if a.url.Text() != next.URL {
+		_ = a.url.SetText(next.URL)
+		if next.URL == "" {
+			_ = a.health.SetText("")
+		}
+	}
+	a.updateActions()
+}
+
+func (a *application) tick() {
+	timer := time.NewTicker(600 * time.Millisecond)
+	defer timer.Stop()
+	for {
+		select {
+		case <-a.ctx.Done():
+			return
+		case <-timer.C:
+			next := a.backend.Status()
+			lines := a.pendingLogs()
+			a.dispatch(func() {
+				a.render(next)
+				a.appendLog(lines)
+			})
+		}
+	}
+}
+
+func (a *application) pendingLogs() []string {
+	var lines []string
+	for range cap(a.logCh) {
+		select {
+		case line := <-a.logCh:
+			lines = append(lines, line)
+		default:
+			return lines
+		}
+	}
+	return lines
+}
+
+func (a *application) appendLog(lines []string) {
+	if len(lines) == 0 {
+		return
+	}
+	a.logLines = append(a.logLines, lines...)
+	if len(a.logLines) > 800 {
+		a.logLines = append([]string(nil), a.logLines[len(a.logLines)-800:]...)
+	}
+	_ = a.logView.SetText(strings.Join(a.logLines, "\r\n") + "\r\n")
+}
+
+func (a *application) log(text string) {
+	if len(text) > 2000 {
+		text = strings.ToValidUTF8(text[:2000], "�")
+	}
+	line := time.Now().Format("15:04:05 ") + strings.TrimRight(text, "\r\n")
+	if sink, ok := a.backend.(interface{ AppendLog(string) }); ok {
+		sink.AppendLog(line)
+	}
+	select {
+	case a.logCh <- line:
+	default:
+	}
+}
+
+func (a *application) clearLog() {
+	a.pendingLogs()
+	a.logLines = nil
+	_ = a.logView.SetText("")
+}
+
+func (a *application) report(label string, err error) {
+	a.log(label + ": " + err.Error())
+	walk.MsgBox(a.window, label, err.Error(), walk.MsgBoxOK|walk.MsgBoxIconError)
+}
+
+func (a *application) updateActions() {
+	if a.status == nil || a.nodeTable == nil || a.activity == nil {
+		return
+	}
+	state := a.state()
+	running := state == "running"
+	label := map[string]string{
+		"stopped": "未启动", "starting": "正在启动…", "running": "服务运行中", "stopping": "正在停止…",
+	}[state]
+	_ = a.status.SetText(label)
+	for _, option := range []struct {
+		action  *walk.Action
+		enabled bool
+	}{
+		{a.startAction, state == "stopped"}, {a.stopAction, running}, {a.restart, running},
+		{a.reconnectAll, running && !a.nodeBusy}, {a.check, running && !a.checking},
+		{a.copyURL, running}, {a.copyClaude, running}, {a.copyCodex, running}, {a.trayStop, running},
+	} {
+		if option.action != nil {
+			_ = option.action.SetEnabled(option.enabled)
+		}
+	}
+	selected := a.selectedNode()
+	aliasActive := running && selected != "" && !a.nodeBusy
+	if a.testNode != nil {
+		a.testNode.SetEnabled(aliasActive)
+		a.reconnect.SetEnabled(aliasActive)
+		a.inspect.SetEnabled(a.activity.CurrentIndex() >= 0)
+	}
+	if !a.nodeBusy && a.actionDetail != nil {
+		for _, node := range a.data.Nodes {
+			if node.Alias == selected {
+				_ = a.actionDetail.SetText(node.Detail)
+				break
+			}
+		}
+	}
+	if a.recover != nil {
+		down := a.disconnectedBastion()
+		waitingForAuth := a.pendingAuth != nil
+		a.recover.SetVisible(waitingForAuth || (running && down != nil))
+		a.recover.SetEnabled(waitingForAuth || !a.nodeBusy)
+		if waitingForAuth {
+			_ = a.recover.SetText("输入验证")
+			_ = a.recovery.SetText("等待连接认证")
+		} else if down != nil && running {
+			_ = a.recover.SetText("重新验证")
+			names := strings.Join(down.Affected, "、")
+			_ = a.recovery.SetText(fmt.Sprintf("跳板机 %s 未连接。受影响节点: %s", down.Name, names))
+		} else {
+			_ = a.recovery.SetText("")
+		}
+	}
+}
+
+func (a *application) disconnectedBastion() *Bastion {
+	selected := a.selectedNode()
+	for _, node := range a.data.Nodes {
+		if node.Alias == selected {
+			for i, bastion := range a.data.Bastions {
+				if !bastion.Connected && bastion.Name == node.Bastion {
+					return &a.data.Bastions[i]
+				}
+			}
+			break
+		}
+	}
+	for i, bastion := range a.data.Bastions {
+		if !bastion.Connected && len(bastion.Affected) > 0 {
+			return &a.data.Bastions[i]
+		}
+	}
+	return nil
+}
+
+func (a *application) recoverBastion() {
+	if a.pendingAuth != nil {
+		a.restore()
+		return
+	}
+	if down := a.disconnectedBastion(); down != nil {
+		name := down.Name
+		a.operate("重新验证 "+name, func(ctx context.Context) (string, error) {
+			return a.backend.ReconnectBastion(ctx, name)
+		})
+	}
+}
+
+func (a *application) selectedNode() string {
+	i := a.nodeTable.CurrentIndex()
+	if i >= 0 && i < len(a.nodeRows.items) {
+		return a.nodeRows.items[i][0]
+	}
+	return ""
+}
+
+func (a *application) selectNode(alias string) {
+	for i, row := range a.nodeRows.items {
+		if row[0] == alias {
+			_ = a.nodeTable.SetCurrentIndex(i)
+			break
+		}
+	}
+}
+
+func (a *application) inspectActivity() {
+	i := a.activity.CurrentIndex()
+	if i < 0 || i >= len(a.data.Activity) {
+		return
+	}
+	action := a.data.Activity[i]
+	a.nodePanel.SetVisible(true)
+	a.selectNode(action.Alias)
+	if action.Detail != "" {
+		_ = a.actionDetail.SetText(action.Detail)
+	}
+}
+
+func (a *application) operateNode(reconnect bool) {
+	alias := a.selectedNode()
+	if alias == "" {
+		return
+	}
+	label, action := "测试连接", a.backend.TestNode
+	if reconnect {
+		label, action = "重连节点", a.backend.ReconnectNode
+	}
+	a.operate(label+" "+alias, func(ctx context.Context) (string, error) {
+		return action(ctx, alias)
+	})
+}
+
+func (a *application) operate(label string, fn func(context.Context) (string, error)) {
+	if a.nodeBusy || a.state() != "running" {
+		return
+	}
+	a.nodeBusy = true
+	_ = a.actionDetail.SetText(label + "…")
+	a.updateActions()
+	go func() {
+		message, err := fn(a.ctx)
+		a.dispatch(func() {
+			a.nodeBusy = false
+			a.refresh()
+			if err != nil {
+				message = err.Error()
+			}
+			text := label + ": " + message
+			a.log(text)
+			_ = a.actionDetail.SetText(text)
+		})
+	}()
+}
+
+func (a *application) checkMCP() {
+	if a.checking || a.data.URL == "" || a.state() != "running" {
+		return
+	}
+	url := a.data.URL
+	a.checking = true
+	_ = a.health.SetText("正在检查 MCP 接入…")
+	a.updateActions()
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+		defer cancel()
+		summary, err := probeMCP(ctx, url)
+		a.dispatch(func() {
+			a.checking = false
+			if url == a.data.URL {
+				if err != nil {
+					summary = "MCP 接入失败: " + err.Error()
+				}
+				_ = a.health.SetText(summary)
+				a.log(summary)
+			}
+			a.updateActions()
+		})
+	}()
+}
+
+func probeMCP(ctx context.Context, url string) (string, error) {
+	call := func(method string, result any) error {
+		const metadata = "{\"io.modelcontextprotocol/protocolVersion\":\"" + mcpVersion + "\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"remote-mcp-desktop\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
+		body := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{\"_meta\":" + metadata + "}}"
+		request, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+		if err != nil {
+			return err
+		}
+		request.Header.Set("Content-Type", "application/json")
+		request.Header.Set("Accept", "application/json, text/event-stream")
+		request.Header.Set("Mcp-Protocol-Version", mcpVersion)
+		request.Header.Set("Mcp-Method", method)
+		response, err := http.DefaultClient.Do(request)
+		if err != nil {
+			return err
+		}
+		defer response.Body.Close()
+		if response.StatusCode != http.StatusOK {
+			return fmt.Errorf("%s 返回 HTTP %d", method, response.StatusCode)
+		}
+		data, err := io.ReadAll(io.LimitReader(response.Body, 1<<20))
+		if err != nil {
+			return err
+		}
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			if line, found := bytes.CutPrefix(line, []byte("data:")); found {
+				data = bytes.TrimSpace(line)
+				break
+			}
+		}
+		var envelope struct {
+			Result json.RawMessage
+			Error  *struct {
+				Message string
+			}
+		}
+		if err = json.Unmarshal(data, &envelope); err != nil {
+			return err
+		}
+		if envelope.Error != nil {
+			return errors.New(envelope.Error.Message)
+		}
+		return json.Unmarshal(envelope.Result, result)
+	}
+	var discovery struct {
+		Capabilities struct {
+			Extensions map[string]json.RawMessage
+		}
+	}
+	if err := call("server/discover", &discovery); err != nil {
+		return "", err
+	}
+	var tools struct {
+		Tools []struct{ Name string }
+	}
+	if err := call("tools/list", &tools); err != nil {
+		return "", err
+	}
+	skills := "Skills 扩展未启用"
+	if _, found := discovery.Capabilities.Extensions["io.modelcontextprotocol/skills"]; found {
+		skills = "Skills 扩展已启用"
+	}
+	return fmt.Sprintf("MCP 接入正常。%d 个工具。%s。", len(tools.Tools), skills), nil
+}
+
+func (a *application) copy(text string) {
+	if text != "" {
+		if err := walk.Clipboard().SetText(text); err != nil {
+			a.report("复制到剪贴板", err)
+		}
+	}
+}
+
+func (a *application) prompt(ctx context.Context, prompt string, echo bool) (string, error) {
+	select {
+	case a.promptGate <- struct{}{}:
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-a.ctx.Done():
+		return "", ErrPromptCanceled
+	}
+	type reply struct {
+		value string
+		err   error
+	}
+	answer := make(chan reply, 1)
+	var finish sync.Once
+	auth := &authentication{
+		ctx: ctx, text: prompt, echo: echo, complete: func(value string, err error) {
+			finish.Do(func() {
+				<-a.promptGate
+				answer <- reply{value, err}
+			})
+		},
+	}
+	a.dispatch(func() {
+		if ctx.Err() != nil {
+			auth.complete("", ctx.Err())
+			return
+		}
+		a.pendingAuth = auth
+		a.updateActions()
+		if a.inTray && a.tray != nil {
+			_ = a.tray.ShowInfo("Remote MCP", "节点等待密码或验证码")
+			return
+		}
+		if win.IsIconic(a.window.Handle()) {
+			a.reveal()
+		}
+		a.openPendingAuth()
+	})
+	select {
+	case response := <-answer:
+		return response.value, response.err
+	case <-ctx.Done():
+		a.dispatch(func() {
+			if a.pendingAuth == auth && a.credentials != nil {
+				a.credentials.Cancel()
+			} else {
+				a.finishAuth(auth, "", ctx.Err())
+			}
+		})
+		return "", ctx.Err()
+	case <-a.ctx.Done():
+		auth.complete("", ErrPromptCanceled)
+		return "", ErrPromptCanceled
+	}
+}
+
+func (a *application) finishAuth(auth *authentication, value string, err error) {
+	if a.pendingAuth == auth {
+		a.pendingAuth = nil
+		a.updateActions()
+	}
+	auth.complete(value, err)
+}
+
+func (a *application) openPendingAuth() {
+	auth := a.pendingAuth
+	if auth == nil || a.credentials != nil || a.inTray {
+		return
+	}
+	if err := auth.ctx.Err(); err != nil {
+		a.finishAuth(auth, "", err)
+		return
+	}
+	value, err := a.promptDialog(auth.text, auth.echo)
+	a.finishAuth(auth, value, err)
+}
+
+func (a *application) promptDialog(title string, echo bool) (string, error) {
+	var dialog *walk.Dialog
+	var entry *walk.LineEdit
+	var confirm, cancel *walk.PushButton
+	var entered string
+	prompt := (Dialog{
+		AssignTo: &dialog, Title: "连接认证", MinSize: Size{Width: 455}, Layout: VBox{},
+		DefaultButton: &confirm, CancelButton: &cancel,
+		Children: []Widget{
+			Label{Text: title},
+			LineEdit{AssignTo: &entry, PasswordMode: !echo},
+			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+				HSpacer{},
+				PushButton{AssignTo: &confirm, Text: "确定", OnClicked: func() {
+					entered = entry.Text()
+					dialog.Accept()
+				}},
+				PushButton{AssignTo: &cancel, Text: "取消", OnClicked: func() { dialog.Cancel() }},
+			}},
+		},
+	})
+	if err := prompt.Create(a.window); err != nil {
+		return "", err
+	}
+	a.credentials = dialog
+	defer func() { a.credentials = nil }()
+	_ = entry.SetFocus()
+	if dialog.Run() != walk.DlgCmdOK {
+		return "", ErrPromptCanceled
+	}
+	return entered, nil
+}

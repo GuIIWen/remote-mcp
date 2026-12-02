@@ -1,0 +1,74 @@
+package desktop
+
+import (
+	"context"
+	"errors"
+	"time"
+)
+
+// PromptFunc returns one operator-supplied password or verification response.
+type PromptFunc func(context.Context, string, bool) (string, error)
+
+// ErrPromptCanceled represents a dismissed or interrupted authentication prompt.
+var ErrPromptCanceled = errors.New("authentication prompt canceled")
+
+type Node struct {
+	Alias      string
+	Route      string
+	Bastion    string
+	Connection string
+	Access     string
+	Detail     string
+}
+
+type Bastion struct {
+	Name      string
+	Connected bool
+	Detail    string
+	Affected  []string
+}
+
+type Activity struct {
+	At     time.Time
+	Alias  string
+	Action string
+	Result string
+	Detail string
+}
+
+type Status struct {
+	// State is stopped, starting, running, or stopping.
+	State    string
+	URL      string
+	Nodes    []Node
+	Bastions []Bastion
+	Activity []Activity
+}
+
+type Skill struct {
+	ID       string
+	Name     string
+	Origin   string
+	Path     string
+	Editable bool
+}
+
+// Backend owns service and storage state. The UI calls its methods from background
+// goroutines, so it must synchronize shared state and honor canceled contexts.
+type Backend interface {
+	Start(prompt PromptFunc, logf func(string)) (string, error)
+	Stop() error
+	Status() Status
+	TestNode(context.Context, string) (string, error)
+	ReconnectNode(context.Context, string) (string, error)
+	ReconnectBastion(context.Context, string) (string, error)
+	ReconnectAll(context.Context) (string, error)
+	LoadConfig() (string, error)
+	SaveConfig(string) (string, error)
+	ListSkills() ([]Skill, error)
+	SkillsDir() (string, error)
+	ReadSkill(string) (string, error)
+	SaveSkill(id, name, text string) error
+	ImportSkill(path string, replace bool) error
+	DeleteSkill(string) error
+}

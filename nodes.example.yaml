@@ -1,0 +1,16 @@
+# Copy to the ignored nodes.yaml and fill in explicitly authorized hosts.
+# Omit a password to enter it in the local terminal.
+# The first connection to an unrecorded host requires host_key_sha256 obtained
+# independently from its administrator. Existing mismatched keys are rejected.
+
+defaults:
+  port: 22
+  user: yourname
+
+nodes:
+  lab1:
+    ip: 192.0.2.21
+    # host_key_sha256: "SHA256:<administrator-provided fingerprint>"
+  lab2:
+    ip: 192.0.2.22
+    port: 2222

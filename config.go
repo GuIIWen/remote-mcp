@@ -3,47 +3,77 @@ package main
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
-	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 
 	"github.com/pelletier/go-toml/v2"
 )
 
+const defaultBastionName = "default"
+
 var (
-	aliasPattern = regexp.MustCompile("^[a-zA-Z0-9_.-]+$")
-	allowedGlob  = regexp.MustCompile("^[a-zA-Z0-9_.?*-]+$")
+	aliasPattern      = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+	remoteNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
 )
 
 type config struct {
-	Hosts struct {
+	ConfigPath string       `toml:"-"`
+	Daemon     daemonConfig `toml:"daemon"`
+	Hosts      struct {
 		Allowed []string `toml:"allowed"`
 	} `toml:"hosts"`
-	Nodes map[string]node `toml:"host"`
+	Nodes    map[string]node          `toml:"host"`
+	Bastions map[string]bastionConfig `toml:"-"`
+	Skills   SkillsConfig             `toml:"skills"`
+	patterns []*regexp.Regexp
+}
+
+type daemonConfig struct {
+	Port              int     `toml:"port"`
+	AuditLog          string  `toml:"audit_log"`
+	ConnectTimeout    float64 `toml:"connect_timeout"`
+	HeartbeatInterval float64 `toml:"heartbeat_interval"`
+}
+
+type bastionConfig struct {
+	Host              string  `toml:"host"`
+	Port              uint16  `toml:"port"`
+	User              string  `toml:"user"`
+	Key               string  `toml:"key"`
+	Auth              string  `toml:"auth"`
+	Password          string  `toml:"password"`
+	KnownHosts        string  `toml:"known_hosts"`
+	KeepaliveInterval float64 `toml:"keepalive_interval"`
+	KeepaliveCountMax int     `toml:"keepalive_count_max"`
 }
 
 type node struct {
-	Via        string `toml:"via"`
-	Address    string `toml:"address"`
-	Port       uint16 `toml:"port"`
-	User       string `toml:"user"`
-	Auth       string `toml:"auth"`
-	Key        string `toml:"key"`
-	Cert       string `toml:"cert"`
-	KnownHosts string `toml:"known_hosts"`
-	DefaultCWD string `toml:"default_cwd"`
-	Access     string `toml:"access"`
+	Via           string `toml:"via"`
+	Bastion       string `toml:"bastion"`
+	Address       string `toml:"address"`
+	Node          string `toml:"node"`
+	Port          uint16 `toml:"port"`
+	User          string `toml:"user"`
+	Auth          string `toml:"auth"`
+	Password      string `toml:"password"`
+	Key           string `toml:"key"`
+	Cert          string `toml:"cert"`
+	KnownHosts    string `toml:"known_hosts"`
+	DefaultCWD    string `toml:"default_cwd"`
+	Access        string `toml:"access"`
+	Container     string `toml:"container"`
+	ContainerUser string `toml:"container_user"`
 }
 
 func loadConfig(filename string) (*config, error) {
 	if filename == "" {
 		return nil, errors.New("-config is required")
 	}
-
 	filename, err := filepath.Abs(filename)
 	if err != nil {
 		return nil, errors.New("cannot resolve the configuration path")
@@ -52,28 +82,68 @@ func loadConfig(filename string) (*config, error) {
 	if err != nil {
 		return nil, errors.New("cannot read the configuration file")
 	}
+	return parseConfig(filename, raw)
+}
 
-	cfg := new(config)
+func parseConfig(filename string, raw []byte) (*config, error) {
+	cfg := &config{ConfigPath: filename}
+	cfg.Daemon = daemonConfig{Port: 8765, ConnectTimeout: 20, HeartbeatInterval: 60}
+	cfg.Skills.TTLMS = 300000
 	if err := toml.Unmarshal(raw, cfg); err != nil {
 		return nil, errors.New("invalid TOML or configuration field type")
 	}
-
-	for _, pattern := range cfg.Hosts.Allowed {
-		if !allowedGlob.MatchString(pattern) {
-			return nil, errors.New("hosts.allowed only supports aliases and * or ? wildcards")
+	dir := filepath.Dir(filename)
+	cfg.Skills.BaseDir = dir
+	cfg.Skills.ttlConfigured = true
+	var routing struct {
+		Bastion map[string]any `toml:"bastion"`
+	}
+	if err := toml.Unmarshal(raw, &routing); err != nil {
+		return nil, errors.New("invalid bastion configuration")
+	}
+	cfg.Bastions = make(map[string]bastionConfig)
+	if len(routing.Bastion) > 0 {
+		legacy := false
+		for _, value := range routing.Bastion {
+			if _, ok := value.(map[string]any); !ok {
+				legacy = true
+				break
+			}
+		}
+		if legacy {
+			b, err := parseBastion(dir, routing.Bastion)
+			if err != nil {
+				return nil, fmt.Errorf("invalid [bastion]: %w", err)
+			}
+			cfg.Bastions[defaultBastionName] = b
+		} else {
+			for name, value := range routing.Bastion {
+				if !aliasPattern.MatchString(name) {
+					return nil, errors.New("invalid bastion name")
+				}
+				b, err := parseBastion(dir, value.(map[string]any))
+				if err != nil {
+					return nil, fmt.Errorf("bastion %q: %w", name, err)
+				}
+				cfg.Bastions[name] = b
+			}
 		}
 	}
+	cfg.patterns = compileAllowed(cfg.Hosts.Allowed)
+	if cfg.Daemon.Port < 1 || cfg.Daemon.Port > 65535 || cfg.Daemon.ConnectTimeout <= 0 || cfg.Daemon.HeartbeatInterval < 0 {
+		return nil, errors.New("invalid daemon port, connect_timeout or heartbeat_interval")
+	}
+	var pathErr error
+	cfg.Daemon.AuditLog, pathErr = credentialPath(dir, cfg.Daemon.AuditLog)
+	if pathErr != nil {
+		return nil, errors.New("invalid audit log path")
+	}
 	for alias, target := range cfg.Nodes {
-		if !aliasPattern.MatchString(alias) {
-			return nil, errors.New("host aliases must contain only letters, digits, dots, dashes, and underscores")
+		if !aliasPattern.MatchString(alias) || strings.HasPrefix(alias, "-") {
+			return nil, errors.New("invalid host alias")
 		}
 		if target.Via == "" {
 			target.Via = "bastion"
-		}
-		switch target.Via {
-		case "direct", "bastion", "hop":
-		default:
-			return nil, fmt.Errorf("host %q: invalid via value", alias)
 		}
 		if target.Auth == "" {
 			target.Auth = "key"
@@ -81,26 +151,86 @@ func loadConfig(filename string) (*config, error) {
 		if target.Access == "" {
 			target.Access = "full"
 		}
-		if target.Access != "full" && target.Access != "read_only" {
-			return nil, fmt.Errorf("host %q: invalid access value", alias)
-		}
-		if target.Port == 0 {
+		if target.Port == 0 && target.Via != "hop" {
 			target.Port = 22
 		}
-
-		if target.Via == "direct" && target.Auth == "key" && target.Cert == "" {
-			target.Key, err = credentialPath(filepath.Dir(filename), target.Key)
-			if err != nil {
-				return nil, fmt.Errorf("host %q: invalid key path", alias)
+		if target.Via != "hop" && target.Auth == "key" {
+			target.Key, pathErr = credentialPath(dir, target.Key)
+			if pathErr == nil {
+				target.Cert, pathErr = credentialPath(dir, target.Cert)
 			}
-			target.KnownHosts, err = credentialPath(filepath.Dir(filename), target.KnownHosts)
-			if err != nil {
+			if pathErr != nil {
+				return nil, fmt.Errorf("host %q: invalid key or certificate path", alias)
+			}
+		}
+		if target.Via != "hop" {
+			target.KnownHosts, pathErr = credentialPath(dir, target.KnownHosts)
+			if pathErr != nil {
 				return nil, fmt.Errorf("host %q: invalid known_hosts path", alias)
 			}
 		}
 		cfg.Nodes[alias] = target
 	}
+	if err := cfg.validateRoutes(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
+}
+
+func parseBastion(dir string, values map[string]any) (bastionConfig, error) {
+	b := bastionConfig{Port: 22, Auth: "key", KeepaliveInterval: 15, KeepaliveCountMax: 8}
+	raw, err := toml.Marshal(values)
+	if err != nil || toml.Unmarshal(raw, &b) != nil {
+		return b, errors.New("invalid bastion configuration field type")
+	}
+	if !safeEndpoint(b.Host) || strings.TrimSpace(b.User) == "" || b.Port == 0 {
+		return b, errors.New("bastion host, user and port are required")
+	}
+	if (b.Auth != "key" && b.Auth != "password") || b.KeepaliveInterval < 0 || b.KeepaliveCountMax < 1 {
+		return b, errors.New("invalid bastion authentication or keepalive settings")
+	}
+	b.Key, err = credentialPath(dir, b.Key)
+	if err == nil {
+		b.KnownHosts, err = credentialPath(dir, b.KnownHosts)
+	}
+	if err != nil {
+		return b, errors.New("invalid bastion credential path")
+	}
+	return b, nil
+}
+
+func (c *config) validateRoutes() error {
+	for _, alias := range slices.Sorted(maps.Keys(c.Nodes)) {
+		n := c.Nodes[alias]
+		if n.Access != "full" && n.Access != "read_only" {
+			return fmt.Errorf("host %q: invalid access value", alias)
+		}
+		if err := n.readSupport(); err != nil {
+			return fmt.Errorf("host %q: %w", alias, err)
+		}
+		if n.Via != "direct" {
+			if _, err := c.routeBastion(n); err != nil {
+				return fmt.Errorf("host %q: %w", alias, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (c *config) routeBastion(n node) (string, error) {
+	if n.Bastion != "" {
+		if _, ok := c.Bastions[n.Bastion]; ok {
+			return n.Bastion, nil
+		}
+		return "", errors.New("selected bastion is not configured")
+	}
+	if len(c.Bastions) != 1 {
+		return "", errors.New("route requires one configured bastion or an explicit bastion name")
+	}
+	for name := range c.Bastions {
+		return name, nil
+	}
+	return "", errors.New("route requires a configured bastion")
 }
 
 func credentialPath(configDir, filename string) (string, error) {
@@ -120,33 +250,111 @@ func credentialPath(configDir, filename string) (string, error) {
 	return filepath.Clean(filename), nil
 }
 
+// fnmatch's slash handling is irrelevant to node aliases, but bracket negation
+// and backslashes have different meanings from filepath.Match on Windows.
+func compileAllowed(patterns []string) []*regexp.Regexp {
+	if patterns == nil {
+		return nil
+	}
+	compiled := make([]*regexp.Regexp, 0, len(patterns))
+	for _, pattern := range patterns {
+		if runtime.GOOS == "windows" {
+			pattern = strings.ToLower(pattern)
+		}
+		expr := "^"
+		for i := 0; i < len(pattern); i++ {
+			switch pattern[i] {
+			case '*':
+				expr += ".*"
+			case '?':
+				expr += "."
+			case '[':
+				start := i + 1
+				end := start
+				if end < len(pattern) && pattern[end] == '!' {
+					end++
+				}
+				if end < len(pattern) && pattern[end] == ']' {
+					end++
+				}
+				for end < len(pattern) && pattern[end] != ']' {
+					end++
+				}
+				if end == len(pattern) {
+					expr += "\\["
+					continue
+				}
+				body := pattern[start:end]
+				expr += "["
+				if strings.HasPrefix(body, "!") {
+					expr += "^"
+					body = body[1:]
+				}
+				for _, ch := range body {
+					if strings.ContainsRune(`\[]^`, ch) {
+						expr += "\\"
+					}
+					expr += string(ch)
+				}
+				expr += "]"
+				i = end
+			default:
+				expr += regexp.QuoteMeta(string(pattern[i]))
+			}
+		}
+		// Invalid ranges do not grant access.
+		if re, err := regexp.Compile(expr + "$"); err == nil {
+			compiled = append(compiled, re)
+		}
+	}
+	return compiled
+}
+
 func (c *config) allowed(alias string) bool {
 	if c.Hosts.Allowed == nil {
 		return true
 	}
-	for _, pattern := range c.Hosts.Allowed {
-		candidate := alias
-		if runtime.GOOS == "windows" {
-			// The Python baseline uses Windows fnmatch's case normalization.
-			pattern, candidate = strings.ToLower(pattern), strings.ToLower(candidate)
-		}
-		if matched, _ := path.Match(pattern, candidate); matched {
-			return true
-		}
+	if runtime.GOOS == "windows" {
+		alias = strings.ToLower(alias)
 	}
-	return false
+	patterns := c.patterns
+	if patterns == nil {
+		patterns = compileAllowed(c.Hosts.Allowed)
+	}
+	return slices.ContainsFunc(patterns, func(re *regexp.Regexp) bool { return re.MatchString(alias) })
+}
+
+func safeEndpoint(address string) bool {
+	return address != "" && !strings.HasPrefix(address, "-") && !strings.ContainsAny(address, "/@ \t\r\n\x00")
 }
 
 func (n node) readSupport() error {
-	switch {
-	case n.Via != "direct":
-		return errors.New("this prototype supports direct SSH only")
-	case n.Auth != "key" || n.Cert != "":
-		return errors.New("this prototype requires key authentication without a certificate")
-	case n.Key == "" || n.KnownHosts == "":
-		return errors.New("explicit key and known_hosts paths are required")
-	case strings.TrimSpace(n.User) == "" || n.Address == "" || strings.ContainsAny(n.Address, "/@ \t\r\n\x00"):
-		return errors.New("valid SSH user and address are required")
+	switch n.Via {
+	case "direct":
+		if !safeEndpoint(n.Address) || strings.TrimSpace(n.User) == "" {
+			return errors.New("valid SSH user and address are required")
+		}
+	case "bastion":
+		if n.Address != "" && !safeEndpoint(n.Address) {
+			return errors.New("invalid SSH target address")
+		}
+	case "hop":
+		if n.Node != "" && !safeEndpoint(n.Node) {
+			return errors.New("invalid hop target")
+		}
+		if n.User != "" && !remoteNamePattern.MatchString(n.User) {
+			return errors.New("invalid hop user")
+		}
+		if (n.Container != "" && !remoteNamePattern.MatchString(n.Container)) ||
+			(n.ContainerUser != "" && !remoteNamePattern.MatchString(n.ContainerUser)) {
+			return errors.New("invalid container name or user")
+		}
+		return nil
+	default:
+		return errors.New("invalid via value")
+	}
+	if n.Auth != "key" && n.Auth != "password" {
+		return errors.New("authentication must be key or password")
 	}
 	return nil
 }
@@ -154,40 +362,14 @@ func (n node) readSupport() error {
 func (c *config) target(alias string) (node, error) {
 	n, ok := c.Nodes[alias]
 	if !ok {
-		return node{}, errors.New("unknown host alias")
+		return node{}, fmt.Errorf("%w: unknown host alias", ErrAccessDenied)
 	}
 	if !c.allowed(alias) {
-		return node{}, errors.New("host is not in the allowed list")
-	}
-	if err := n.readSupport(); err != nil {
-		return node{}, err
+		return node{}, fmt.Errorf("%w: host is not in the allowed list", ErrAccessDenied)
 	}
 	return n, nil
 }
 
 func (c *config) listHosts() string {
-	heading := "(unrestricted)"
-	if c.Hosts.Allowed != nil {
-		heading = fmt.Sprintf("%q", c.Hosts.Allowed)
-	}
-	lines := []string{"allowed: " + heading, "configured hosts:"}
-	aliases := make([]string, 0, len(c.Nodes))
-	for alias := range c.Nodes {
-		aliases = append(aliases, alias)
-	}
-	sort.Strings(aliases)
-	for _, alias := range aliases {
-		n := c.Nodes[alias]
-		access, state := "read_only", "on demand"
-		if !c.allowed(alias) {
-			access, state = "denied", "blocked"
-		} else if err := n.readSupport(); err != nil {
-			access, state = "unavailable", err.Error()
-		}
-		lines = append(lines, fmt.Sprintf("  %s: %s, access=%s (configured=%s), %s", alias, n.Via, access, n.Access, state))
-	}
-	if len(aliases) == 0 {
-		lines = append(lines, "  (none)")
-	}
-	return strings.Join(lines, "\n")
+	return newPool(c, nil).ListHosts()
 }

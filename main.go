@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -10,14 +11,20 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/term"
+
+	"remote-mcp/go-mvp/desktop"
 )
 
 const (
-	maxRequestBytes = 64 << 10
+	maxRequestBytes = 32 << 20
 	maxLineCount    = 2_000
 	maxLineOffset   = 100_000
 )
@@ -26,100 +33,136 @@ type readArgs struct {
 	Host   string `json:"host" jsonschema:"configured host alias"`
 	Path   string `json:"path" jsonschema:"UTF-8 file path on the SSH server"`
 	Offset *int   `json:"offset,omitempty" jsonschema:"first line (one-based; default 1)"`
-	Limit  *int   `json:"limit,omitempty" jsonschema:"maximum lines to return (default and maximum 2000)"`
+	Limit  *int   `json:"limit,omitempty" jsonschema:"maximum lines to return (default 2000)"`
+}
+
+type runningService struct {
+	tools   *toolService
+	catalog *skillsCatalog
+	url     string
+	cancel  context.CancelFunc
+	done    chan struct{}
+	err     error
 }
 
 func main() {
-	configFile := flag.String("config", "", "path to the prototype's TOML configuration")
-	listen := flag.String("listen", "127.0.0.1:8766", "IPv4 loopback address and port")
-	timeout := flag.Duration("timeout", 20*time.Second, "maximum SSH/SFTP request duration")
+	configFile := flag.String("config", "config.toml", "TOML configuration file")
+	listen := flag.String("listen", "", "IPv4 loopback address and port (default from configuration)")
+	timeout := flag.Duration("timeout", 60*time.Second, "default remote operation timeout")
+	window := flag.Bool("desktop", false, "open the Windows desktop application")
+	lazy := flag.Bool("lazy", false, "connect to configured hosts only on demand")
 	flag.Parse()
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	if err := run(ctx, *configFile, *listen, *timeout); err != nil {
+	var err error
+	if *window {
+		err = desktop.Run(newDesktopBackend(ctx, *configFile, *listen, *timeout, *lazy))
+	} else {
+		err = run(ctx, *configFile, *listen, *timeout, *lazy)
+	}
+	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(ctx context.Context, configFile, listen string, timeout time.Duration) error {
-	host, port, err := net.SplitHostPort(listen)
-	if err != nil || host != "127.0.0.1" {
-		return errors.New("listen address must be 127.0.0.1:PORT")
-	}
-	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
-		return errors.New("listen port must be between 0 and 65535")
-	}
-	if timeout <= 0 || timeout > 2*time.Minute {
-		return errors.New("timeout must be positive and at most 2m")
-	}
-	cfg, err := loadConfig(configFile)
+func run(ctx context.Context, configFile, listen string, timeout time.Duration, lazy bool) error {
+	svc, err := startService(ctx, configFile, listen, timeout, lazy, consolePrompt(), func(message string) { log.Print(message) })
 	if err != nil {
 		return err
 	}
+	<-svc.done
+	return svc.err
+}
+
+func skillsFor(configFile string, current func() SkillsConfig) *skillsCatalog {
+	return newSkillsCatalog(filepath.Join(filepath.Dir(configFile), "skills"), current)
+}
+
+func startService(parent context.Context, configFile, listen string, timeout time.Duration, lazy bool, prompt PromptFunc, logf func(string)) (*runningService, error) {
+	cfg, err := loadConfig(configFile)
+	if err != nil {
+		return nil, err
+	}
+	if listen == "" {
+		listen = net.JoinHostPort("127.0.0.1", strconv.Itoa(cfg.Daemon.Port))
+	}
+	host, port, err := net.SplitHostPort(listen)
+	if err != nil || host != "127.0.0.1" {
+		return nil, errors.New("listen address must be 127.0.0.1:PORT")
+	}
+	if _, err := strconv.ParseUint(port, 10, 16); err != nil {
+		return nil, errors.New("listen port must be between 0 and 65535")
+	}
+	if timeout <= 0 || timeout > 10*time.Minute {
+		return nil, errors.New("default timeout must be positive and at most 10m")
+	}
 	listener, err := net.Listen("tcp4", listen)
 	if err != nil {
-		return fmt.Errorf("cannot open the loopback listener: %w", err)
+		return nil, fmt.Errorf("cannot open the loopback listener: %w", err)
 	}
-	defer listener.Close()
-
+	ctx, cancel := context.WithCancel(parent)
+	pool := newPool(cfg, prompt)
+	tools := &toolService{pool: pool, configFile: cfg.ConfigPath, timeout: timeout}
+	if !lazy {
+		tools.background = ctx
+		go pool.WarmUp(ctx)
+	}
+	catalog := skillsFor(cfg.ConfigPath, func() SkillsConfig { return pool.Snapshot().Skills })
+	svc := &runningService{tools: tools, catalog: catalog, url: "http://" + listener.Addr().String() + "/mcp", cancel: cancel, done: make(chan struct{})}
 	server := &http.Server{
-		Handler:           newHandler(cfg, listener.Addr().String(), timeout),
+		Handler:           serviceHandler(tools, catalog, listener.Addr().String()),
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       6 * time.Second,
-		WriteTimeout:      timeout + 8*time.Second,
+		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       30 * time.Second,
 		MaxHeaderBytes:    16 << 10,
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
-	stopShutdown := context.AfterFunc(ctx, func() {
-		_ = server.Close()
-	})
-	defer stopShutdown()
-
-	log.Printf("Remote MCP Go prototype listening on http://%s/mcp", listener.Addr())
-	if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
-		return err
+	go pool.Maintain(ctx)
+	go func() {
+		defer close(svc.done)
+		stopShutdown := context.AfterFunc(ctx, func() { _ = server.Close() })
+		defer stopShutdown()
+		defer pool.Reset()
+		defer cancel()
+		defer listener.Close()
+		if err := server.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+			svc.err = err
+			if logf != nil {
+				logf(err.Error())
+			}
+		}
+	}()
+	if logf != nil {
+		logf("Remote MCP Go listening on " + svc.url)
 	}
-	return nil
+	return svc, nil
 }
 
 func newHandler(cfg *config, authority string, timeout time.Duration) http.Handler {
-	srv := mcp.NewServer(&mcp.Implementation{Name: "remote-linux-go", Version: "0.1.0"}, nil)
-	mcp.AddTool(srv, &mcp.Tool{
-		Name: "list_hosts", Description: "List configured host aliases and their effective access",
-	}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
-		return textResult(cfg.listHosts()), nil, nil
-	})
-	mcp.AddTool(srv, &mcp.Tool{
-		Name: "read_file", Description: "Read numbered lines of a text file via SFTP",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, args readArgs) (*mcp.CallToolResult, any, error) {
-		target, err := cfg.target(args.Host)
-		if err != nil {
-			return nil, nil, err
-		}
-		offset, limit := 1, maxLineCount
-		if args.Offset != nil {
-			offset = *args.Offset
-		}
-		if args.Limit != nil {
-			limit = *args.Limit
-		}
-		if offset < 1 || offset > maxLineOffset || limit < 1 || limit > maxLineCount {
-			return nil, nil, fmt.Errorf("offset must be 1–%d and limit must be 1–%d", maxLineOffset, maxLineCount)
-		}
-		result, err := readRemoteFile(ctx, target, args.Path, offset, limit, timeout)
-		if err != nil {
-			return nil, nil, err
-		}
-		return textResult(result), nil, nil
-	})
+	pool := newPool(cfg, nil)
+	svc := &toolService{pool: pool, configFile: cfg.ConfigPath, timeout: timeout}
+	return serviceHandler(svc, nil, authority)
+}
 
-	mcpHandler := mcp.NewStreamableHTTPHandler(
+func serviceHandler(svc *toolService, catalog *skillsCatalog, authority string) http.Handler {
+	var options *mcp.ServerOptions
+	if catalog != nil {
+		options = &mcp.ServerOptions{Capabilities: skillsCapabilities()}
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "remote-linux", Version: "0.2.0"}, options)
+	svc.register(srv)
+	if catalog != nil {
+		catalog.Register(srv)
+	}
+
+	var handler http.Handler = mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return srv },
 		&mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true},
 	)
-	protected := http.NewCrossOriginProtection().Handler(mcpHandler)
+	if catalog != nil {
+		handler = catalog.Wrap(handler)
+	}
+	protected := http.NewCrossOriginProtection().Handler(handler)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != authority {
 			http.Error(w, "unexpected Host", http.StatusForbidden)
@@ -136,6 +179,45 @@ func newHandler(cfg *config, authority string, timeout time.Duration) http.Handl
 		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
 		protected.ServeHTTP(w, r)
 	})
+}
+
+func consolePrompt() PromptFunc {
+	var mu sync.Mutex
+	input := bufio.NewReader(os.Stdin)
+	return func(ctx context.Context, text string, echo bool) (string, error) {
+		type answer struct {
+			value string
+			err   error
+		}
+		result := make(chan answer, 1)
+		go func() {
+			mu.Lock()
+			defer mu.Unlock()
+			if err := ctx.Err(); err != nil {
+				result <- answer{err: err}
+				return
+			}
+			fmt.Fprint(os.Stderr, text)
+			if echo {
+				value, err := input.ReadString('\n')
+				result <- answer{value: strings.TrimRight(value, "\r\n"), err: err}
+				return
+			}
+			if !term.IsTerminal(int(os.Stdin.Fd())) {
+				result <- answer{err: errors.New("authentication requires an interactive terminal or the desktop window")}
+				return
+			}
+			value, err := term.ReadPassword(int(os.Stdin.Fd()))
+			fmt.Fprintln(os.Stderr)
+			result <- answer{value: string(value), err: err}
+		}()
+		select {
+		case a := <-result:
+			return a.value, a.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
 }
 
 func textResult(text string) *mcp.CallToolResult {

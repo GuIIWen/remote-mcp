@@ -1,0 +1,497 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+)
+
+type CommandResult struct {
+	Stdout, Stderr string
+	Code           int
+}
+
+var errSFTPUnavailable = errors.New("SSH server rejected the SFTP subsystem")
+
+func shellQuote(text string) string {
+	return "'" + strings.ReplaceAll(text, "'", "'\"'\"'") + "'"
+}
+
+func commandTimeout(command string, timeout time.Duration) string {
+	seconds := strconv.FormatFloat(timeout.Seconds(), 'f', -1, 64)
+	inner := shellQuote(command)
+	return "if command -v timeout >/dev/null 2>&1; then timeout -k 5 " + seconds + " bash -c " + inner + "; else bash -c " + inner + "; fi"
+}
+
+func hopCommand(alias string, n node, command string, timeout time.Duration, fresh bool) string {
+	if n.Container != "" {
+		args := []string{"docker", "exec", "-i"}
+		if n.ContainerUser != "" {
+			args = append(args, "-u", shellQuote(n.ContainerUser))
+		}
+		args = append(args, "--", shellQuote(n.Container), "bash", "-c", shellQuote(command))
+		command = strings.Join(args, " ")
+	}
+	args := []string{"ssh", "-o", "BatchMode=yes"}
+	if fresh {
+		args = append(args, "-S", "none", "-o", "ControlMaster=no")
+	} else {
+		args = append(args, "-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/remote-mcp-%C", "-o", "ControlPersist=10m")
+	}
+	if n.Port != 0 {
+		args = append(args, "-p", strconv.Itoa(int(n.Port)))
+	}
+	if n.User != "" {
+		args = append(args, "-l", shellQuote(n.User))
+	}
+	host := n.Node
+	if host == "" {
+		host = alias
+	}
+	args = append(args, "--", shellQuote(host), shellQuote(commandTimeout(command, timeout)))
+	return strings.Join(args, " ")
+}
+
+func (p *Pool) openSession(ctx context.Context, host string, n node, write bool) (*ssh.Session, *poolLink, func(), error) {
+	for attempt := 0; attempt < 2; attempt++ {
+		link, slot, err := p.transport(ctx, host, n)
+		if err != nil {
+			// No command or subsystem can have started before handshake.
+			if attempt == 0 && ctx.Err() == nil && brokenConnection(err) {
+				continue
+			}
+			return nil, nil, nil, err
+		}
+		p.mu.RLock()
+		timeout := time.Duration(p.cfg.Daemon.ConnectTimeout * float64(time.Second))
+		p.mu.RUnlock()
+		if timeout <= 0 {
+			timeout = 20 * time.Second
+		}
+		openCtx, cancel := context.WithTimeout(ctx, timeout)
+		if err = take(openCtx, slot.channels); err != nil {
+			cancel()
+			return nil, nil, nil, operationFailure(openCtx, timeout)
+		}
+		release := func() { <-slot.channels }
+		if err = p.CheckRequest(openCtx, host, write); err != nil {
+			cancel()
+			release()
+			return nil, nil, nil, err
+		}
+		stopClose := context.AfterFunc(openCtx, link.close)
+		session, err := link.client.NewSession()
+		stopClose()
+		openErr := openCtx.Err()
+		cancel()
+		if openErr != nil {
+			release()
+			return nil, nil, nil, operationFailure(openCtx, timeout)
+		}
+		if err == nil {
+			return session, link, release, nil
+		}
+		release()
+		// SSH confirmed that the channel did not open, so no command can
+		// have been submitted. Refresh a broken transport at most once.
+		if attempt == 0 && ctx.Err() == nil && (!linkLive(link) || brokenConnection(err)) {
+			p.invalidate(slot, link)
+			continue
+		}
+		if ctx.Err() != nil {
+			return nil, nil, nil, ctx.Err()
+		}
+		return nil, nil, nil, fmt.Errorf("cannot open SSH session: %w", err)
+	}
+	return nil, nil, nil, errors.New("cannot open SSH session")
+}
+
+func watchOperation(ctx context.Context, link *poolLink, session *ssh.Session, signal bool) func() bool {
+	return context.AfterFunc(ctx, func() {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if signal {
+				_ = session.Signal(ssh.SIGTERM)
+			}
+			_ = session.Close()
+		}()
+		timer := time.NewTimer(500 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			// x/crypto has no context-aware channel request primitive.
+			// Close the transport once if a channel cannot be canceled.
+			link.close()
+		}
+	})
+}
+
+func (p *Pool) Run(ctx context.Context, host, command, stdin string, timeout time.Duration, write bool) (CommandResult, error) {
+	return p.run(ctx, host, command, stdin, timeout, write, false)
+}
+
+func (p *Pool) run(ctx context.Context, host, command, stdin string, timeout time.Duration, write, fresh bool) (CommandResult, error) {
+	ctx, n, err := p.BeginRequest(ctx, host, write)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	if timeout <= 0 {
+		return CommandResult{}, errors.New("command timeout must be positive")
+	}
+	session, link, release, err := p.openSession(ctx, host, n, write)
+	if err != nil {
+		return CommandResult{}, err
+	}
+	defer release()
+	defer session.Close()
+
+	operation, cancel := context.WithTimeout(ctx, timeout+15*time.Second)
+	defer cancel()
+	stop := watchOperation(operation, link, session, true)
+	defer stop()
+	var output, diagnostics bytes.Buffer
+	session.Stdout = &output
+	session.Stderr = &diagnostics
+	if stdin != "" {
+		session.Stdin = strings.NewReader(stdin)
+	}
+
+	wrapped := commandTimeout(command, timeout)
+	if n.Via == "hop" {
+		wrapped = hopCommand(host, n, command, timeout, fresh)
+	}
+
+	// Admit under the current revision immediately before handing work to SSH.
+	// Start waits for a peer reply, so holding the config lock across it would
+	// make an unresponsive peer block all reloads and node state updates.
+	if err = p.CheckRequest(operation, host, write); err != nil {
+		return CommandResult{}, err
+	}
+	err = session.Start(wrapped)
+	if err != nil {
+		if operation.Err() != nil {
+			return CommandResult{}, operationFailure(operation, timeout)
+		}
+		return CommandResult{}, fmt.Errorf("%w: SSH did not confirm command submission", ErrResultUnknown)
+	}
+	err = session.Wait()
+	if operation.Err() != nil {
+		return CommandResult{}, operationFailure(operation, timeout)
+	}
+	result := CommandResult{
+		Stdout: strings.ToValidUTF8(output.String(), "\uFFFD"),
+		Stderr: strings.ToValidUTF8(diagnostics.String(), "\uFFFD"),
+	}
+	if err != nil {
+		var exit *ssh.ExitError
+		if !errors.As(err, &exit) {
+			return CommandResult{}, fmt.Errorf("%w: SSH channel ended without exit status or signal", ErrResultUnknown)
+		}
+		result.Code = exit.ExitStatus()
+		if code := signalCode(exit.Signal()); code != 0 && result.Code == 128+code {
+			result.Code = -code
+		}
+	}
+	if n.Via == "hop" && result.Code == 255 {
+		detail := strings.TrimSpace(result.Stderr)
+		if detail == "" {
+			detail = "(no stderr)"
+		}
+		return result, fmt.Errorf("%w: ssh to %s on the bastion failed: %s", ErrResultUnknown, host, detail)
+	}
+	p.mu.Lock()
+	link.lastUsed = time.Now()
+	p.mu.Unlock()
+	return result, nil
+}
+
+func signalCode(signal string) int {
+	switch signal {
+	case "HUP":
+		return 1
+	case "INT":
+		return 2
+	case "QUIT":
+		return 3
+	case "ILL":
+		return 4
+	case "TRAP":
+		return 5
+	case "ABRT":
+		return 6
+	case "BUS":
+		return 7
+	case "FPE":
+		return 8
+	case "KILL":
+		return 9
+	case "USR1":
+		return 10
+	case "SEGV":
+		return 11
+	case "USR2":
+		return 12
+	case "PIPE":
+		return 13
+	case "ALRM":
+		return 14
+	case "TERM":
+		return 15
+	}
+	return 0
+}
+
+func operationFailure(ctx context.Context, timeout time.Duration) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Errorf("%w after %s", ErrRemoteTimeout, timeout)
+	}
+	return fmt.Errorf("%w: SSH operation was canceled", ErrResultUnknown)
+}
+
+func (p *Pool) WithSFTP(ctx context.Context, host string, write bool, fn func(context.Context, *sftp.Client, node) error) error {
+	ctx, n, err := p.BeginRequest(ctx, host, write)
+	if err != nil {
+		return err
+	}
+	if n.Via == "hop" {
+		return errors.New("hop operations use the bastion SSH channel, not SFTP")
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		invoked, err := p.sftpOnce(ctx, host, n, write, fn)
+		if invoked || err == nil || !brokenConnection(err) || ctx.Err() != nil {
+			return err
+		}
+	}
+	return errors.New("cannot open SFTP session")
+}
+
+func (p *Pool) sftpOnce(ctx context.Context, host string, n node, write bool, fn func(context.Context, *sftp.Client, node) error) (bool, error) {
+	session, link, release, err := p.openSession(ctx, host, n, write)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	defer session.Close()
+	operation, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	stop := watchOperation(operation, link, session, false)
+	defer stop()
+
+	read, err := session.StdoutPipe()
+	if err != nil {
+		return false, err
+	}
+	input, err := session.StdinPipe()
+	if err != nil {
+		return false, err
+	}
+	if err = session.RequestSubsystem("sftp"); err != nil {
+		if operation.Err() == nil && linkLive(link) && !brokenConnection(err) {
+			return false, fmt.Errorf("%w: %v", errSFTPUnavailable, err)
+		}
+		return false, err
+	}
+	transfer, err := sftp.NewClientPipe(read, input)
+	if err != nil {
+		return false, err
+	}
+	defer transfer.Close()
+	if err = p.CheckRequest(operation, host, write); err != nil {
+		return false, err
+	}
+	err = fn(operation, transfer, n)
+	if err != nil && (errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, sftp.ErrSSHFxNoConnection) || errors.Is(err, io.EOF) || !linkLive(link)) {
+		return true, fmt.Errorf("%w: SFTP session was lost", ErrResultUnknown)
+	}
+	if operation.Err() != nil {
+		return true, operationFailure(operation, 60*time.Second)
+	}
+	return true, err
+}
+
+func (p *Pool) Probe(ctx context.Context, host string) (string, error) {
+	return p.probe(ctx, host, false)
+}
+
+func (p *Pool) probe(ctx context.Context, host string, fresh bool) (string, error) {
+	ctx, _, err := p.BeginRequest(ctx, host, false)
+	if err != nil {
+		return "", err
+	}
+	start := time.Now()
+	result, err := p.run(ctx, host, "true", "", 15*time.Second, false, fresh)
+	if err == nil && result.Code != 0 {
+		err = fmt.Errorf("probe exited with status %d", result.Code)
+	}
+	p.noteNode(ctx, host, err)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%.1fs", time.Since(start).Seconds()), nil
+}
+
+func (p *Pool) Reconnect(ctx context.Context, host string) (string, error) {
+	ctx, n, err := p.BeginRequest(ctx, host, false)
+	if err != nil {
+		return "", err
+	}
+	p.clearAuth(nodeAuthKey(host), n.Auth == "password" && n.Password == "")
+	if n.Via != "direct" {
+		cfg := p.Snapshot()
+		if name, err := cfg.routeBastion(n); err == nil {
+			p.clearAuth(bastionAuthKey(name), false)
+		}
+	}
+	if n.Via != "hop" {
+		slot := p.slotFor(host, false)
+		if err := take(ctx, slot.handshake); err != nil {
+			return "", err
+		}
+		p.mu.RLock()
+		old := slot.link
+		p.mu.RUnlock()
+		p.invalidate(slot, old)
+		<-slot.handshake
+	}
+	return p.probe(ctx, host, true)
+}
+
+func (p *Pool) ReconnectBastion(ctx context.Context, name string) (string, error) {
+	p.clearAuth(bastionAuthKey(name), false)
+	if _, _, err := p.getBastion(ctx, name); err != nil {
+		return "", err
+	}
+	cfg := p.Snapshot()
+	affected := []string{}
+	for _, host := range slices.Sorted(maps.Keys(cfg.Nodes)) {
+		n := cfg.Nodes[host]
+		if n.Via == "direct" || !cfg.allowed(host) {
+			continue
+		}
+		if routed, _ := cfg.routeBastion(n); routed == name {
+			affected = append(affected, host)
+		}
+	}
+	p.probeNodes(ctx, cfg, affected)
+	ready := []string{}
+	for _, row := range p.Status() {
+		if row.Kind == "bastion" && row.Alias == name && row.State != "connected" {
+			return "", errors.New("bastion disconnected after authentication")
+		}
+		if row.Kind == "node" && slices.Contains(affected, row.Alias) && (row.State == "connected" || row.State == "via-bastion") {
+			ready = append(ready, row.Alias)
+		}
+	}
+	return fmt.Sprintf("connected; %d of %d nodes ready", len(ready), len(affected)), nil
+}
+
+func (p *Pool) probeNodes(ctx context.Context, cfg *config, hosts []string) {
+	limit := make(chan struct{}, 8)
+	var group sync.WaitGroup
+	for _, host := range hosts {
+		if cfg.Nodes[host].Auth == "password" && cfg.Nodes[host].Via != "hop" {
+			continue
+		}
+		group.Go(func() {
+			if take(ctx, limit) == nil {
+				defer func() { <-limit }()
+				_, _ = p.Probe(ctx, host)
+			}
+		})
+	}
+	for _, host := range hosts {
+		if cfg.Nodes[host].Auth == "password" && cfg.Nodes[host].Via != "hop" {
+			_, _ = p.Probe(ctx, host)
+		}
+	}
+	group.Wait()
+}
+
+func (p *Pool) WarmUp(ctx context.Context) {
+	cfg := p.Snapshot()
+	failed := map[string]bool{}
+	for _, name := range slices.Sorted(maps.Keys(cfg.Bastions)) {
+		if _, _, err := p.getBastion(ctx, name); err != nil {
+			failed[name] = true
+		}
+	}
+	nodes := []string{}
+	for _, host := range slices.Sorted(maps.Keys(cfg.Nodes)) {
+		n := cfg.Nodes[host]
+		if cfg.allowed(host) {
+			name, _ := cfg.routeBastion(n)
+			if n.Via == "direct" || !failed[name] {
+				nodes = append(nodes, host)
+			}
+		}
+	}
+	p.probeNodes(ctx, cfg, nodes)
+}
+
+func (p *Pool) Maintain(ctx context.Context) {
+	p.mu.RLock()
+	interval := time.Duration(p.cfg.Daemon.HeartbeatInterval * float64(time.Second))
+	p.mu.RUnlock()
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.heartbeat(ctx)
+		}
+	}
+}
+
+func (p *Pool) heartbeat(ctx context.Context) {
+	p.mu.RLock()
+	var links []*poolLink
+	for _, slot := range p.bastions {
+		if linkLive(slot.link) {
+			links = append(links, slot.link)
+		}
+	}
+	p.mu.RUnlock()
+	for _, link := range links {
+		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			session, err := link.client.NewSession()
+			if err != nil {
+				return
+			}
+			defer session.Close()
+			if probe.Err() != nil {
+				return
+			}
+			stop := context.AfterFunc(probe, func() { _ = session.Close() })
+			defer stop()
+			_ = session.Run("true")
+		}()
+		select {
+		case <-done:
+		case <-probe.Done():
+			// A failed heartbeat never opens another SSH connection. The
+			// next real call can reestablish a confirmed dead transport.
+		}
+		cancel()
+	}
+}

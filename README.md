@@ -1,32 +1,53 @@
-# Remote MCP Go 原型
+# Remote MCP Go
 
-支持 `list_hosts` 和 `read_file`。后者从配置中选择一个经过认证的 SSH 直连节点，通过 SFTP 读取指定文本行。
+Windows 上的 Remote MCP 服务，通过现有 TOML 配置访问已授权的 Linux 节点。支持 SSH 直连、跳板隧道和 `hop` 路由。
 
-## 本机运行
+## 启动
 
-Windows 下从仓库根目录运行 [start-go.bat](start-go.bat)。它会优先读取 `config.toml`，文件缺失时使用随仓库提供的 `config.example.toml`。
+从仓库根目录运行以下任一命令。两个脚本都接受配置路径和监听地址，默认监听 `127.0.0.1:8766`，便于和原服务并行验收。省略配置路径时，脚本优先读取根目录的 `config.toml`，找不到时使用回环示例。
 
 ```powershell
-.\start-go.bat
-.\start-go.bat 'D:\path with spaces\config.toml' '127.0.0.1:8767'
+.\start-app.bat 'D:\work\note\remote-mcp\config.toml'
+.\start-go.bat 'D:\work\note\remote-mcp\config.toml'
 ```
 
-脚本支持工作区里的便携 Go，其他环境可通过 PATH 或 `REMOTE_MCP_GO_EXE` 指定 Go 1.25 或更新版本。也可以从仓库根目录直接编译。
+桌面脚本打开窗口。从 **服务 → 启动服务** 启动后，在凭据窗口处理密码或验证码。命令行脚本直接启动，在终端读取交互凭据。客户端继续使用 Streamable HTTP，在并行验收时将 URL 指向 `http://127.0.0.1:8766/mcp`。
+
+脚本使用 Go 1.25 或更新版本，支持本工作区的便携工具链，也可用 PATH 或 `REMOTE_MCP_GO_EXE` 指定。可以构建独立可执行文件，供另一台机器在无 Go 环境下运行。
 
 ```powershell
 go test ./...
-go build -o "$env:TEMP/remote-mcp-go.exe" .
-& "$env:TEMP/remote-mcp-go.exe" -config .\config.example.toml
+go vet ./...
+go build -trimpath -o remote-mcp-go.exe .
+.\remote-mcp-go.exe -desktop -config 'D:\work\note\remote-mcp\config.toml' -listen 127.0.0.1:8766
 ```
 
-默认地址为 `http://127.0.0.1:8766/mcp`。可用 `-listen 127.0.0.1:端口` 指定测试端口。命令输出实际监听地址。示例配置使用回环测试节点，读取之前需填入本机测试节点的端口、用户、私钥与受信主机公钥。测试会生成临时密钥并启动独立的回环 SSH/SFTP 服务。
+直接执行 EXE 时，省略 `-listen` 会使用 TOML 的 `[daemon].port`，缺省为 8765。`-lazy` 可关闭启动及热更后的后台连接，适合单独核对配置和 MCP 协议。若以同一配置文件并行运行，只应通过其中一个实例编辑配置或本地 Skills。
 
-## 配置与行为
+## MCP 功能
 
-- 省略 `hosts.allowed` 可访问已配置的适用节点，显式 `[]` 拒绝全部。白名单支持别名、`*`、`?`，包含字符类和转义的规则会被拒绝。
-- `direct` 使用显式私钥和 `known_hosts`。本机相对路径基于 TOML 所在目录。密钥签发证书、带口令的私钥、跳板路由及写入工具留待后续。
-- 相对远端路径从 `default_cwd` 开始解析。省略目录时使用远端登录用户的 SFTP 目录。支持 `~` 和 `~/`。
-- `read_file` 的 `offset` 从 1 开始，`limit` 默认 2,000。单次最多扫描 1 MiB，响应最多 30,000 字节。默认 SSH/SFTP 超时 20 秒，可用 `-timeout` 调整。
-- 服务启动时读入配置，每个请求单独打开并关闭 SSH/SFTP 连接。
+| 工具 | 行为 |
+| --- | --- |
+| `list_hosts` | 列出节点、路由、授权和连接情况 |
+| `exec` | 在具备完整访问权限的节点执行命令，支持目录和超时 |
+| `read_file` | 按行读取文本 |
+| `write_file` / `edit_file` | 原子覆盖或替换文本 |
+| `grep` / `glob_files` | 搜索文本或查找匹配路径 |
+| `reset_connections` | 关闭缓存的 SSH 连接 |
+| `reload_config` | 热更节点、白名单和 Skills 设置，应用跳板及 daemon 设置需要重启 |
 
-[重构方案](design/go-rewrite.md)
+省略 `hosts.allowed` 时允许访问已配置的节点，显式 `[]` 拒绝全部。白名单按 Python `fnmatch` 模式匹配别名，`read_only` 节点仅开放读取和搜索。连接复用涵盖直连、隧道和共用跳板。`hop` 通过跳板已有的 SSH 配置访问目标，也可进入配置中指定的 Docker 容器。
+
+沿用 TOML 的 `known_hosts` 行为。配置路径时严格核对主机密钥，省略时沿用 Python 服务的兼容行为。相对本机文件路径按配置文件所在目录解析。Go 的 HTTP 请求上限为 32 MiB，读取上限为每次 2,000 行。
+
+桌面支持节点测试与重连、状态和日志、TOML 编辑、托盘与 Skills 管理。支持 Skills 扩展的客户端可发现、列出、按 URI 读取 Skills。当前配置文件所在目录下的 `skills/` 保存本地 Skills。
+
+## 配置 SSH 免密登录
+
+将 [nodes.example.yaml](nodes.example.yaml) 复制为 `nodes.yaml`，填写有权管理的节点，再显式运行独立命令。它会安装本机公钥并验证公钥登录。首次接入的节点需要管理员提供的 SHA-256 主机密钥指纹，已有指纹不匹配时会拒绝连接。
+
+```powershell
+go run ./cmd/setup-ssh-keys nodes.yaml --only lab1
+```
+
+迁移行为、测试证据和待验收项见[迁移方案](design/go-parity.md)。

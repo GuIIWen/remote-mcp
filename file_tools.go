@@ -1,0 +1,343 @@
+package main
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/pkg/sftp"
+)
+
+func (s *toolService) readFile(ctx context.Context, n node, a readArgs) (string, error) {
+	offset, limit := 1, maxLineCount
+	if a.Offset != nil {
+		offset = *a.Offset
+	}
+	if a.Limit != nil {
+		limit = *a.Limit
+	}
+	if offset < 1 || offset > maxLineOffset || limit < 1 || limit > maxLineCount {
+		return "", fmt.Errorf("offset must be 1–%d and limit must be 1–%d", maxLineOffset, maxLineCount)
+	}
+	if a.Path == "" {
+		return "", errors.New("file path is required")
+	}
+	if n.Via == "hop" {
+		return s.readShell(ctx, n, a.Host, a.Path, offset, limit)
+	}
+	var value string
+	opCtx, cancel := context.WithTimeout(ctx, s.timeout)
+	defer cancel()
+	err := s.pool.WithSFTP(opCtx, a.Host, false, func(ctx context.Context, c *sftp.Client, _ node) error {
+		resolved, err := checkedFilePath(c, n.DefaultCWD, a.Path)
+		if err != nil {
+			return err
+		}
+		info, err := c.Stat(resolved)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("path is not a regular remote file")
+		}
+		f, err := c.Open(resolved)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		value, err = numberedLines(f, offset, limit)
+		return err
+	})
+	if errors.Is(err, errSFTPUnavailable) {
+		return s.readShell(opCtx, n, a.Host, a.Path, offset, limit)
+	}
+	return value, err
+}
+
+func (s *toolService) readShell(ctx context.Context, n node, alias, filename string, offset, limit int) (string, error) {
+	if strings.ContainsRune(filename, 0) {
+		return "", errors.New("invalid remote file path")
+	}
+	if !path.IsAbs(filename) && !tildePath.MatchString(filename) {
+		filename = "./" + filename
+	}
+	cmd := fmt.Sprintf("%sawk 'NR>=%d{exit} NR>=%d{printf \"%%6d\\t%%s\\n\", NR, $0}' %s",
+		changeDir(n.DefaultCWD), offset+limit, offset, quotePath(filename))
+	r, err := s.pool.Run(ctx, alias, cmd, "", s.timeout, false)
+	if err != nil {
+		return "", err
+	}
+	if r.Code != 0 {
+		return formatCommand(r), nil
+	}
+	if r.Stdout == "" {
+		return "(empty)", nil
+	}
+	return truncateOutput(r.Stdout), nil
+}
+
+func checkedFilePath(c *sftp.Client, cwd, name string) (string, error) {
+	if name == "" {
+		return "", errors.New("file path is required")
+	}
+	if err := checkRemotePath(name); err != nil {
+		return "", err
+	}
+	if err := checkRemotePath(cwd); err != nil {
+		return "", errors.New("invalid default_cwd")
+	}
+	return remotePath(c, cwd, name)
+}
+
+func resolveWriteTarget(c *sftp.Client, path string) (string, error) {
+	info, err := c.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return c.RealPath(path)
+	}
+	return path, nil
+}
+
+func fileMode(c *sftp.Client, name string) (os.FileMode, error) {
+	info, err := c.Stat(name)
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, errors.New("path is not a regular remote file")
+	}
+	const preserved = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+	return info.Mode() & preserved, nil
+}
+
+func (s *toolService) atomicSFTP(ctx context.Context, c *sftp.Client, host, name, content string, mode os.FileMode) error {
+	var suffix [16]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	temp := path.Join(path.Dir(name), ".mcp-"+hex.EncodeToString(suffix[:])+".tmp")
+	if err := s.pool.CheckRequest(ctx, host, true); err != nil {
+		return err
+	}
+	f, err := c.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_EXCL)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = c.Remove(temp)
+		}
+	}()
+	if err = s.pool.CheckRequest(ctx, host, true); err == nil {
+		_, err = io.WriteString(f, content)
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = s.pool.CheckRequest(ctx, host, true); err != nil {
+		return err
+	}
+	if err = c.Chmod(temp, mode); err != nil {
+		return err
+	}
+	if err = s.pool.CheckRequest(ctx, host, true); err != nil {
+		return err
+	}
+	if err = c.PosixRename(temp, name); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func hopTarget(cwd, filename string) string {
+	q := quotePath(filename)
+	return changeDir(cwd) + "if [ -L " + q + " ]; then t=$(readlink -f -- " + q + ") || exit 1; else t=" + q + "; fi; "
+}
+
+func (s *toolService) readHopRaw(ctx context.Context, n node, alias, filename string) (string, int, error) {
+	cmd := hopTarget(n.DefaultCWD, filename) +
+		`[ -f "$t" ] || exit 3; stat -c %a -- "$t" && base64 -- "$t"`
+	r, err := s.pool.Run(ctx, alias, cmd, "", s.timeout, true)
+	if err != nil {
+		return "", 0, err
+	}
+	if r.Code == 3 {
+		return "", 0, fmt.Errorf("file not found: %s", filename)
+	}
+	if r.Code != 0 {
+		return "", 0, fmt.Errorf("hop read failed: %s", formatCommand(r))
+	}
+	mode, encoded, ok := strings.Cut(r.Stdout, "\n")
+	if !ok {
+		return "", 0, errors.New("hop read returned an invalid file header")
+	}
+	bits, err := strconv.ParseUint(strings.TrimSpace(mode), 8, 12)
+	if err != nil {
+		return "", 0, errors.New("hop read returned an invalid file mode")
+	}
+	data, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", 0, errors.New("hop read returned invalid file content")
+	}
+	if !utf8.Valid(data) {
+		return "", 0, errors.New("remote file is not valid UTF-8")
+	}
+	return string(data), int(bits), nil
+}
+
+func (s *toolService) writeHopRaw(ctx context.Context, n node, alias, filename, content string, mode *int) error {
+	modeScript := `if [ -e "$t" ]; then m=$(stat -c %a -- "$t") || exit 1; else m=644; fi; `
+	if mode != nil {
+		modeScript = fmt.Sprintf("m=%o; ", *mode)
+	}
+	cmd := hopTarget(n.DefaultCWD, filename) + modeScript +
+		`d=$(dirname -- "$t") || exit 1; tmp=$(mktemp -- "$d/.mcp-XXXXXXXX.tmp") || exit 1; ` +
+		`trap 'rm -f -- "$tmp"' EXIT; base64 -d > "$tmp" && chmod "$m" "$tmp" && mv -fT -- "$tmp" "$t"`
+	r, err := s.pool.Run(ctx, alias, cmd, base64.StdEncoding.EncodeToString([]byte(content)), s.timeout, true)
+	if err != nil {
+		return err
+	}
+	if r.Code != 0 {
+		return fmt.Errorf("hop write failed: %s", formatCommand(r))
+	}
+	return nil
+}
+
+func (s *toolService) writeFile(ctx context.Context, n node, a writeArgs) (string, error) {
+	if a.Path == "" || strings.ContainsRune(a.Path, 0) {
+		return "", errors.New("valid file path is required")
+	}
+	s.audit(a.Host, "write_file", a.Path)
+	var err error
+	if n.Via == "hop" {
+		err = s.writeHopRaw(ctx, n, a.Host, a.Path, a.Content, nil)
+	} else {
+		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+		err = s.pool.WithSFTP(opCtx, a.Host, true, func(ctx context.Context, c *sftp.Client, _ node) error {
+			name, e := checkedFilePath(c, n.DefaultCWD, a.Path)
+			if e != nil {
+				return e
+			}
+			name, e = resolveWriteTarget(c, name)
+			if e != nil {
+				return e
+			}
+			mode, e := fileMode(c, name)
+			if errors.Is(e, os.ErrNotExist) {
+				mode = 0644
+			} else if e != nil {
+				return e
+			}
+			return s.atomicSFTP(ctx, c, a.Host, name, a.Content, mode)
+		})
+	}
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("ok: wrote %d bytes to %s", len(a.Content), a.Path), nil
+}
+
+func replacedText(original string, a editArgs) (string, int, error) {
+	if !utf8.ValidString(original) {
+		return "", 0, errors.New("remote file is not valid UTF-8")
+	}
+	count := strings.Count(original, a.Old)
+	if count == 0 {
+		return "", 0, fmt.Errorf("old_str not found in %s", a.Path)
+	}
+	if count > 1 && !a.ReplaceAll {
+		return "", 0, fmt.Errorf("old_str appears %d times; set replace_all=true or provide more context", count)
+	}
+	return strings.ReplaceAll(original, a.Old, a.New), count, nil
+}
+
+func (s *toolService) editFile(ctx context.Context, n node, a editArgs) (string, error) {
+	if a.Old == "" {
+		return "", errors.New("old_str must not be empty")
+	}
+	if a.Path == "" || strings.ContainsRune(a.Path, 0) {
+		return "", errors.New("valid file path is required")
+	}
+	s.audit(a.Host, "edit_file", a.Path)
+	var count int
+	if n.Via == "hop" {
+		original, mode, err := s.readHopRaw(ctx, n, a.Host, a.Path)
+		if err != nil {
+			return "", err
+		}
+		updated, matched, err := replacedText(original, a)
+		if err != nil {
+			return "", err
+		}
+		if err = s.writeHopRaw(ctx, n, a.Host, a.Path, updated, &mode); err != nil {
+			return "", err
+		}
+		count = matched
+	} else {
+		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+		err := s.pool.WithSFTP(opCtx, a.Host, true, func(ctx context.Context, c *sftp.Client, _ node) error {
+			name, err := checkedFilePath(c, n.DefaultCWD, a.Path)
+			if err != nil {
+				return err
+			}
+			name, err = resolveWriteTarget(c, name)
+			if err != nil {
+				return err
+			}
+			mode, err := fileMode(c, name)
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("file not found: %s", a.Path)
+			}
+			if err != nil {
+				return err
+			}
+			f, err := c.Open(name)
+			if err != nil {
+				return err
+			}
+			raw, err := io.ReadAll(f)
+			closeErr := f.Close()
+			if err != nil {
+				return err
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			updated, matched, err := replacedText(string(raw), a)
+			if err != nil {
+				return err
+			}
+			if err = s.atomicSFTP(ctx, c, a.Host, name, updated, mode); err != nil {
+				return err
+			}
+			count = matched
+			return nil
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("ok: replaced %d occurrence(s) in %s", count, a.Path), nil
+}

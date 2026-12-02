@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"strconv"
@@ -17,6 +18,8 @@ import (
 	"github.com/pkg/sftp"
 )
 
+var maxEditFileBytes int64 = maxRequestBytes
+
 func (s *toolService) readFile(ctx context.Context, n node, a readArgs) (string, error) {
 	offset, limit := 1, maxLineCount
 	if a.Offset != nil {
@@ -25,8 +28,8 @@ func (s *toolService) readFile(ctx context.Context, n node, a readArgs) (string,
 	if a.Limit != nil {
 		limit = *a.Limit
 	}
-	if offset < 1 || offset > maxLineOffset || limit < 1 || limit > maxLineCount {
-		return "", fmt.Errorf("offset must be 1–%d and limit must be 1–%d", maxLineOffset, maxLineCount)
+	if offset < 1 || limit < 1 || limit > maxLineCount || offset > math.MaxInt-limit {
+		return "", fmt.Errorf("offset must be >= 1 and limit must be 1–%d", maxLineCount)
 	}
 	if a.Path == "" {
 		return "", errors.New("file path is required")
@@ -49,6 +52,9 @@ func (s *toolService) readFile(ctx context.Context, n node, a readArgs) (string,
 		if !info.Mode().IsRegular() {
 			return errors.New("path is not a regular remote file")
 		}
+		if info.Size() > maxSFTPReadBytes {
+			return errReadViaShell
+		}
 		f, err := c.Open(resolved)
 		if err != nil {
 			return err
@@ -57,7 +63,7 @@ func (s *toolService) readFile(ctx context.Context, n node, a readArgs) (string,
 		value, err = numberedLines(f, offset, limit)
 		return err
 	})
-	if errors.Is(err, errSFTPUnavailable) {
+	if errors.Is(err, errSFTPUnavailable) || errors.Is(err, errReadViaShell) {
 		return s.readShell(opCtx, n, a.Host, a.Path, offset, limit)
 	}
 	return value, err
@@ -211,8 +217,8 @@ func (s *toolService) writeHopRaw(ctx context.Context, n node, alias, filename, 
 		modeScript = fmt.Sprintf("m=%o; ", *mode)
 	}
 	cmd := hopTarget(n.DefaultCWD, filename) + modeScript +
-		`d=$(dirname -- "$t") || exit 1; tmp=$(mktemp -- "$d/.mcp-XXXXXXXX.tmp") || exit 1; ` +
-		`trap 'rm -f -- "$tmp"' EXIT; base64 -d > "$tmp" && chmod "$m" "$tmp" && mv -fT -- "$tmp" "$t"`
+		`d=$(dirname -- "$t") || exit 1; tmp=$(mktemp -- "$d/.mcp-XXXXXX") || exit 1; ` +
+		`trap 'rm -f -- "$tmp"' EXIT; base64 -d > "$tmp" && chmod "$m" "$tmp" || exit 1; [ ! -d "$t" ] || exit 1; mv -f -- "$tmp" "$t"`
 	r, err := s.pool.Run(ctx, alias, cmd, base64.StdEncoding.EncodeToString([]byte(content)), s.timeout, true)
 	if err != nil {
 		return err
@@ -317,13 +323,16 @@ func (s *toolService) editFile(ctx context.Context, n node, a editArgs) (string,
 			if err != nil {
 				return err
 			}
-			raw, err := io.ReadAll(f)
+			raw, err := io.ReadAll(io.LimitReader(f, maxEditFileBytes+1))
 			closeErr := f.Close()
 			if err != nil {
 				return err
 			}
 			if closeErr != nil {
 				return closeErr
+			}
+			if int64(len(raw)) > maxEditFileBytes {
+				return fmt.Errorf("file %s exceeds the %d byte edit size limit", a.Path, maxEditFileBytes)
 			}
 			updated, matched, err := replacedText(string(raw), a)
 			if err != nil {

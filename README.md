@@ -4,25 +4,32 @@ Windows 上的 Remote MCP 服务，通过现有 TOML 配置访问已授权的 Li
 
 ## 启动
 
-从仓库根目录运行以下任一命令。两个脚本都接受配置路径和监听地址，默认监听 `127.0.0.1:8766`，便于和原服务并行验收。省略配置路径时，脚本优先读取根目录的 `config.toml`，找不到时使用回环示例。
+从仓库根目录双击或运行 `start-app.bat`。脚本接受配置路径和监听地址，默认监听 `127.0.0.1:8766`（便于与原 Python 服务并行验收）。省略配置路径时优先读取根目录的 `config.toml`，找不到时回退到 `config.example.toml`。
 
 ```powershell
+.\start-app.bat
 .\start-app.bat 'D:\work\note\remote-mcp\config.toml'
-.\start-go.bat 'D:\work\note\remote-mcp\config.toml'
+.\start-app.bat 'D:\work\note\remote-mcp\config.toml' 127.0.0.1:8766 -autostart
 ```
 
-桌面脚本打开窗口。从 **服务 → 启动服务** 启动后，在凭据窗口处理密码或验证码。命令行脚本直接启动，在终端读取交互凭据。客户端继续使用 Streamable HTTP，在并行验收时将 URL 指向 `http://127.0.0.1:8766/mcp`。
+`start-app.bat` 会自动以 Windows GUI 子系统（`-ldflags "-H=windowsgui"`）构建 `.build\remote-mcp-desktop.exe` 并以后台独立进程启动桌面窗口，**不会残留黑色 cmd / PowerShell 窗口**；若已有旧实例占用主可执行文件，会自动回退到临时文件名启动并在下次运行时清理。
 
-脚本使用 Go 1.25 或更新版本，支持本工作区的便携工具链，也可用 PATH 或 `REMOTE_MCP_GO_EXE` 指定。可以构建独立可执行文件，供另一台机器在无 Go 环境下运行。
+在桌面窗口中通过 **服务 → 启动服务** 启动（或传入 `-autostart` 自动启动），在凭据弹窗输入密码或验证码。客户端继续使用 Streamable HTTP，并行验收时将 URL 指向 `http://127.0.0.1:8766/mcp`。
+
+脚本使用 Go 1.25 或更新版本，自动识别本工作区的便携工具链，也可用 PATH 或 `REMOTE_MCP_GO_EXE` 指定。可构建无黑窗独立桌面可执行文件，或直接以命令行模式运行：
 
 ```powershell
 go test ./...
 go vet ./...
-go build -trimpath -o remote-mcp-go.exe .
+# 构建无黑窗 Windows 桌面程序
+go build -mod=readonly -trimpath -ldflags "-H=windowsgui" -o remote-mcp-go.exe .
 .\remote-mcp-go.exe -desktop -config 'D:\work\note\remote-mcp\config.toml' -listen 127.0.0.1:8766
+
+# 或使用命令行模式（在当前终端读取交互凭据）
+go run -mod=readonly . -config 'D:\work\note\remote-mcp\config.toml' -listen 127.0.0.1:8766
 ```
 
-直接执行 EXE 时，省略 `-listen` 会使用 TOML 的 `[daemon].port`，缺省为 8765。`-lazy` 可关闭启动及热更后的后台连接，适合单独核对配置和 MCP 协议。若以同一配置文件并行运行，只应通过其中一个实例编辑配置或本地 Skills。
+直接执行 EXE 时，省略 `-listen` 会使用 TOML 的 `[daemon].port`，缺省为 8765。`-autostart` 可在打开桌面窗口时自动启动服务；`-lazy` 可关闭启动及热更后的后台连接，适合单独核对配置和 MCP 协议。若以同一配置文件并行运行，只应通过其中一个实例编辑配置或本地 Skills。
 
 ## MCP 功能
 

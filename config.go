@@ -70,17 +70,40 @@ type node struct {
 	ContainerUser string `toml:"container_user"`
 }
 
+func formatTOMLError(err error) string {
+	var dec *toml.DecodeError
+	if errors.As(err, &dec) {
+		row, col := dec.Position()
+		key := strings.Join(dec.Key(), ".")
+		msg := strings.TrimPrefix(dec.Error(), "toml: ")
+		if slices.ContainsFunc(dec.Key(), func(k string) bool { return strings.EqualFold(k, "password") }) {
+			msg = "invalid password field value (expected string)"
+		}
+		switch {
+		case row > 0 && key != "":
+			return fmt.Sprintf("line %d, col %d (%s): %s", row, col, key, msg)
+		case row > 0:
+			return fmt.Sprintf("line %d, col %d: %s", row, col, msg)
+		case key != "":
+			return fmt.Sprintf("%s: %s", key, msg)
+		default:
+			return msg
+		}
+	}
+	return err.Error()
+}
+
 func loadConfig(filename string) (*config, error) {
 	if filename == "" {
 		return nil, errors.New("-config is required")
 	}
 	filename, err := filepath.Abs(filename)
 	if err != nil {
-		return nil, errors.New("cannot resolve the configuration path")
+		return nil, fmt.Errorf("cannot resolve configuration path %q: %w", filename, err)
 	}
 	raw, err := os.ReadFile(filename)
 	if err != nil {
-		return nil, errors.New("cannot read the configuration file")
+		return nil, fmt.Errorf("cannot read configuration file %q: %w", filename, err)
 	}
 	return parseConfig(filename, raw)
 }
@@ -90,7 +113,7 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 	cfg.Daemon = daemonConfig{Port: 8765, ConnectTimeout: 20, HeartbeatInterval: 60}
 	cfg.Skills.TTLMS = 300000
 	if err := toml.Unmarshal(raw, cfg); err != nil {
-		return nil, errors.New("invalid TOML or configuration field type")
+		return nil, fmt.Errorf("invalid TOML configuration: %s", formatTOMLError(err))
 	}
 	dir := filepath.Dir(filename)
 	cfg.Skills.BaseDir = dir
@@ -99,7 +122,7 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 		Bastion map[string]any `toml:"bastion"`
 	}
 	if err := toml.Unmarshal(raw, &routing); err != nil {
-		return nil, errors.New("invalid bastion configuration")
+		return nil, fmt.Errorf("invalid [bastion] configuration: %s", formatTOMLError(err))
 	}
 	cfg.Bastions = make(map[string]bastionConfig)
 	if len(routing.Bastion) > 0 {
@@ -118,8 +141,8 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 			cfg.Bastions[defaultBastionName] = b
 		} else {
 			for name, value := range routing.Bastion {
-				if !aliasPattern.MatchString(name) {
-					return nil, errors.New("invalid bastion name")
+				if !aliasPattern.MatchString(name) || strings.HasPrefix(name, "-") {
+					return nil, fmt.Errorf("invalid bastion name %q: must match [a-zA-Z0-9_.-]+ and not start with '-'", name)
 				}
 				b, err := parseBastion(dir, value.(map[string]any))
 				if err != nil {
@@ -130,17 +153,23 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 		}
 	}
 	cfg.patterns = compileAllowed(cfg.Hosts.Allowed)
-	if cfg.Daemon.Port < 1 || cfg.Daemon.Port > 65535 || cfg.Daemon.ConnectTimeout <= 0 || cfg.Daemon.HeartbeatInterval < 0 {
-		return nil, errors.New("invalid daemon port, connect_timeout or heartbeat_interval")
+	if cfg.Daemon.Port < 1 || cfg.Daemon.Port > 65535 {
+		return nil, fmt.Errorf("invalid daemon.port %d: must be between 1 and 65535", cfg.Daemon.Port)
+	}
+	if cfg.Daemon.ConnectTimeout <= 0 {
+		return nil, fmt.Errorf("invalid daemon.connect_timeout %v: must be greater than 0", cfg.Daemon.ConnectTimeout)
+	}
+	if cfg.Daemon.HeartbeatInterval < 0 {
+		return nil, fmt.Errorf("invalid daemon.heartbeat_interval %v: must not be negative", cfg.Daemon.HeartbeatInterval)
 	}
 	var pathErr error
 	cfg.Daemon.AuditLog, pathErr = credentialPath(dir, cfg.Daemon.AuditLog)
 	if pathErr != nil {
-		return nil, errors.New("invalid audit log path")
+		return nil, fmt.Errorf("invalid daemon.audit_log path: %w", pathErr)
 	}
 	for alias, target := range cfg.Nodes {
 		if !aliasPattern.MatchString(alias) || strings.HasPrefix(alias, "-") {
-			return nil, errors.New("invalid host alias")
+			return nil, fmt.Errorf("invalid host alias %q: must match [a-zA-Z0-9_.-]+ and not start with '-'", alias)
 		}
 		if target.Via == "" {
 			target.Via = "bastion"
@@ -160,13 +189,13 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 				target.Cert, pathErr = credentialPath(dir, target.Cert)
 			}
 			if pathErr != nil {
-				return nil, fmt.Errorf("host %q: invalid key or certificate path", alias)
+				return nil, fmt.Errorf("host %q: invalid key or certificate path: %w", alias, pathErr)
 			}
 		}
 		if target.Via != "hop" {
 			target.KnownHosts, pathErr = credentialPath(dir, target.KnownHosts)
 			if pathErr != nil {
-				return nil, fmt.Errorf("host %q: invalid known_hosts path", alias)
+				return nil, fmt.Errorf("host %q: invalid known_hosts path: %w", alias, pathErr)
 			}
 		}
 		cfg.Nodes[alias] = target
@@ -180,21 +209,36 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 func parseBastion(dir string, values map[string]any) (bastionConfig, error) {
 	b := bastionConfig{Port: 22, Auth: "key", KeepaliveInterval: 15, KeepaliveCountMax: 8}
 	raw, err := toml.Marshal(values)
-	if err != nil || toml.Unmarshal(raw, &b) != nil {
-		return b, errors.New("invalid bastion configuration field type")
+	if err != nil {
+		return b, fmt.Errorf("invalid bastion configuration: %w", err)
 	}
-	if !safeEndpoint(b.Host) || strings.TrimSpace(b.User) == "" || b.Port == 0 {
-		return b, errors.New("bastion host, user and port are required")
+	if err := toml.Unmarshal(raw, &b); err != nil {
+		return b, fmt.Errorf("invalid bastion field: %s", formatTOMLError(err))
 	}
-	if (b.Auth != "key" && b.Auth != "password") || b.KeepaliveInterval < 0 || b.KeepaliveCountMax < 1 {
-		return b, errors.New("invalid bastion authentication or keepalive settings")
+	if !safeEndpoint(b.Host) {
+		return b, fmt.Errorf("invalid or missing bastion host %q", b.Host)
+	}
+	if strings.TrimSpace(b.User) == "" {
+		return b, errors.New("bastion user is required")
+	}
+	if b.Port == 0 {
+		return b, errors.New("bastion port must be between 1 and 65535")
+	}
+	if b.Auth != "key" && b.Auth != "password" {
+		return b, fmt.Errorf("invalid bastion auth %q (must be key or password)", b.Auth)
+	}
+	if b.KeepaliveInterval < 0 {
+		return b, fmt.Errorf("invalid bastion keepalive_interval %v: must not be negative", b.KeepaliveInterval)
+	}
+	if b.KeepaliveCountMax < 1 {
+		return b, fmt.Errorf("invalid bastion keepalive_count_max %d: must be at least 1", b.KeepaliveCountMax)
 	}
 	b.Key, err = credentialPath(dir, b.Key)
 	if err == nil {
 		b.KnownHosts, err = credentialPath(dir, b.KnownHosts)
 	}
 	if err != nil {
-		return b, errors.New("invalid bastion credential path")
+		return b, fmt.Errorf("invalid bastion credential path: %w", err)
 	}
 	return b, nil
 }
@@ -203,7 +247,7 @@ func (c *config) validateRoutes() error {
 	for _, alias := range slices.Sorted(maps.Keys(c.Nodes)) {
 		n := c.Nodes[alias]
 		if n.Access != "full" && n.Access != "read_only" {
-			return fmt.Errorf("host %q: invalid access value", alias)
+			return fmt.Errorf("host %q: invalid access %q (must be full or read_only)", alias, n.Access)
 		}
 		if err := n.readSupport(); err != nil {
 			return fmt.Errorf("host %q: %w", alias, err)
@@ -222,7 +266,7 @@ func (c *config) routeBastion(n node) (string, error) {
 		if _, ok := c.Bastions[n.Bastion]; ok {
 			return n.Bastion, nil
 		}
-		return "", errors.New("selected bastion is not configured")
+		return "", fmt.Errorf("selected bastion %q is not configured", n.Bastion)
 	}
 	if len(c.Bastions) != 1 {
 		return "", errors.New("route requires one configured bastion or an explicit bastion name")

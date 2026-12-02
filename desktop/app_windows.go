@@ -51,6 +51,7 @@ type application struct {
 	service sync.Mutex
 
 	window       *walk.MainWindow
+	icon         *walk.Icon
 	tray         *walk.NotifyIcon
 	status       *walk.Label
 	url          *walk.LineEdit
@@ -68,15 +69,16 @@ type application struct {
 	testAll      *walk.PushButton
 	inspect      *walk.PushButton
 	reconnect    *walk.PushButton
-	startAction  *walk.Action
-	stopAction   *walk.Action
-	restart      *walk.Action
-	reconnectAll *walk.Action
-	check        *walk.Action
-	copyURL      *walk.Action
-	copyClaude   *walk.Action
-	copyCodex    *walk.Action
-	trayStop     *walk.Action
+	startAction    *walk.Action
+	stopAction     *walk.Action
+	restart        *walk.Action
+	relaunchAction *walk.Action
+	reconnectAll   *walk.Action
+	check          *walk.Action
+	copyURL        *walk.Action
+	copyClaude     *walk.Action
+	copyCodex      *walk.Action
+	trayStop       *walk.Action
 
 	data          Status
 	uiTransition  string
@@ -85,6 +87,8 @@ type application struct {
 	allowClose    bool
 	minimizeAgain bool
 	inTray        bool
+	pinnedAlias   string
+	pinnedDetail  string
 	promptGate    chan struct{}
 	pendingAuth   *authentication
 	credentials   *walk.Dialog
@@ -115,8 +119,20 @@ func Run(backend Backend) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	a := &application{backend: backend, ctx: ctx, cancel: cancel, promptGate: make(chan struct{}, 1), logCh: make(chan string, 256)}
+	if icon, err := loadAppIcon(); err == nil {
+		a.icon = icon
+		defer func() {
+			if a.icon != nil {
+				a.icon.Dispose()
+				a.icon = nil
+			}
+		}()
+	}
 	if err := a.create(); err != nil {
 		return err
+	}
+	if a.icon != nil {
+		_ = a.window.SetIcon(a.icon)
 	}
 	if err := a.createTray(); err != nil {
 		a.log("初始化系统托盘失败: " + err.Error())
@@ -126,6 +142,9 @@ func Run(backend Backend) error {
 	}
 	a.refresh()
 	go a.tick()
+	if a.backend.AutoStart() {
+		a.start()
+	}
 	a.window.Run()
 	a.closing.Store(true)
 	return nil
@@ -143,6 +162,7 @@ func (a *application) create() error {
 				Action{AssignTo: &a.startAction, Text: "启动服务", OnTriggered: a.start},
 				Action{AssignTo: &a.stopAction, Text: "停止服务", OnTriggered: a.stop},
 				Action{AssignTo: &a.restart, Text: "重启服务", OnTriggered: a.restartService},
+				Action{AssignTo: &a.relaunchAction, Text: "重启应用", OnTriggered: a.relaunchApp},
 				Action{AssignTo: &a.reconnectAll, Text: "重新连接节点", OnTriggered: func() {
 					a.operate("重新连接节点", a.backend.ReconnectAll)
 				}},
@@ -225,7 +245,12 @@ func (a *application) createTray() error {
 			return
 		}
 		*canceled = true
-		if reason != walk.CloseReasonUnknown || a.tray == nil {
+		// Never block Windows shutdown or non-user close requests with a modal dialog.
+		if a.ctx.Err() != nil || reason != walk.CloseReasonUnknown || !a.window.Visible() {
+			a.exit(false)
+			return
+		}
+		if a.tray == nil {
 			a.requestExit()
 			return
 		}
@@ -241,20 +266,30 @@ func (a *application) createTray() error {
 			a.exit(false)
 		}
 	})
-	icon, err := walk.NewIconFromSysDLL("shell32", 18)
-	if err != nil {
-		return err
+	icon := a.icon
+	ownedIcon := false
+	if icon == nil {
+		var err error
+		icon, err = walk.NewIconFromSysDLL("shell32", 18)
+		if err != nil {
+			return err
+		}
+		ownedIcon = true
 	}
 	tray, err := walk.NewNotifyIcon(a.window)
 	if err != nil {
-		icon.Dispose()
+		if ownedIcon {
+			icon.Dispose()
+		}
 		return err
 	}
 	succeeded := false
 	defer func() {
 		if !succeeded {
 			_ = tray.Dispose()
-			icon.Dispose()
+			if ownedIcon {
+				icon.Dispose()
+			}
 		}
 	}()
 	if err = tray.SetIcon(icon); err != nil {
@@ -288,7 +323,9 @@ func (a *application) createTray() error {
 	a.tray = tray
 	a.window.Disposing().Attach(func() {
 		_ = tray.Dispose()
-		icon.Dispose()
+		if ownedIcon {
+			icon.Dispose()
+		}
 	})
 	succeeded = true
 	return nil
@@ -385,6 +422,46 @@ func (a *application) restartService() {
 		}
 		return a.startBackend()
 	})
+}
+
+func (a *application) relaunchApp() {
+	if a.closing.Load() {
+		return
+	}
+	wasRunning := a.state() == "running" || a.state() == "starting"
+	a.closing.Store(true)
+	if a.credentials != nil {
+		a.credentials.Cancel()
+	}
+	if a.pendingAuth != nil {
+		a.finishAuth(a.pendingAuth, "", ErrPromptCanceled)
+	}
+	go func() {
+		a.service.Lock()
+		stopErr := a.backend.Stop()
+		var launchErr error
+		if stopErr == nil {
+			launchErr = a.backend.Relaunch(wasRunning)
+		}
+		a.service.Unlock()
+		a.window.Synchronize(func() {
+			if stopErr != nil {
+				a.closing.Store(false)
+				a.refresh()
+				a.report("停止服务", stopErr)
+				return
+			}
+			if launchErr != nil {
+				a.closing.Store(false)
+				a.refresh()
+				a.report("重启应用", launchErr)
+				return
+			}
+			a.cancel()
+			a.allowClose = true
+			_ = a.window.Close()
+		})
+	}()
 }
 
 func (a *application) lifecycle(transition string, operation func() error) {
@@ -540,6 +617,11 @@ func (a *application) pendingLogs() []string {
 	return lines
 }
 
+func formatLogLines(lines []string) string {
+	text := strings.ReplaceAll(strings.Join(lines, "\n")+"\n", "\r\n", "\n")
+	return strings.ReplaceAll(text, "\n", "\r\n")
+}
+
 func (a *application) appendLog(lines []string) {
 	if len(lines) == 0 {
 		return
@@ -547,9 +629,13 @@ func (a *application) appendLog(lines []string) {
 	a.logLines = append(a.logLines, lines...)
 	if len(a.logLines) > 800 {
 		a.logLines = append([]string(nil), a.logLines[len(a.logLines)-800:]...)
+		_ = a.logView.SetText(formatLogLines(a.logLines))
+		end := a.logView.TextLength()
+		a.logView.SetTextSelection(end, end)
+		a.logView.SendMessage(win.EM_SCROLLCARET, 0, 0)
+		return
 	}
-	text := strings.ReplaceAll(strings.Join(a.logLines, "\n")+"\n", "\r\n", "\n")
-	_ = a.logView.SetText(strings.ReplaceAll(text, "\n", "\r\n"))
+	a.logView.AppendText(formatLogLines(lines))
 }
 
 func (a *application) log(text string) {
@@ -577,21 +663,46 @@ func (a *application) report(label string, err error) {
 	walk.MsgBox(a.window, label, err.Error(), walk.MsgBoxOK|walk.MsgBoxIconError)
 }
 
+func statusAppearance(state string) (string, walk.Color) {
+	switch state {
+	case "starting":
+		return "● 启动中…", walk.RGB(191, 135, 0)
+	case "running":
+		return "● 运行中", walk.RGB(22, 114, 53)
+	case "stopping":
+		return "● 停止中…", walk.RGB(191, 135, 0)
+	default:
+		return "● 未启动", walk.RGB(108, 117, 125)
+	}
+}
+
+func formatUptime(since, now time.Time) string {
+	d := now.Sub(since)
+	if d < time.Minute {
+		return "<1m"
+	}
+	mins := int(d / time.Minute)
+	if mins < 60 {
+		return fmt.Sprintf("%dm", mins)
+	}
+	return fmt.Sprintf("%dh%dm", mins/60, mins%60)
+}
+
 func (a *application) updateActions() {
 	if a.status == nil || a.nodeTable == nil || a.activity == nil {
 		return
 	}
 	state := a.state()
 	running := state == "running"
-	label := map[string]string{
-		"stopped": "未启动", "starting": "正在启动…", "running": "服务运行中", "stopping": "正在停止…",
-	}[state]
+	label, color := statusAppearance(state)
+	a.status.SetTextColor(color)
 	_ = a.status.SetText(label)
 	for _, option := range []struct {
 		action  *walk.Action
 		enabled bool
 	}{
 		{a.startAction, state == "stopped"}, {a.stopAction, running}, {a.restart, running},
+		{a.relaunchAction, a.uiTransition == ""},
 		{a.reconnectAll, running && !a.nodeBusy}, {a.check, running && !a.checking},
 		{a.copyURL, running}, {a.copyClaude, running}, {a.copyCodex, running}, {a.trayStop, running},
 	} {
@@ -687,18 +798,31 @@ func (a *application) showNodePanel(visible bool) {
 	}
 }
 
+const unknownResultWarningText = "上一条操作结果未知。连接测试只确认能否连接，请先核查原操作。"
+
 func (a *application) updateNodeDetail() {
 	i := a.nodeTable.CurrentIndex()
+	now := time.Now()
+	selectedAlias := a.selectedNode()
+	if a.pinnedDetail != "" && selectedAlias != a.pinnedAlias {
+		a.pinnedAlias, a.pinnedDetail = "", ""
+	}
 	detail := ""
 	if i >= 0 && i < len(a.data.Bastions) {
 		b := a.data.Bastions[i]
 		detail = "跳板机 " + b.Name
+		if b.Connected && !b.ConnectedAt.IsZero() {
+			detail += " · 已连接 " + formatUptime(b.ConnectedAt, now)
+		}
 		if b.Detail != "" && b.Detail != "connected" && b.Detail != "offline" {
 			detail += " · " + b.Detail
 		}
 	} else if i -= len(a.data.Bastions); i >= 0 && i < len(a.data.Nodes) {
 		n := a.data.Nodes[i]
 		detail = n.Alias + " · " + connectionText(n)
+		if (n.Connection == "connected" || n.Connection == "via-bastion") && !n.ConnectedAt.IsZero() {
+			detail += " · 已连接 " + formatUptime(n.ConnectedAt, now)
+		}
 		if n.Bastion != "" {
 			detail += " · 跳板机 " + n.Bastion
 		}
@@ -707,6 +831,13 @@ func (a *application) updateNodeDetail() {
 		}
 		if !n.ProbeAt.IsZero() && (n.Connection == "connected" || n.Connection == "via-bastion") {
 			detail += fmt.Sprintf("\r\n上次通过 %s · %.1fs", n.ProbeAt.Format("15:04:05"), n.ProbeTook.Seconds())
+		}
+	}
+	if a.pinnedDetail != "" && selectedAlias == a.pinnedAlias {
+		if detail != "" {
+			detail = a.pinnedDetail + "\r\n" + detail
+		} else {
+			detail = a.pinnedDetail
 		}
 	}
 	if a.actionDetail.Text() != detail {
@@ -722,9 +853,17 @@ func (a *application) inspectActivity() {
 	action := a.data.Activity[i]
 	a.showNodePanel(true)
 	a.selectNode(action.Alias)
-	if action.Detail != "" {
-		_ = a.actionDetail.SetText(action.Detail)
+	if action.Detail != "" || action.Result == "结果未知" {
+		warning := action.Detail
+		if warning == "" {
+			warning = unknownResultWarningText
+		}
+		a.pinnedAlias = action.Alias
+		a.pinnedDetail = warning
+	} else {
+		a.pinnedAlias, a.pinnedDetail = "", ""
 	}
+	a.updateNodeDetail()
 }
 
 func (a *application) operateNode(reconnect bool) {
@@ -791,6 +930,9 @@ func (a *application) checkMCP() {
 }
 
 func probeMCP(ctx context.Context, url string) (string, error) {
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
 	call := func(method string, result any) error {
 		const metadata = "{\"io.modelcontextprotocol/protocolVersion\":\"" + mcpVersion + "\",\"io.modelcontextprotocol/clientInfo\":{\"name\":\"remote-mcp-desktop\",\"version\":\"1\"},\"io.modelcontextprotocol/clientCapabilities\":{}}"
 		body := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{\"_meta\":" + metadata + "}}"
@@ -802,7 +944,7 @@ func probeMCP(ctx context.Context, url string) (string, error) {
 		request.Header.Set("Accept", "application/json, text/event-stream")
 		request.Header.Set("Mcp-Protocol-Version", mcpVersion)
 		request.Header.Set("Mcp-Method", method)
-		response, err := http.DefaultClient.Do(request)
+		response, err := client.Do(request)
 		if err != nil {
 			return err
 		}
@@ -847,6 +989,16 @@ func probeMCP(ctx context.Context, url string) (string, error) {
 	}
 	if err := call("tools/list", &tools); err != nil {
 		return "", err
+	}
+	hasListHosts := false
+	for _, tool := range tools.Tools {
+		if tool.Name == "list_hosts" {
+			hasListHosts = true
+			break
+		}
+	}
+	if !hasListHosts {
+		return "", errors.New("tools/list 未包含 list_hosts 工具")
 	}
 	skills := "Skills 扩展未启用"
 	if _, found := discovery.Capabilities.Extensions["io.modelcontextprotocol/skills"]; found {
@@ -946,11 +1098,15 @@ func (a *application) promptDialog(title string, echo bool) (string, error) {
 	var confirm, cancel *walk.PushButton
 	var entered string
 	prompt := (Dialog{
-		AssignTo: &dialog, Title: "连接认证", MinSize: Size{Width: 455}, Layout: VBox{},
+		AssignTo: &dialog, Title: "连接认证", MinSize: Size{Width: 465}, Layout: VBox{},
 		DefaultButton: &confirm, CancelButton: &cancel,
 		Children: []Widget{
 			Label{Text: title},
 			LineEdit{AssignTo: &entry, PasswordMode: !echo},
+			Label{
+				Text:      "取消后 10 分钟内不再为它弹窗；菜单 服务 → 重新连接节点 可立即重试。",
+				TextColor: walk.RGB(108, 117, 125),
+			},
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 				HSpacer{},
 				PushButton{AssignTo: &confirm, Text: "确定", OnClicked: func() {

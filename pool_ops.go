@@ -212,8 +212,12 @@ func (p *Pool) run(ctx context.Context, host, command, stdin string, timeout tim
 		}
 		return result, fmt.Errorf("%w: ssh to %s on the bastion failed: %s", ErrResultUnknown, host, detail)
 	}
+	now := time.Now()
 	p.mu.Lock()
-	link.lastUsed = time.Now()
+	link.lastUsed = now
+	if link.parent != nil {
+		link.parent.lastUsed = now
+	}
 	p.mu.Unlock()
 	return result, nil
 }
@@ -318,6 +322,15 @@ func (p *Pool) sftpOnce(ctx context.Context, host string, n node, write bool, fn
 	}
 	if operation.Err() != nil {
 		return true, operationFailure(operation, 60*time.Second)
+	}
+	if err == nil {
+		now := time.Now()
+		p.mu.Lock()
+		link.lastUsed = now
+		if link.parent != nil {
+			link.parent.lastUsed = now
+		}
+		p.mu.Unlock()
 	}
 	return true, err
 }
@@ -505,30 +518,52 @@ func (p *Pool) heartbeat(ctx context.Context) {
 			links = append(links, slot.link)
 		}
 	}
+	wait := p.heartbeatTimeout
 	p.mu.RUnlock()
-	for _, link := range links {
-		probe, cancel := context.WithTimeout(ctx, 5*time.Second)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			session, err := link.client.NewSession()
-			if err != nil {
-				return
-			}
-			defer session.Close()
-			if probe.Err() != nil {
-				return
-			}
-			stop := context.AfterFunc(probe, func() { _ = session.Close() })
-			defer stop()
-			_ = session.Run("true")
-		}()
-		select {
-		case <-done:
-		case <-probe.Done():
-			// A failed heartbeat never opens another SSH connection. The
-			// next real call can reestablish a confirmed dead transport.
-		}
-		cancel()
+	if wait <= 0 {
+		wait = defaultHeartbeatTimeout
 	}
+	var wg sync.WaitGroup
+	for _, link := range links {
+		if !link.heartbeatBusy.CompareAndSwap(false, true) {
+			p.logf("[%s] 上一次心跳仍在等待，跳过本轮心跳", link.label)
+			continue
+		}
+		wg.Add(1)
+		go func(link *poolLink) {
+			defer wg.Done()
+			probe, cancel := context.WithTimeout(ctx, wait)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				defer link.heartbeatBusy.Store(false)
+				session, err := link.client.NewSession()
+				if err != nil {
+					done <- err
+					return
+				}
+				defer session.Close()
+				if probe.Err() != nil {
+					done <- probe.Err()
+					return
+				}
+				stop := context.AfterFunc(probe, func() { _ = session.Close() })
+				defer stop()
+				done <- session.Run("true")
+			}()
+			select {
+			case err := <-done:
+				if err != nil && ctx.Err() == nil {
+					p.logf("[%s] 心跳失败: %v", link.label, err)
+				}
+			case <-probe.Done():
+				// A failed heartbeat never opens another SSH connection. The
+				// next real call can reestablish a confirmed dead transport.
+				if ctx.Err() == nil {
+					p.logf("[%s] 心跳超时 (%s)", link.label, wait)
+				}
+			}
+		}(link)
+	}
+	wg.Wait()
 }

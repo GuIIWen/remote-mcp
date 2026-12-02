@@ -20,20 +20,70 @@ const (
 	skillImport
 )
 
+const defaultSkillBody = `# 使用场景
+
+在这里写清楚什么时候使用这个 Skill，以及 Agent 需要遵循的步骤。
+
+## 执行步骤
+
+1. 先核对目标节点与工作目录。
+2. 按步骤执行命令并检查输出。
+3. 汇总结果并给出验证依据。
+`
+
 type skillEditor struct {
 	app            *application
 	dialog         *walk.Dialog
 	table          *walk.TableView
+	titleLbl       *walk.Label
+	metaLbl        *walk.Label
 	name           *walk.LineEdit
-	text           *walk.TextEdit
-	info           *walk.Label
+	desc           *walk.LineEdit
+	body           *walk.TextEdit
+	filesLbl       *walk.Label
 	save           *walk.PushButton
 	remove         *walk.PushButton
 	open           *walk.PushButton
+	copyURI        *walk.PushButton
 	model          rows
 	entries        []Skill
 	current        Skill
 	loading, dirty bool
+}
+
+func skillOriginLabel(origin string) string {
+	switch origin {
+	case "local":
+		return "本地新增"
+	case "bundled":
+		return "内置只读"
+	default:
+		return "外部目录"
+	}
+}
+
+func skillOriginBadge(origin string) string {
+	switch origin {
+	case "local":
+		return "本地"
+	case "bundled":
+		return "内置"
+	default:
+		return "外部"
+	}
+}
+
+func formatSupportingFiles(files []string) string {
+	if len(files) == 0 {
+		return "附属文件：无（点击「打开所在目录」可放入 references/、scripts/ 等文件，Agent 会自动同步）"
+	}
+	preview := files
+	suffix := ""
+	if len(files) > 8 {
+		preview = files[:8]
+		suffix = fmt.Sprintf(" …（共 %d 个）", len(files))
+	}
+	return "附属文件：" + strings.Join(preview, ", ") + suffix
 }
 
 func (a *application) openSkills(mode skillMode) {
@@ -55,33 +105,61 @@ func (a *application) openSkills(mode skillMode) {
 }
 
 func (e *skillEditor) build() error {
-	return (Dialog{AssignTo: &e.dialog, Title: "Skills 管理", Size: Size{Width: 930, Height: 620},
-		MinSize: Size{Width: 720, Height: 420}, Layout: VBox{}, Children: []Widget{
+	return (Dialog{
+		AssignTo: &e.dialog, Title: "Skills 管理（MCP 服务端）", Size: Size{Width: 960, Height: 640},
+		MinSize: Size{Width: 760, Height: 480}, Layout: VBox{},
+		Children: []Widget{
 			HSplitter{Children: []Widget{
-				Composite{Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 235}, Children: []Widget{
-					TableView{AssignTo: &e.table, Model: &e.model, Columns: []TableViewColumn{{Title: "名称", Width: 165}, {Title: "来源", Width: 65}}, OnCurrentIndexChanged: e.selectRow},
+				Composite{Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 235}, MaxSize: Size{Width: 290}, Children: []Widget{
+					Label{Text: "已发布的 Skills", Font: Font{PointSize: 9, Bold: true}},
+					TableView{
+						AssignTo: &e.table, Model: &e.model,
+						Columns:               []TableViewColumn{{Title: "名称", Width: 170}, {Title: "来源", Width: 56}},
+						OnCurrentIndexChanged: e.selectRow,
+					},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 						PushButton{Text: "新建", OnClicked: e.newSkill},
 						PushButton{Text: "导入…", OnClicked: e.importSkill},
 						PushButton{AssignTo: &e.remove, Text: "删除", OnClicked: e.deleteSkill},
 					}},
+					PushButton{Text: "打开本地 Skills 目录", OnClicked: e.app.openSkillsRoot},
 				}},
 				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						Label{Text: "名称"}, LineEdit{AssignTo: &e.name, OnTextChanged: e.markDirty},
-					}},
-					Label{AssignTo: &e.info},
-					TextEdit{AssignTo: &e.text, VScroll: true, HScroll: true, OnTextChanged: e.markDirty},
-					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						PushButton{AssignTo: &e.open, Text: "打开文件夹", OnClicked: e.openSelection},
-						PushButton{Text: "复制 URI", OnClicked: func() { e.app.copy(e.current.ID) }},
+						Label{AssignTo: &e.titleLbl, Font: Font{PointSize: 10, Bold: true}},
 						HSpacer{},
+						PushButton{AssignTo: &e.open, Text: "打开所在目录", OnClicked: e.openSelection},
+						PushButton{AssignTo: &e.copyURI, Text: "复制 URI", OnClicked: func() { e.app.copy(e.current.ID) }},
+					}},
+					Label{AssignTo: &e.metaLbl, TextColor: hintGray},
+					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+						Label{Text: "名称 (name)", MinSize: Size{Width: 88}, MaxSize: Size{Width: 88}},
+						LineEdit{AssignTo: &e.name, MinSize: Size{Width: 210}, OnTextChanged: e.markDirty},
+						Label{Text: "小写字母、数字和连字符，如 deploy-gpu", TextColor: hintGray},
+					}},
+					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+						Label{Text: "描述", MinSize: Size{Width: 88}, MaxSize: Size{Width: 88}},
+						LineEdit{AssignTo: &e.desc, OnTextChanged: e.markDirty},
+					}},
+					Label{Text: "提示：Agent 会根据「描述」决定何时自动拉取该 Skill（支持中英文，≤ 1024 字符）。", TextColor: hintGray},
+					Label{Text: "Skill 指令正文（SKILL.md Markdown 内容）"},
+					TextEdit{
+						AssignTo: &e.body, VScroll: true, HScroll: true,
+						Font: Font{Family: "Consolas", PointSize: 10},
+						OnTextChanged: e.markDirty,
+					},
+					Label{AssignTo: &e.filesLbl, TextColor: hintGray},
+					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+						Label{Text: "保存后立即生效，无需重启服务", TextColor: walk.RGB(22, 114, 53)},
+						HSpacer{},
+						PushButton{Text: "刷新", OnClicked: e.refreshKeepSelection},
 						PushButton{AssignTo: &e.save, Text: "保存", OnClicked: e.saveSkill},
 						PushButton{Text: "关闭", OnClicked: func() { e.dialog.Cancel() }},
 					}},
 				}},
 			}},
-		}}).Create(e.app.window)
+		},
+	}).Create(e.app.window)
 }
 
 func (e *skillEditor) markDirty() {
@@ -93,6 +171,17 @@ func (e *skillEditor) markDirty() {
 func (e *skillEditor) discard() bool {
 	return !e.dirty || walk.MsgBox(e.dialog, "未保存的 Skill", "丢弃尚未保存的编辑？",
 		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) == walk.DlgCmdYes
+}
+
+func (e *skillEditor) refreshKeepSelection() {
+	if !e.discard() {
+		return
+	}
+	want := e.current.ID
+	if want == "" {
+		want = e.current.Name
+	}
+	e.reload(want)
 }
 
 func (e *skillEditor) reload(want string) {
@@ -107,8 +196,8 @@ func (e *skillEditor) reload(want string) {
 	list := make([][]string, 0, len(entries))
 	pick := -1
 	for i, item := range entries {
-		list = append(list, []string{item.Name, item.Origin})
-		if item.ID == want || item.Name == want {
+		list = append(list, []string{item.Name, skillOriginBadge(item.Origin)})
+		if want != "" && (item.ID == want || item.Name == want) {
 			pick = i
 		}
 	}
@@ -146,28 +235,44 @@ func (e *skillEditor) selectRow() {
 func (e *skillEditor) showRow(index int) {
 	e.current = Skill{}
 	e.dirty = false
+	_ = e.titleLbl.SetText("请选择一个 Skill")
+	_ = e.metaLbl.SetText("")
 	_ = e.name.SetReadOnly(true)
 	_ = e.name.SetText("")
-	_ = e.text.SetReadOnly(true)
-	_ = e.text.SetText("")
-	_ = e.info.SetText("请选择一个 Skill")
+	_ = e.desc.SetReadOnly(true)
+	_ = e.desc.SetText("")
+	_ = e.body.SetReadOnly(true)
+	_ = e.body.SetText("")
+	_ = e.filesLbl.SetText("")
 	e.save.SetEnabled(false)
 	e.remove.SetEnabled(false)
 	e.open.SetEnabled(false)
+	e.copyURI.SetEnabled(false)
 	if index < 0 || index >= len(e.entries) {
 		return
 	}
 	e.current = e.entries[index]
+	totalFiles := 1 + len(e.current.SupportingFiles)
+	_ = e.titleLbl.SetText("Skill：" + e.current.Name)
+	_ = e.metaLbl.SetText(fmt.Sprintf("来源：%s   |   URI：%s   |   共 %d 个文件",
+		skillOriginLabel(e.current.Origin), e.current.ID, totalFiles))
 	_ = e.name.SetText(e.current.Name)
-	_ = e.info.SetText(e.current.ID)
+	_ = e.filesLbl.SetText(formatSupportingFiles(e.current.SupportingFiles))
 	e.open.SetEnabled(e.current.Path != "")
-	raw, err := e.app.backend.ReadSkill(e.current.ID)
+	e.copyURI.SetEnabled(e.current.ID != "")
+
+	desc, body, err := e.app.backend.ReadSkill(e.current.ID)
 	if err != nil {
 		e.app.report("读取 SKILL.md", err)
 		return
 	}
-	_ = e.text.SetText(raw)
-	_ = e.text.SetReadOnly(!e.current.Editable)
+	if desc == "" {
+		desc = e.current.Description
+	}
+	_ = e.desc.SetText(desc)
+	_ = e.body.SetText(toCRLF(body))
+	_ = e.desc.SetReadOnly(!e.current.Editable)
+	_ = e.body.SetReadOnly(!e.current.Editable)
 	e.save.SetEnabled(e.current.Editable)
 	e.remove.SetEnabled(e.current.Editable)
 }
@@ -180,18 +285,28 @@ func (e *skillEditor) newSkill() {
 	defer func() { e.loading = false }()
 	_ = e.table.SetCurrentIndex(-1)
 	e.showRow(-1)
+	_ = e.titleLbl.SetText("新建本地 Skill")
+	if dir, err := e.app.backend.SkillsDir(); err == nil {
+		_ = e.metaLbl.SetText("将保存到：" + dir + "（保存后立即通过 MCP 对外提供）")
+	} else {
+		_ = e.metaLbl.SetText("新建本地 Skill（保存后立即通过 MCP 对外提供）")
+	}
 	_ = e.name.SetReadOnly(false)
-	_ = e.text.SetReadOnly(false)
-	_ = e.text.SetText("---\nname: example-skill\ndescription: 简述这个 Skill 的用途\n---\n\n")
-	_ = e.name.SetText("example-skill")
-	_ = e.info.SetText("新建本地 Skill，名称应与 YAML 的 name 一致")
+	_ = e.desc.SetReadOnly(false)
+	_ = e.body.SetReadOnly(false)
+	_ = e.name.SetText("")
+	_ = e.desc.SetText("")
+	_ = e.body.SetText(toCRLF(defaultSkillBody))
+	_ = e.filesLbl.SetText("附属文件：保存后可点击「打开所在目录」添加 references/、scripts/ 等附属文件")
 	e.save.SetEnabled(true)
 	_ = e.name.SetFocus()
 }
 
 func (e *skillEditor) saveSkill() {
 	name := strings.TrimSpace(e.name.Text())
-	if err := e.app.backend.SaveSkill(e.current.ID, name, e.text.Text()); err != nil {
+	desc := strings.TrimSpace(e.desc.Text())
+	body := e.body.Text()
+	if err := e.app.backend.SaveSkill(e.current.ID, name, desc, body); err != nil {
 		e.app.report("保存 Skill", err)
 		return
 	}
@@ -252,6 +367,7 @@ func (e *skillEditor) deleteSkill() {
 }
 
 func (e *skillEditor) openSelection() { e.app.openFolder(e.current.Path) }
+
 func (a *application) openSkillsRoot() {
 	path, err := a.backend.SkillsDir()
 	if err != nil {
@@ -260,6 +376,7 @@ func (a *application) openSkillsRoot() {
 	}
 	a.openFolder(path)
 }
+
 func (a *application) openFolder(path string) {
 	if path == "" {
 		return

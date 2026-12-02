@@ -11,9 +11,19 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+)
+
+const (
+	defaultKeepaliveInterval   = 15 * time.Second
+	defaultKeepaliveCountMax   = 8
+	idleProbeThreshold         = 120 * time.Second
+	idleProbeTimeout           = 5 * time.Second
+	defaultHeartbeatTimeout    = 5 * time.Second
+	maxInteractiveAuthFailures = 3
 )
 
 type PromptFunc func(context.Context, string, bool) (string, error)
@@ -33,6 +43,7 @@ type ReloadResult struct {
 type NodeStatus struct {
 	Alias, Kind, Via, Bastion, Access, State, LastError, Detail string
 	Probe                                                       probeSuccess
+	ConnectedAt                                                 time.Time
 }
 
 type probeSuccess struct {
@@ -50,11 +61,16 @@ type nodeRequest struct {
 }
 
 type poolLink struct {
-	client   *ssh.Client
-	parent   *poolLink
-	raw      net.Conn
-	closed   chan struct{}
-	lastUsed time.Time // guarded by the Pool mutex
+	label         string
+	client        *ssh.Client
+	parent        *poolLink
+	raw           net.Conn
+	closed        chan struct{}
+	createdAt     time.Time
+	lastUsed      time.Time // guarded by the Pool mutex
+	localClose    atomic.Bool
+	keepaliveFail atomic.Bool
+	heartbeatBusy atomic.Bool
 }
 
 type poolSlot struct {
@@ -64,29 +80,47 @@ type poolSlot struct {
 }
 
 type Pool struct {
-	mu              sync.RWMutex
-	cfg             *config
-	nodes, bastions map[string]*poolSlot
-	revisions       map[string]uint64
-	epoch           uint64
-	errors          map[string]string
-	probes          map[string]probeSuccess
-	bastionErrors   map[string]string
-	passwords       map[string]string
-	refusals        map[string]error
-	cooldown        map[string]time.Time
-	prompt          PromptFunc
-	promptSlot      chan struct{}
+	mu               sync.RWMutex
+	cfg              *config
+	nodes, bastions  map[string]*poolSlot
+	revisions        map[string]uint64
+	epoch            uint64
+	errors           map[string]string
+	probes           map[string]probeSuccess
+	bastionErrors    map[string]string
+	passwords        map[string]string
+	refusals         map[string]error
+	authFailures     map[string]int
+	cooldown         map[string]time.Time
+	prompt           PromptFunc
+	promptSlot       chan struct{}
+	log              func(string)
+	idleProbeAfter   time.Duration
+	idleProbeWait    time.Duration
+	heartbeatTimeout time.Duration
 }
 
-func newPool(cfg *config, prompt PromptFunc) *Pool {
+func newPool(cfg *config, prompt PromptFunc, logf ...func(string)) *Pool {
+	var sink func(string)
+	if len(logf) > 0 {
+		sink = logf[0]
+	}
 	return &Pool{
-		cfg: copyConfig(cfg), prompt: prompt,
+		cfg: copyConfig(cfg), prompt: prompt, log: sink,
 		nodes: make(map[string]*poolSlot), bastions: make(map[string]*poolSlot),
 		revisions: make(map[string]uint64), errors: make(map[string]string), probes: make(map[string]probeSuccess),
 		bastionErrors: make(map[string]string), passwords: make(map[string]string),
-		refusals: make(map[string]error), cooldown: make(map[string]time.Time),
-		promptSlot: make(chan struct{}, 1),
+		refusals: make(map[string]error), authFailures: make(map[string]int), cooldown: make(map[string]time.Time),
+		promptSlot:       make(chan struct{}, 1),
+		idleProbeAfter:   idleProbeThreshold,
+		idleProbeWait:    idleProbeTimeout,
+		heartbeatTimeout: defaultHeartbeatTimeout,
+	}
+}
+
+func (p *Pool) logf(format string, args ...any) {
+	if p.log != nil {
+		p.log(fmt.Sprintf(format, args...))
 	}
 }
 
@@ -177,6 +211,7 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 			delete(p.errors, host)
 			delete(p.probes, host)
 			delete(p.refusals, nodeAuthKey(host))
+			delete(p.authFailures, nodeAuthKey(host))
 		}
 		// Access-only changes invalidate queued requests without interrupting
 		// the transport of commands already submitted to SSH.
@@ -191,6 +226,7 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 		if !exists || !sameLogin(oldNode, nextNode) {
 			delete(p.passwords, nodeAuthKey(host))
 			delete(p.cooldown, nodeAuthKey(host))
+			delete(p.authFailures, nodeAuthKey(host))
 		}
 		switch {
 		case !exists:
@@ -252,6 +288,7 @@ func (p *Pool) slotFor(name string, isBastion bool) *poolSlot {
 }
 
 func (link *poolLink) close() {
+	link.localClose.Store(true)
 	_ = link.raw.Close()
 }
 
@@ -306,14 +343,24 @@ func (p *Pool) transport(ctx context.Context, host string, n node) (*poolLink, *
 	p.mu.RLock()
 	_, authErr = p.checkLocked(ctx, host, false)
 	link := slot.link
+	var lastUsed time.Time
+	if link != nil {
+		lastUsed = link.lastUsed
+	}
 	p.mu.RUnlock()
 	if authErr != nil {
 		return nil, slot, authErr
 	}
 	if linkLive(link) {
-		return link, slot, nil
-	}
-	if link != nil {
+		alive, err := p.probeIfIdle(ctx, link, lastUsed)
+		if err != nil {
+			return nil, slot, err
+		}
+		if alive {
+			return link, slot, nil
+		}
+		p.invalidate(slot, link)
+	} else if link != nil {
 		p.invalidate(slot, link)
 	}
 
@@ -377,7 +424,71 @@ func (p *Pool) transport(ctx context.Context, host string, n node) (*poolLink, *
 		link.close()
 		return nil, slot, authErr
 	}
+	if interval, count := cfg.keepaliveFor(n); interval > 0 && count > 0 {
+		go p.keepAlive(link, interval, count)
+	}
 	return link, slot, nil
+}
+
+func (c *config) keepaliveFor(n node) (time.Duration, int) {
+	if n.Via == "bastion" {
+		if name, err := c.routeBastion(n); err == nil {
+			b := c.Bastions[name]
+			return time.Duration(b.KeepaliveInterval * float64(time.Second)), b.KeepaliveCountMax
+		}
+	} else if len(c.Bastions) == 1 {
+		for _, b := range c.Bastions {
+			return time.Duration(b.KeepaliveInterval * float64(time.Second)), b.KeepaliveCountMax
+		}
+	}
+	return defaultKeepaliveInterval, defaultKeepaliveCountMax
+}
+
+func (p *Pool) probeIfIdle(ctx context.Context, link *poolLink, lastUsed time.Time) (bool, error) {
+	threshold := p.idleProbeAfter
+	if threshold <= 0 {
+		threshold = idleProbeThreshold
+	}
+	if lastUsed.IsZero() || time.Since(lastUsed) < threshold {
+		return true, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	wait := p.idleProbeWait
+	if wait <= 0 {
+		wait = idleProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := link.client.SendRequest("keepalive@openssh.com", true, nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			p.logf("[%s] 空闲连接探测失败 (%v)，将重新建立连接", link.label, err)
+			return false, nil
+		}
+		now := time.Now()
+		p.mu.Lock()
+		link.lastUsed = now
+		if link.parent != nil {
+			link.parent.lastUsed = now
+		}
+		p.mu.Unlock()
+		return true, nil
+	case <-link.closed:
+		return false, nil
+	case <-probeCtx.Done():
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		p.logf("[%s] 空闲连接探测超时 (%s)，将重新建立连接", link.label, wait)
+		return false, nil
+	}
 }
 
 func (p *Pool) getBastion(ctx context.Context, name string) (*poolLink, *poolSlot, error) {
@@ -389,6 +500,10 @@ func (p *Pool) getBastion(ctx context.Context, name string) (*poolLink, *poolSlo
 	p.mu.RLock()
 	b, configured := p.cfg.Bastions[name]
 	link := slot.link
+	var lastUsed time.Time
+	if link != nil {
+		lastUsed = link.lastUsed
+	}
 	epoch := p.epoch
 	current := p.requestStillCurrentLocked(ctx)
 	p.mu.RUnlock()
@@ -399,9 +514,15 @@ func (p *Pool) getBastion(ctx context.Context, name string) (*poolLink, *poolSlo
 		return nil, slot, errors.New("bastion is not configured")
 	}
 	if linkLive(link) {
-		return link, slot, nil
-	}
-	if link != nil {
+		alive, err := p.probeIfIdle(ctx, link, lastUsed)
+		if err != nil {
+			return nil, slot, err
+		}
+		if alive {
+			return link, slot, nil
+		}
+		p.invalidate(slot, link)
+	} else if link != nil {
 		p.invalidate(slot, link)
 	}
 	link, err := p.dial(ctx, sshEndpoint{
@@ -432,13 +553,13 @@ func (p *Pool) getBastion(ctx context.Context, name string) (*poolLink, *poolSlo
 		}
 	}
 	p.mu.Unlock()
-	if link != nil && b.KeepaliveInterval > 0 {
-		go keepAlive(link, time.Duration(b.KeepaliveInterval*float64(time.Second)), b.KeepaliveCountMax)
+	if link != nil && b.KeepaliveInterval > 0 && b.KeepaliveCountMax > 0 {
+		go p.keepAlive(link, time.Duration(b.KeepaliveInterval*float64(time.Second)), b.KeepaliveCountMax)
 	}
 	return link, slot, err
 }
 
-func keepAlive(link *poolLink, interval time.Duration, count int) {
+func (p *Pool) keepAlive(link *poolLink, interval time.Duration, count int) {
 	if interval <= 0 || count <= 0 {
 		return
 	}
@@ -449,24 +570,73 @@ func keepAlive(link *poolLink, interval time.Duration, count int) {
 		case <-link.closed:
 			return
 		case <-ticker.C:
-			done := make(chan struct{})
+			done := make(chan error, 1)
 			go func() {
-				// An SSH_MSG_REQUEST_FAILURE is still a liveness reply.
-				_, _, _ = link.client.SendRequest("keepalive@openssh.com", true, nil)
-				close(done)
+				// An SSH_MSG_REQUEST_FAILURE returns ok=false, err=nil, which is
+				// still a valid liveness reply; a non-nil err means the transport died.
+				_, _, err := link.client.SendRequest("keepalive@openssh.com", true, nil)
+				done <- err
 			}()
 			timer := time.NewTimer(time.Duration(count) * interval)
 			select {
-			case <-done:
+			case err := <-done:
+				timer.Stop()
+				if err != nil {
+					link.keepaliveFail.Store(true)
+					link.close()
+					return
+				}
 			case <-link.closed:
 				timer.Stop()
 				return
 			case <-timer.C:
+				link.keepaliveFail.Store(true)
 				link.close()
 				return
 			}
-			timer.Stop()
 		}
+	}
+}
+
+func (p *Pool) logDrop(link *poolLink, err error) {
+	if p.log == nil {
+		return
+	}
+	now := time.Now()
+	alive := now.Sub(link.createdAt).Truncate(time.Second)
+	p.mu.RLock()
+	idle := now.Sub(link.lastUsed).Truncate(time.Second)
+	p.mu.RUnlock()
+	hint := classifyDrop(alive, idle, link.localClose.Load(), link.keepaliveFail.Load(), err)
+	p.logf("[%s] SSH 连接已断开 (存活 %s, 空闲 %s): %s", link.label, alive, idle, hint)
+}
+
+func classifyDrop(alive, idle time.Duration, localClose, keepaliveFail bool, err error) string {
+	switch {
+	case keepaliveFail:
+		return "keepalive 超时或探测失败（网络中断或对端无响应）"
+	case localClose:
+		return "本地主动关闭（重置/重载/超时回收）"
+	case errors.Is(err, io.EOF):
+		if idle >= 60*time.Second {
+			return "对端关闭连接（可能空闲超时或 NAT/防火墙回收）"
+		}
+		return "对端关闭连接（服务端主动断开或重启）"
+	case err != nil:
+		lower := strings.ToLower(err.Error())
+		switch {
+		case strings.Contains(lower, "reset by peer"), strings.Contains(lower, "forcibly closed"),
+			strings.Contains(lower, "wsarecv"), strings.Contains(lower, "broken pipe"):
+			return "连接被对端或中间网络重置（RST/防火墙断开）"
+		case strings.Contains(lower, "timeout"):
+			return "网络读写超时"
+		case strings.Contains(lower, "closed network connection"):
+			return "底层连接已关闭"
+		default:
+			return err.Error()
+		}
+	default:
+		return "SSH 传输已关闭"
 	}
 }
 
@@ -503,6 +673,7 @@ func (p *Pool) Reset() {
 	clear(p.probes)
 	clear(p.bastionErrors)
 	clear(p.refusals)
+	clear(p.authFailures)
 	clear(p.cooldown)
 	p.epoch++
 	p.mu.Unlock()
@@ -517,14 +688,19 @@ func (p *Pool) Status() []NodeStatus {
 	rows := make([]NodeStatus, 0, len(p.cfg.Bastions)+len(p.cfg.Nodes))
 	for _, name := range slices.Sorted(maps.Keys(p.cfg.Bastions)) {
 		state := "offline"
+		var connectedAt time.Time
 		if slot := p.bastions[name]; slot != nil && linkLive(slot.link) {
 			state = "connected"
+			connectedAt = slot.link.createdAt
 		}
 		detail := state
 		if err := p.bastionErrors[name]; err != "" {
 			detail = err
 		}
-		rows = append(rows, NodeStatus{Alias: name, Kind: "bastion", Via: "bastion", Bastion: name, State: state, LastError: p.bastionErrors[name], Detail: detail})
+		rows = append(rows, NodeStatus{
+			Alias: name, Kind: "bastion", Via: "bastion", Bastion: name,
+			State: state, LastError: p.bastionErrors[name], Detail: detail, ConnectedAt: connectedAt,
+		})
 	}
 	for _, host := range slices.Sorted(maps.Keys(p.cfg.Nodes)) {
 		n := p.cfg.Nodes[host]
@@ -544,10 +720,12 @@ func (p *Pool) Status() []NodeStatus {
 			row.State, row.Detail = "offline", "bastion disconnected"
 			if slot := p.bastions[row.Bastion]; slot != nil && linkLive(slot.link) {
 				row.State, row.Detail = "via-bastion", "bastion connected"
+				row.ConnectedAt = slot.link.createdAt
 			}
 		default:
 			if slot := p.nodes[host]; slot != nil && linkLive(slot.link) {
 				row.State = "connected"
+				row.ConnectedAt = slot.link.createdAt
 			} else if n.Via == "bastion" {
 				if slot := p.bastions[row.Bastion]; slot == nil || !linkLive(slot.link) {
 					row.State, row.Detail = "offline", "bastion disconnected"

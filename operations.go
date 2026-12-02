@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -216,12 +217,22 @@ func (s *toolService) reload() (string, error) {
 }
 
 func truncateOutput(s string) string {
-	points := []rune(s)
-	if len(points) <= maxOutputBytes {
+	total := utf8.RuneCountInString(s)
+	if total <= maxOutputRunes {
 		return s
 	}
-	half := maxOutputBytes / 2
-	return fmt.Sprintf("%s\n…[truncated %d chars]…\n%s", string(points[:half]), len(points)-maxOutputBytes, string(points[len(points)-half:]))
+	half := maxOutputRunes / 2
+	headEnd := 0
+	for range half {
+		_, size := utf8.DecodeRuneInString(s[headEnd:])
+		headEnd += size
+	}
+	tailStart := len(s)
+	for range half {
+		_, size := utf8.DecodeLastRuneInString(s[:tailStart])
+		tailStart -= size
+	}
+	return fmt.Sprintf("%s\n…[truncated %d chars]…\n%s", s[:headEnd], total-maxOutputRunes, s[tailStart:])
 }
 
 func formatCommand(r CommandResult) string {

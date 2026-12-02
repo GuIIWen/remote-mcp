@@ -11,25 +11,87 @@ import (
 )
 
 type configurationEditor struct {
-	app         *application
-	window      *walk.Dialog
-	entriesView *walk.TableView
-	fieldsView  *walk.TableView
-	editor      *walk.LineEdit
-	browse      *walk.PushButton
-	showSecret  *walk.CheckBox
-	info        *walk.Label
+	app          *application
+	window       *walk.Dialog
+	entriesView  *walk.TableView
+	sectionTitle *walk.Label
+	formScroll   *walk.ScrollView
+
+	// Section panels inside formScroll (only one visible at a time)
+	daemonPanel  *walk.Composite
+	hostsPanel   *walk.Composite
+	skillsPanel  *walk.Composite
+	bastionPanel *walk.Composite
+	hostPanel    *walk.Composite
+
+	// Daemon controls
+	daemonPort      *walk.LineEdit
+	daemonAuditLog  *walk.LineEdit
+	daemonTimeout   *walk.LineEdit
+	daemonHeartbeat *walk.LineEdit
+	daemonNoBastion *walk.Label
+
+	// Hosts allowlist controls
+	hostsUnrestricted *walk.CheckBox
+	hostsAllowedText  *walk.TextEdit
+
+	// Skills controls
+	skillsEnabled    *walk.CheckBox
+	skillsBundled    *walk.CheckBox
+	skillsDirsText   *walk.TextEdit
+	skillsTTL        *walk.LineEdit
+	skillsCacheScope *walk.ComboBox
+	skillsPageSize   *walk.LineEdit
+
+	// Bastion controls
+	bastionHost           *walk.LineEdit
+	bastionPort           *walk.LineEdit
+	bastionUser           *walk.LineEdit
+	bastionAuth           *walk.ComboBox
+	bastionKey            *walk.LineEdit
+	bastionPassword       *walk.LineEdit
+	bastionShowPassword   *walk.CheckBox
+	bastionKnownHosts     *walk.LineEdit
+	bastionKeepalive      *walk.LineEdit
+	bastionKeepaliveCount *walk.LineEdit
+
+	// Host controls
+	hostVia           *walk.ComboBox
+	hostBastionRow    *walk.Composite
+	hostBastion       *walk.ComboBox
+	hostAccess        *walk.ComboBox
+	hostUser          *walk.LineEdit
+	hostAddress       *walk.LineEdit
+	hostPort          *walk.LineEdit
+	hostAuth          *walk.ComboBox
+	hostKey           *walk.LineEdit
+	hostCert          *walk.LineEdit
+	hostPassword      *walk.LineEdit
+	hostShowPassword  *walk.CheckBox
+	hostKnownHosts    *walk.LineEdit
+	hostNode          *walk.LineEdit
+	hostContainer     *walk.LineEdit
+	hostContainerUser *walk.LineEdit
+	hostDefaultCWD    *walk.LineEdit
+	hostViaHint       *walk.Label
 
 	draft           configDraft
 	entries         []configEntry
-	fields          []configField
 	entriesModel    rows
-	fieldsModel     rows
 	activeSelection configEntry
-	activeField     int
+	bastionChoices  []string
 	loading         bool
 	dirty           bool
 }
+
+var (
+	viaChoices        = []string{"bastion", "hop", "direct"}
+	authChoices       = []string{"key", "password"}
+	accessChoices     = []string{accessLabelReadOnly, accessLabelFull}
+	cacheScopeChoices = []string{"private", "public"}
+	hintGray          = walk.RGB(108, 117, 125)
+	hintAmber         = walk.RGB(154, 103, 0)
+)
 
 func (a *application) openConfig() {
 	raw, err := a.backend.LoadConfig()
@@ -51,7 +113,7 @@ func (a *application) openConfig() {
 		})
 		return
 	}
-	editor := configurationEditor{app: a, draft: draft, activeField: -1, loading: true}
+	editor := configurationEditor{app: a, draft: draft, loading: true}
 	if err := editor.build(); err != nil {
 		a.report("打开配置编辑", err)
 		return
@@ -64,15 +126,89 @@ func (a *application) openConfig() {
 	editor.window.Run()
 }
 
+func (e *configurationEditor) markDirty() {
+	if !e.loading {
+		e.dirty = true
+	}
+}
+
+func (e *configurationEditor) textRow(label, hint string, assign **walk.LineEdit) Widget {
+	return Composite{
+		Layout: HBox{MarginsZero: true},
+		Children: []Widget{
+			Label{Text: label, MinSize: Size{Width: 128}, MaxSize: Size{Width: 128}},
+			LineEdit{AssignTo: assign, MinSize: Size{Width: 210}, OnTextChanged: e.markDirty},
+			Label{Text: hint, TextColor: hintGray},
+		},
+	}
+}
+
+func (e *configurationEditor) pathRow(label, hint string, assign **walk.LineEdit) Widget {
+	return Composite{
+		Layout: HBox{MarginsZero: true},
+		Children: []Widget{
+			Label{Text: label, MinSize: Size{Width: 128}, MaxSize: Size{Width: 128}},
+			LineEdit{AssignTo: assign, MinSize: Size{Width: 180}, OnTextChanged: e.markDirty},
+			PushButton{Text: "浏览…", MaxSize: Size{Width: 64}, OnClicked: func() { e.pickFile(*assign) }},
+			Label{Text: hint, TextColor: hintGray},
+		},
+	}
+}
+
+func (e *configurationEditor) secretRow(label, hint string, assign **walk.LineEdit, showAssign **walk.CheckBox) Widget {
+	return Composite{
+		Layout: HBox{MarginsZero: true},
+		Children: []Widget{
+			Label{Text: label, MinSize: Size{Width: 128}, MaxSize: Size{Width: 128}},
+			LineEdit{AssignTo: assign, PasswordMode: true, MinSize: Size{Width: 180}, OnTextChanged: e.markDirty},
+			CheckBox{
+				AssignTo: showAssign,
+				Text:     "显示",
+				OnCheckedChanged: func() {
+					if *assign != nil && *showAssign != nil {
+						(*assign).SetPasswordMode(!(*showAssign).Checked())
+					}
+				},
+			},
+			Label{Text: hint, TextColor: hintGray},
+		},
+	}
+}
+
+func (e *configurationEditor) comboRow(label, hint string, model []string, assign **walk.ComboBox, onChange func()) Widget {
+	return Composite{
+		Layout: HBox{MarginsZero: true},
+		Children: []Widget{
+			Label{Text: label, MinSize: Size{Width: 128}, MaxSize: Size{Width: 128}},
+			ComboBox{
+				AssignTo: assign,
+				Model:    model,
+				MinSize:  Size{Width: 180},
+				MaxSize:  Size{Width: 220},
+				OnCurrentIndexChanged: func() {
+					if e.loading {
+						return
+					}
+					e.dirty = true
+					if onChange != nil {
+						onChange()
+					}
+				},
+			},
+			Label{Text: hint, TextColor: hintGray},
+		},
+	}
+}
+
 func (e *configurationEditor) build() error {
 	return (Dialog{
-		AssignTo: &e.window, Title: "配置编辑", Size: Size{Width: 840, Height: 562},
-		MinSize: Size{Width: 686, Height: 440}, Layout: VBox{},
+		AssignTo: &e.window, Title: "配置编辑", Size: Size{Width: 940, Height: 640},
+		MinSize: Size{Width: 760, Height: 500}, Layout: VBox{},
 		Children: []Widget{
 			HSplitter{Children: []Widget{
-				Composite{Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 240}, Children: []Widget{
+				Composite{Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 230}, MaxSize: Size{Width: 280}, Children: []Widget{
 					TableView{AssignTo: &e.entriesView, Model: &e.entriesModel,
-						Columns:               []TableViewColumn{{Title: "配置项", Width: 235}},
+						Columns:               []TableViewColumn{{Title: "配置项", Width: 220}},
 						OnCurrentIndexChanged: e.selectEntry,
 					},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
@@ -86,24 +222,127 @@ func (e *configurationEditor) build() error {
 					}},
 				}},
 				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
-					TableView{AssignTo: &e.fieldsView, Model: &e.fieldsModel,
-						Columns:               []TableViewColumn{{Title: "字段", Width: 180}, {Title: "值", Width: 260}},
-						OnCurrentIndexChanged: e.selectField,
+					Label{AssignTo: &e.sectionTitle, Font: Font{PointSize: 10, Bold: true}},
+					ScrollView{
+						AssignTo:        &e.formScroll,
+						HorizontalFixed: true,
+						Layout:          VBox{Margins: Margins{Left: 4, Top: 4, Right: 8, Bottom: 4}},
+						Children: []Widget{
+							// 1. Daemon panel
+							Composite{AssignTo: &e.daemonPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
+								e.textRow("监听端口", "仅绑定 127.0.0.1，默认 8765；改后需重启服务", &e.daemonPort),
+								e.pathRow("审计日志", "留空不记录；填路径则写 JSONL（不含密码）", &e.daemonAuditLog),
+								e.textRow("目标机建连超时(秒)", "默认 20", &e.daemonTimeout),
+								e.textRow("心跳间隔(秒)", "默认 60，0 关闭", &e.daemonHeartbeat),
+								Label{
+									AssignTo:  &e.daemonNoBastion,
+									Visible:   false,
+									TextColor: hintAmber,
+									Text:      "当前没有跳板机：所有节点都必须是 direct。点击左下「新增跳板机」添加。",
+								},
+								VSpacer{},
+							}},
+							// 2. Hosts allowlist panel
+							Composite{AssignTo: &e.hostsPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
+								Label{Text: "每行填写一个允许访问的节点名或 fnmatch 通配符（如 lab*）。启用白名单时留空表示拒绝访问所有节点。"},
+								CheckBox{
+									AssignTo: &e.hostsUnrestricted,
+									Text:     "不限节点（关闭白名单）",
+									OnCheckedChanged: func() {
+										if e.hostsAllowedText != nil && e.hostsUnrestricted != nil {
+											e.hostsAllowedText.SetEnabled(!e.hostsUnrestricted.Checked())
+										}
+										e.markDirty()
+									},
+								},
+								TextEdit{
+									AssignTo:      &e.hostsAllowedText,
+									VScroll:       true,
+									MinSize:       Size{Height: 240},
+									OnTextChanged: e.markDirty,
+								},
+								VSpacer{},
+							}},
+							// 3. Skills panel
+							Composite{AssignTo: &e.skillsPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
+								CheckBox{AssignTo: &e.skillsEnabled, Text: "启用 Skills（通过 MCP 对外提供 Skills）", OnCheckedChanged: e.markDirty},
+								CheckBox{AssignTo: &e.skillsBundled, Text: "显示内置 Skills（如 remote-linux-mcp）", OnCheckedChanged: e.markDirty},
+								Label{Text: "外部 Skills 目录（每行一个目录路径，留空表示仅使用本地与内置 Skills）"},
+								TextEdit{
+									AssignTo:      &e.skillsDirsText,
+									VScroll:       true,
+									MinSize:       Size{Height: 110},
+									MaxSize:       Size{Height: 160},
+									OnTextChanged: e.markDirty,
+								},
+								e.textRow("缓存有效期(毫秒)", "默认 300000", &e.skillsTTL),
+								e.comboRow("缓存范围", "private 或 public，默认 private", cacheScopeChoices, &e.skillsCacheScope, nil),
+								e.textRow("分页大小", "默认 50", &e.skillsPageSize),
+								VSpacer{},
+							}},
+							// 4. Bastion panel
+							Composite{AssignTo: &e.bastionPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
+								e.textRow("地址", "跳板机域名或 IP", &e.bastionHost),
+								e.textRow("端口", "默认 22", &e.bastionPort),
+								e.textRow("用户名", "跳板机登录用户名", &e.bastionUser),
+								e.comboRow("认证方式", "key=先试密钥再走验证码；password=只走密码+验证码", authChoices, &e.bastionAuth, nil),
+								e.pathRow("私钥路径", "留空用默认密钥对 (~/.ssh/id_*)", &e.bastionKey),
+								e.secretRow("密码", "可选：自动回答密码提示，验证码仍需输入", &e.bastionPassword, &e.bastionShowPassword),
+								e.pathRow("主机密钥记录", "可选：known_hosts 文件路径", &e.bastionKnownHosts),
+								e.textRow("保活间隔(秒)", "默认 15，0 关闭；跳板机与目标机共用", &e.bastionKeepalive),
+								e.textRow("保活失败次数", "连续无响应判定断线次数，默认 8", &e.bastionKeepaliveCount),
+								Label{
+									TextColor: hintGray,
+									Text:      "有多台跳板机时，每个 bastion / hop 节点都必须在「所属跳板机」中选择走哪一台。",
+								},
+								VSpacer{},
+							}},
+							// 5. Host panel
+							Composite{AssignTo: &e.hostPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
+								e.comboRow("路由方式", "bastion=经跳板机隧道；hop=跳板机代 ssh；direct=本机直连", viaChoices, &e.hostVia, e.updateHostViaLayout),
+								Composite{
+									AssignTo: &e.hostBastionRow,
+									Layout:   HBox{MarginsZero: true},
+									Children: []Widget{
+										Label{Text: "所属跳板机", MinSize: Size{Width: 128}, MaxSize: Size{Width: 128}},
+										ComboBox{
+											AssignTo: &e.hostBastion,
+											MinSize:  Size{Width: 180},
+											MaxSize:  Size{Width: 220},
+											OnCurrentIndexChanged: func() {
+												if e.loading {
+													return
+												}
+												e.dirty = true
+												e.updateHostViaLayout()
+											},
+										},
+										Label{Text: "多台跳板机时必选，仅一台可留空", TextColor: hintGray},
+									},
+								},
+								e.comboRow("AI 权限", "仅查看允许读文件和搜索；执行与写入需完整权限", accessChoices, &e.hostAccess, nil),
+								e.textRow("用户名", "目标机登录用户名", &e.hostUser),
+								e.textRow("地址", "direct 必填；bastion 无法解析节点名时填 IP/域名", &e.hostAddress),
+								e.textRow("端口", "SSH 端口（direct/bastion 默认 22；hop 为 ssh -p）", &e.hostPort),
+								e.comboRow("认证方式", "direct/bastion 认证方式（hop 由跳板机认证）", authChoices, &e.hostAuth, nil),
+								e.pathRow("私钥路径", "留空回退到所属跳板机 key 或默认密钥对", &e.hostKey),
+								e.pathRow("用户证书", "可选：CA 签发的 *-cert.pub", &e.hostCert),
+								e.secretRow("密码", "auth=password 时使用；留空则连接时弹窗输入", &e.hostPassword, &e.hostShowPassword),
+								e.pathRow("主机密钥记录", "可选：known_hosts 文件，密码节点建议配置", &e.hostKnownHosts),
+								e.textRow("跳板机 ssh 目标", "hop 专用：留空则等于节点名", &e.hostNode),
+								e.textRow("容器名", "hop 专用：设了就在 docker 容器内执行", &e.hostContainer),
+								e.textRow("容器内用户", "hop 专用：docker exec -u（与登录用户独立）", &e.hostContainerUser),
+								e.textRow("默认工作目录", "远端 Linux 路径（容器节点为容器内路径）", &e.hostDefaultCWD),
+								Label{AssignTo: &e.hostViaHint, TextColor: hintAmber, MinSize: Size{Height: 36}},
+								VSpacer{},
+							}},
+						},
 					},
-					Label{AssignTo: &e.info},
-					LineEdit{AssignTo: &e.editor, OnTextChanged: func() {
-						if !e.loading {
-							e.dirty = true
-						}
-					}},
-					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						CheckBox{AssignTo: &e.showSecret, Text: "显示密码", OnCheckedChanged: e.refreshMask},
-						PushButton{AssignTo: &e.browse, Text: "选择文件…", OnClicked: e.pickFile},
-					}},
 				}},
 			}},
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 				PushButton{Text: "编辑原始 TOML…", OnClicked: e.editRaw},
+				Label{Text: "保存会重写 config.toml（注释不保留，旧版备份为 config.toml.bak）", TextColor: hintGray},
 				HSpacer{},
 				PushButton{Text: "保存并应用", OnClicked: e.save},
 				PushButton{Text: "关闭", OnClicked: e.window.Cancel},
@@ -119,19 +358,14 @@ func (e *configurationEditor) loadEntries(want configEntry) {
 	items := make([][]string, 0, len(e.entries))
 	pick := 0
 	for i, entry := range e.entries {
-		label := map[string]string{"daemon": "服务设置", "hosts": "节点白名单", "skills": "Skills",
-			"bastion": "跳板机", "host": "节点"}[entry.section]
-		if entry.name != "" {
-			label += "  " + entry.name
-		}
-		items = append(items, []string{label})
+		items = append(items, []string{e.draft.entryLabel(entry)})
 		if entry == want {
 			pick = i
 		}
 	}
 	e.entriesModel.set(items)
 	_ = e.entriesView.SetCurrentIndex(pick)
-	e.loadFields(e.entries[pick])
+	e.showEntry(e.entries[pick])
 }
 
 func (e *configurationEditor) selectEntry() {
@@ -142,123 +376,333 @@ func (e *configurationEditor) selectEntry() {
 	if i < 0 || i >= len(e.entries) || e.entries[i] == e.activeSelection {
 		return
 	}
-	if !e.applyField() {
-		for i, entry := range e.entries {
+	if !e.commitActive() {
+		e.loading = true
+		for idx, entry := range e.entries {
 			if entry == e.activeSelection {
-				_ = e.entriesView.SetCurrentIndex(i)
+				_ = e.entriesView.SetCurrentIndex(idx)
 				break
 			}
 		}
-		return
-	}
-	e.loading = true
-	defer func() { e.loading = false }()
-	e.loadFields(e.entries[i])
-}
-
-func (e *configurationEditor) loadFields(entry configEntry) {
-	e.activeSelection = entry
-	e.fields = configurationFields[entry.section]
-	e.activeField = -1
-	e.updateFields()
-	_ = e.fieldsView.SetCurrentIndex(0)
-	e.showField(0)
-}
-
-func (e *configurationEditor) updateFields() {
-	data := e.draft.fields(e.activeSelection)
-	items := make([][]string, 0, len(e.fields))
-	for _, field := range e.fields {
-		value := configFieldValue(data[field.key])
-		if field.kind == "secret" && value != "" {
-			value = "●●●●●●"
-		}
-		items = append(items, []string{field.label, value})
-	}
-	e.fieldsModel.set(items)
-}
-
-func (e *configurationEditor) selectField() {
-	if e.loading || e.fieldsView.CurrentIndex() < 0 || e.fieldsView.CurrentIndex() == e.activeField {
-		return
-	}
-	next := e.fieldsView.CurrentIndex()
-	if !e.applyField() {
-		e.loading = true
-		_ = e.fieldsView.SetCurrentIndex(e.activeField)
 		e.loading = false
 		return
 	}
 	e.loading = true
 	defer func() { e.loading = false }()
-	e.updateFields()
-	_ = e.fieldsView.SetCurrentIndex(next)
-	e.showField(next)
-}
-
-func (e *configurationEditor) showField(i int) {
-	field := e.fields[i]
-	e.activeField = i
-	e.showSecret.SetChecked(false)
-	e.showSecret.SetVisible(field.kind == "secret")
-	e.browse.SetVisible(field.kind == "path")
-	description := field.label
-	if e.activeSelection.section == "hosts" && field.key == "allowed" {
-		description += "。留空表示不限已配置节点，[] 表示拒绝全部。"
+	// Refresh labels in case a host's via changed.
+	items := make([][]string, 0, len(e.entries))
+	for _, entry := range e.entries {
+		items = append(items, []string{e.draft.entryLabel(entry)})
 	}
-	_ = e.info.SetText(description)
-	_ = e.editor.SetText(configFieldValue(e.draft.fields(e.activeSelection)[field.key]))
-	e.refreshMask()
+	e.entriesModel.set(items)
+	_ = e.entriesView.SetCurrentIndex(i)
+	e.showEntry(e.entries[i])
 }
 
-func (e *configurationEditor) refreshMask() {
-	if e.activeField >= 0 {
-		e.editor.SetPasswordMode(e.fields[e.activeField].kind == "secret" && !e.showSecret.Checked())
+func selectCombo(cb *walk.ComboBox, choices []string, value string) {
+	for i, c := range choices {
+		if c == value {
+			_ = cb.SetCurrentIndex(i)
+			return
+		}
+	}
+	_ = cb.SetCurrentIndex(0)
+}
+
+func toCRLF(text string) string {
+	return strings.ReplaceAll(strings.ReplaceAll(text, "\r\n", "\n"), "\n", "\r\n")
+}
+
+func (e *configurationEditor) showEntry(entry configEntry) {
+	e.activeSelection = entry
+	e.formScroll.SetSuspended(true)
+	defer e.formScroll.SetSuspended(false)
+
+	e.daemonPanel.SetVisible(entry.section == "daemon")
+	e.hostsPanel.SetVisible(entry.section == "hosts")
+	e.skillsPanel.SetVisible(entry.section == "skills")
+	e.bastionPanel.SetVisible(entry.section == "bastion")
+	e.hostPanel.SetVisible(entry.section == "host")
+
+	data := e.draft.fields(entry)
+	switch entry.section {
+	case "daemon":
+		_ = e.sectionTitle.SetText("服务 [daemon]（端口等改动需重启服务）")
+		_ = e.daemonPort.SetText(configFieldValue(data["port"]))
+		_ = e.daemonAuditLog.SetText(configFieldValue(data["audit_log"]))
+		_ = e.daemonTimeout.SetText(configFieldValue(data["connect_timeout"]))
+		_ = e.daemonHeartbeat.SetText(configFieldValue(data["heartbeat_interval"]))
+		e.daemonNoBastion.SetVisible(len(e.draft.bastionNames()) == 0)
+
+	case "hosts":
+		_ = e.sectionTitle.SetText("白名单 [hosts]")
+		unrestricted, lines := e.draft.allowedState()
+		e.hostsUnrestricted.SetChecked(unrestricted)
+		_ = e.hostsAllowedText.SetText(toCRLF(lines))
+		e.hostsAllowedText.SetEnabled(!unrestricted)
+
+	case "skills":
+		_ = e.sectionTitle.SetText("Skills [skills]")
+		e.skillsEnabled.SetChecked(e.draft.boolField(entry, "enabled", true))
+		e.skillsBundled.SetChecked(e.draft.boolField(entry, "include_bundled", true))
+		_ = e.skillsDirsText.SetText(toCRLF(linesFromStringSlice(data["dirs"])))
+		_ = e.skillsTTL.SetText(configFieldValue(data["ttl_ms"]))
+		scope := configFieldValue(data["cache_scope"])
+		if scope == "" {
+			scope = "private"
+		}
+		selectCombo(e.skillsCacheScope, cacheScopeChoices, scope)
+		_ = e.skillsPageSize.SetText(configFieldValue(data["page_size"]))
+
+	case "bastion":
+		_ = e.sectionTitle.SetText(fmt.Sprintf("跳板机：%s（改动需重启服务）", entry.name))
+		_ = e.bastionHost.SetText(configFieldValue(data["host"]))
+		_ = e.bastionPort.SetText(configFieldValue(data["port"]))
+		_ = e.bastionUser.SetText(configFieldValue(data["user"]))
+		auth := configFieldValue(data["auth"])
+		if auth == "" {
+			auth = "key"
+		}
+		selectCombo(e.bastionAuth, authChoices, auth)
+		_ = e.bastionKey.SetText(configFieldValue(data["key"]))
+		e.bastionShowPassword.SetChecked(false)
+		e.bastionPassword.SetPasswordMode(true)
+		_ = e.bastionPassword.SetText(configFieldValue(data["password"]))
+		_ = e.bastionKnownHosts.SetText(configFieldValue(data["known_hosts"]))
+		_ = e.bastionKeepalive.SetText(configFieldValue(data["keepalive_interval"]))
+		_ = e.bastionKeepaliveCount.SetText(configFieldValue(data["keepalive_count_max"]))
+
+	case "host":
+		_ = e.sectionTitle.SetText("节点：" + entry.name)
+		via := configFieldValue(data["via"])
+		if via == "" {
+			via = "bastion"
+		}
+		selectCombo(e.hostVia, viaChoices, via)
+
+		names := e.draft.bastionNames()
+		e.bastionChoices = append([]string{""}, names...)
+		selectedBastion := configFieldValue(data["bastion"])
+		if selectedBastion != "" {
+			found := false
+			for _, name := range e.bastionChoices {
+				if name == selectedBastion {
+					found = true
+					break
+				}
+			}
+			if !found {
+				e.bastionChoices = append(e.bastionChoices, selectedBastion)
+			}
+		}
+		_ = e.hostBastion.SetModel(e.bastionChoices)
+		selectCombo(e.hostBastion, e.bastionChoices, selectedBastion)
+
+		accessLabel := accessValueToLabel(configFieldValue(data["access"]))
+		if accessLabel == "" {
+			accessLabel = accessLabelFull
+		}
+		selectCombo(e.hostAccess, accessChoices, accessLabel)
+
+		_ = e.hostUser.SetText(configFieldValue(data["user"]))
+		_ = e.hostAddress.SetText(configFieldValue(data["address"]))
+		_ = e.hostPort.SetText(configFieldValue(data["port"]))
+		auth := configFieldValue(data["auth"])
+		if auth == "" {
+			auth = "key"
+		}
+		selectCombo(e.hostAuth, authChoices, auth)
+		_ = e.hostKey.SetText(configFieldValue(data["key"]))
+		_ = e.hostCert.SetText(configFieldValue(data["cert"]))
+		e.hostShowPassword.SetChecked(false)
+		e.hostPassword.SetPasswordMode(true)
+		_ = e.hostPassword.SetText(configFieldValue(data["password"]))
+		_ = e.hostKnownHosts.SetText(configFieldValue(data["known_hosts"]))
+		_ = e.hostNode.SetText(configFieldValue(data["node"]))
+		_ = e.hostContainer.SetText(configFieldValue(data["container"]))
+		_ = e.hostContainerUser.SetText(configFieldValue(data["container_user"]))
+		_ = e.hostDefaultCWD.SetText(configFieldValue(data["default_cwd"]))
+		e.updateHostViaLayout()
 	}
 }
 
-func (e *configurationEditor) pickFile() {
-	dialog := walk.FileDialog{Title: "选择文件", FilePath: e.editor.Text()}
+func (e *configurationEditor) currentChoice(cb *walk.ComboBox, choices []string, fallback string) string {
+	idx := cb.CurrentIndex()
+	if idx >= 0 && idx < len(choices) {
+		return choices[idx]
+	}
+	return fallback
+}
+
+func (e *configurationEditor) updateHostViaLayout() {
+	via := e.currentChoice(e.hostVia, viaChoices, "bastion")
+	bastion := e.currentChoice(e.hostBastion, e.bastionChoices, "")
+	e.hostBastionRow.SetVisible(via != "direct")
+	_ = e.hostViaHint.SetText(viaHintText(via, bastion, len(e.draft.bastionNames())))
+}
+
+func (e *configurationEditor) setParsedField(fields map[string]any, field configField, raw string) error {
+	val, err := parseConfigValue(field, raw)
+	if err != nil {
+		return fmt.Errorf("%s: %w", field.label, err)
+	}
+	if val == nil {
+		delete(fields, field.key)
+	} else {
+		fields[field.key] = val
+	}
+	return nil
+}
+
+func (e *configurationEditor) commitActive() bool {
+	entry := e.activeSelection
+	if entry.section == "" {
+		return true
+	}
+	data := e.draft.fields(entry)
+	var err error
+	switch entry.section {
+	case "daemon":
+		for _, item := range []struct {
+			field configField
+			val   string
+		}{
+			{configField{"port", "监听端口", "integer"}, e.daemonPort.Text()},
+			{configField{"audit_log", "审计日志", "path"}, e.daemonAuditLog.Text()},
+			{configField{"connect_timeout", "目标机建连超时", "number"}, e.daemonTimeout.Text()},
+			{configField{"heartbeat_interval", "心跳间隔", "number"}, e.daemonHeartbeat.Text()},
+		} {
+			if err = e.setParsedField(data, item.field, item.val); err != nil {
+				break
+			}
+		}
+
+	case "hosts":
+		e.draft.setAllowedState(e.hostsUnrestricted.Checked(), e.hostsAllowedText.Text())
+
+	case "skills":
+		data["enabled"] = e.skillsEnabled.Checked()
+		data["include_bundled"] = e.skillsBundled.Checked()
+		e.draft.setStringListField(entry, "dirs", e.skillsDirsText.Text())
+		scope := e.currentChoice(e.skillsCacheScope, cacheScopeChoices, "private")
+		data["cache_scope"] = scope
+		for _, item := range []struct {
+			field configField
+			val   string
+		}{
+			{configField{"ttl_ms", "缓存有效期", "integer"}, e.skillsTTL.Text()},
+			{configField{"page_size", "分页大小", "integer"}, e.skillsPageSize.Text()},
+		} {
+			if err = e.setParsedField(data, item.field, item.val); err != nil {
+				break
+			}
+		}
+
+	case "bastion":
+		auth := e.currentChoice(e.bastionAuth, authChoices, "key")
+		if auth == "key" {
+			delete(data, "auth")
+		} else {
+			data["auth"] = auth
+		}
+		for _, item := range []struct {
+			field configField
+			val   string
+		}{
+			{configField{"host", "地址", "text"}, e.bastionHost.Text()},
+			{configField{"port", "端口", "integer"}, e.bastionPort.Text()},
+			{configField{"user", "用户名", "text"}, e.bastionUser.Text()},
+			{configField{"key", "私钥路径", "path"}, e.bastionKey.Text()},
+			{configField{"password", "密码", "secret"}, e.bastionPassword.Text()},
+			{configField{"known_hosts", "主机密钥记录", "path"}, e.bastionKnownHosts.Text()},
+			{configField{"keepalive_interval", "保活间隔", "number"}, e.bastionKeepalive.Text()},
+			{configField{"keepalive_count_max", "保活失败次数", "integer"}, e.bastionKeepaliveCount.Text()},
+		} {
+			if err = e.setParsedField(data, item.field, item.val); err != nil {
+				break
+			}
+		}
+
+	case "host":
+		via := e.currentChoice(e.hostVia, viaChoices, "bastion")
+		if via == "bastion" {
+			delete(data, "via")
+		} else {
+			data["via"] = via
+		}
+		bastion := e.currentChoice(e.hostBastion, e.bastionChoices, "")
+		if via == "direct" || bastion == "" {
+			delete(data, "bastion")
+		} else {
+			data["bastion"] = bastion
+		}
+		accessLabel := e.currentChoice(e.hostAccess, accessChoices, accessLabelFull)
+		var accessVal string
+		accessVal, err = accessLabelToValue(accessLabel)
+		if err == nil {
+			data["access"] = accessVal
+		}
+		if err == nil {
+			auth := e.currentChoice(e.hostAuth, authChoices, "key")
+			if auth == "key" {
+				delete(data, "auth")
+			} else {
+				data["auth"] = auth
+			}
+			for _, item := range []struct {
+				field configField
+				val   string
+			}{
+				{configField{"user", "用户名", "text"}, e.hostUser.Text()},
+				{configField{"address", "地址", "text"}, e.hostAddress.Text()},
+				{configField{"port", "端口", "integer"}, e.hostPort.Text()},
+				{configField{"key", "私钥路径", "path"}, e.hostKey.Text()},
+				{configField{"cert", "用户证书", "path"}, e.hostCert.Text()},
+				{configField{"password", "密码", "secret"}, e.hostPassword.Text()},
+				{configField{"known_hosts", "主机密钥记录", "path"}, e.hostKnownHosts.Text()},
+				{configField{"node", "跳板机 ssh 目标", "text"}, e.hostNode.Text()},
+				{configField{"container", "容器名", "text"}, e.hostContainer.Text()},
+				{configField{"container_user", "容器内用户", "text"}, e.hostContainerUser.Text()},
+				{configField{"default_cwd", "默认工作目录", "text"}, e.hostDefaultCWD.Text()},
+			} {
+				if err = e.setParsedField(data, item.field, item.val); err != nil {
+					break
+				}
+			}
+		}
+	}
+	if err != nil {
+		e.report("输入有误", err)
+		return false
+	}
+	return true
+}
+
+func (e *configurationEditor) pickFile(target *walk.LineEdit) {
+	if target == nil {
+		return
+	}
+	dialog := walk.FileDialog{Title: "选择文件", FilePath: target.Text()}
 	accepted, err := dialog.ShowOpen(e.window)
 	if err != nil {
 		e.report("选择文件", err)
 	} else if accepted {
-		_ = e.editor.SetText(dialog.FilePath)
+		_ = target.SetText(dialog.FilePath)
 	}
-}
-
-func (e *configurationEditor) applyField() bool {
-	if e.activeField < 0 || e.editor == nil {
-		return true
-	}
-	field := e.fields[e.activeField]
-	fields := e.draft.fields(e.activeSelection)
-	raw := e.editor.Text()
-	if raw == configFieldValue(fields[field.key]) {
-		return true
-	}
-	result, err := parseConfigValue(field, raw)
-	if err != nil {
-		e.report(field.label, err)
-		return false
-	}
-	if result == nil {
-		delete(fields, field.key)
-	} else {
-		fields[field.key] = result
-	}
-	e.dirty = true
-	return true
 }
 
 func (e *configurationEditor) add(section string, copyCurrent bool) {
-	if !e.applyField() {
+	if !e.commitActive() {
 		return
 	}
 	var source configEntry
 	prefix := "node"
 	if section == "bastion" {
-		prefix = "bastion"
+		if len(e.draft.bastionNames()) == 0 {
+			prefix = "default"
+		} else {
+			prefix = "bastion"
+		}
 	}
 	if copyCurrent {
 		source = e.activeSelection
@@ -282,7 +726,7 @@ func (e *configurationEditor) add(section string, copyCurrent bool) {
 
 func (e *configurationEditor) rename() {
 	before := e.activeSelection
-	if before.name == "" || !e.applyField() {
+	if before.name == "" || !e.commitActive() {
 		return
 	}
 	raw, ok := shortInput(e.window, "重命名", "名称", before.name)
@@ -310,7 +754,7 @@ func (e *configurationEditor) remove() {
 }
 
 func (e *configurationEditor) save() {
-	if !e.applyField() {
+	if !e.commitActive() {
 		return
 	}
 	text, err := e.draft.serialize()
@@ -325,11 +769,12 @@ func (e *configurationEditor) save() {
 	}
 	e.dirty = false
 	e.app.log("保存配置: " + message)
+	e.loadEntries(e.activeSelection)
 	walk.MsgBox(e.window, "配置已保存", message, walk.MsgBoxOK|walk.MsgBoxIconInformation)
 }
 
 func (e *configurationEditor) editRaw() {
-	if !e.applyField() {
+	if !e.commitActive() {
 		return
 	}
 	text, err := e.draft.serialize()
@@ -388,7 +833,7 @@ func (a *application) rawConfig(initial string, apply func(text string) bool) {
 	var input *walk.TextEdit
 	err := (Dialog{AssignTo: &dialog, Title: "编辑原始 TOML", Size: Size{Width: 780, Height: 590},
 		Layout: VBox{}, Children: []Widget{
-			TextEdit{AssignTo: &input, Text: initial, VScroll: true, HScroll: true},
+			TextEdit{AssignTo: &input, Text: toCRLF(initial), VScroll: true, HScroll: true},
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 				HSpacer{},
 				PushButton{Text: "应用", OnClicked: func() {

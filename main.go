@@ -26,7 +26,6 @@ import (
 const (
 	maxRequestBytes = 32 << 20
 	maxLineCount    = 2_000
-	maxLineOffset   = 100_000
 )
 
 type readArgs struct {
@@ -51,13 +50,14 @@ func main() {
 	listen := flag.String("listen", "", "IPv4 loopback address and port (default from configuration)")
 	timeout := flag.Duration("timeout", 60*time.Second, "default remote operation timeout")
 	window := flag.Bool("desktop", false, "open the Windows desktop application")
+	autostart := flag.Bool("autostart", false, "automatically start the MCP service when opening the desktop window")
 	lazy := flag.Bool("lazy", false, "connect to configured hosts only on demand")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	var err error
 	if *window {
-		err = desktop.Run(newDesktopBackend(ctx, *configFile, *listen, *timeout, *lazy))
+		err = desktop.Run(newDesktopBackend(ctx, *configFile, *listen, *timeout, *lazy, *autostart))
 	} else {
 		err = run(ctx, *configFile, *listen, *timeout, *lazy)
 	}
@@ -102,7 +102,7 @@ func startService(parent context.Context, configFile, listen string, timeout tim
 		return nil, fmt.Errorf("cannot open the loopback listener: %w", err)
 	}
 	ctx, cancel := context.WithCancel(parent)
-	pool := newPool(cfg, prompt)
+	pool := newPool(cfg, prompt, logf)
 	tools := &toolService{pool: pool, configFile: cfg.ConfigPath, timeout: timeout}
 	if !lazy {
 		tools.background = ctx

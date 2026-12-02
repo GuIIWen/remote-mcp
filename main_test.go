@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
@@ -188,17 +189,22 @@ func TestReadBudgetsAndUTF8(t *testing.T) {
 			t.Fatalf("got %q, %v", got, err)
 		}
 	})
-	t.Run("byte budget", func(t *testing.T) {
-		_, err := numberedLines(strings.NewReader(strings.Repeat("a", maxScannedBytes+1)), 2, 1)
-		if !errors.Is(err, errBudget) {
-			t.Fatalf("got %v", err)
+	t.Run("skips beyond 1 MiB without aborting", func(t *testing.T) {
+		got, err := numberedLines(strings.NewReader(strings.Repeat("a", maxSFTPReadBytes+1)), 2, 1)
+		if got != "(empty)" || err != nil {
+			t.Fatalf("got %q, %v", got, err)
+		}
+		large := strings.Repeat("a", maxSFTPReadBytes+1) + "\ntarget-line\n"
+		got, err = numberedLines(strings.NewReader(large), 2, 1)
+		if got != "     2\ttarget-line\n" || err != nil {
+			t.Fatalf("got %q, %v", got, err)
 		}
 	})
 	t.Run("multibyte output truncation", func(t *testing.T) {
-		got, err := numberedLines(strings.NewReader(strings.Repeat("中", maxOutputBytes)), 1, 1)
-		if len(got) > maxOutputBytes || !strings.HasSuffix(got, "…[output truncated]\n") ||
+		got, err := numberedLines(strings.NewReader(strings.Repeat("中", maxOutputRunes)), 1, 1)
+		if utf8.RuneCountInString(got) > maxOutputRunes || !strings.HasSuffix(got, "…[output truncated]\n") ||
 			strings.ToValidUTF8(got, "?") != got || err != nil {
-			t.Fatalf("got %d bytes and %v", len(got), err)
+			t.Fatalf("got %d runes (%d bytes) and %v", utf8.RuneCountInString(got), len(got), err)
 		}
 	})
 }

@@ -13,11 +13,11 @@ import (
 )
 
 const (
-	maxScannedBytes = 1 << 20
-	maxOutputBytes  = 30_000
+	maxSFTPReadBytes = 1 << 20
+	maxOutputRunes   = 30_000
 )
 
-var errBudget = errors.New("file scan exceeded the 1 MiB byte budget")
+var errReadViaShell = errors.New("file exceeds direct SFTP read size threshold")
 
 func checkRemotePath(value string) error {
 	if len(value) > 4096 || strings.ContainsRune(value, 0) {
@@ -47,33 +47,85 @@ func remotePath(client *sftp.Client, cwd, filename string) (string, error) {
 	return path.Join(home, strings.TrimPrefix(cwd, "~"), filename), nil
 }
 
-func numberedLines(file io.Reader, offset, limit int) (string, error) {
-	reader := bufio.NewReader(io.LimitReader(file, maxScannedBytes+1))
-	var output strings.Builder
-	var consumed int
-	for number := 1; number < offset+limit; number++ {
-		line, err := reader.ReadString('\n')
-		consumed += len(line)
-		if consumed > maxScannedBytes {
-			return "", errBudget
+func skipLine(reader *bufio.Reader) (bool, error) {
+	for {
+		_, err := reader.ReadSlice('\n')
+		if err == nil {
+			return false, nil
 		}
-		if err != nil && !errors.Is(err, io.EOF) {
-			return "", err
-		}
-		if number >= offset && line != "" {
-			line = strings.ToValidUTF8(strings.TrimSuffix(line, "\n"), "\uFFFD")
-			fmt.Fprintf(&output, "%6d\t%s\n", number, line)
-			if output.Len() >= maxOutputBytes {
-				const suffix = "\n…[output truncated]\n"
-				cut := maxOutputBytes - len(suffix)
-				text := output.String()
-				for !utf8.RuneStart(text[cut]) {
-					cut--
-				}
-				return text[:cut] + suffix, nil
-			}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
 		}
 		if errors.Is(err, io.EOF) {
+			return true, nil
+		}
+		return false, err
+	}
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	end := 0
+	for range maxRunes {
+		if end >= len(s) {
+			break
+		}
+		_, size := utf8.DecodeRuneInString(s[end:])
+		end += size
+	}
+	return s[:end]
+}
+
+func numberedLines(file io.Reader, offset, limit int) (string, error) {
+	reader := bufio.NewReaderSize(file, 32*1024)
+	for number := 1; number < offset; number++ {
+		eof, err := skipLine(reader)
+		if err != nil {
+			return "", err
+		}
+		if eof {
+			return "(empty)", nil
+		}
+	}
+	const suffix = "\n…[output truncated]\n"
+	suffixRunes := utf8.RuneCountInString(suffix)
+	var output strings.Builder
+	outputRunes := 0
+	for number := offset; number < offset+limit; number++ {
+		r, _, err := reader.ReadRune()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		prefix := fmt.Sprintf("%6d\t", number)
+		output.WriteString(prefix)
+		outputRunes += len(prefix)
+		eof := false
+		for {
+			if r == '\n' {
+				break
+			}
+			output.WriteRune(r)
+			outputRunes++
+			if outputRunes > maxOutputRunes {
+				return truncateRunes(output.String(), maxOutputRunes-suffixRunes) + suffix, nil
+			}
+			r, _, err = reader.ReadRune()
+			if errors.Is(err, io.EOF) {
+				eof = true
+				break
+			}
+			if err != nil {
+				return "", err
+			}
+		}
+		output.WriteByte('\n')
+		outputRunes++
+		if outputRunes > maxOutputRunes {
+			return truncateRunes(output.String(), maxOutputRunes-suffixRunes) + suffix, nil
+		}
+		if eof {
 			break
 		}
 	}

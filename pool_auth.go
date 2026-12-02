@@ -13,6 +13,8 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
+
+	"remote-mcp/go-mvp/desktop"
 )
 
 var errHostKey = errors.New("SSH host key is not trusted")
@@ -46,6 +48,7 @@ func (p *Pool) clearAuth(key string, clearPassword bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	delete(p.refusals, key)
+	delete(p.authFailures, key)
 	delete(p.cooldown, key)
 	if clearPassword {
 		delete(p.passwords, key)
@@ -56,6 +59,12 @@ func (p *Pool) ask(ctx context.Context, key, label, question string, echo bool) 
 	if p.prompt == nil {
 		return "", errors.New("interactive SSH password or verification code required")
 	}
+	p.mu.RLock()
+	if p.cooldown[key].After(time.Now()) {
+		p.mu.RUnlock()
+		return "", errPromptDeferred
+	}
+	p.mu.RUnlock()
 	if err := take(ctx, p.promptSlot); err != nil {
 		return "", err
 	}
@@ -63,15 +72,25 @@ func (p *Pool) ask(ctx context.Context, key, label, question string, echo bool) 
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
+	p.mu.RLock()
+	if p.cooldown[key].After(time.Now()) {
+		p.mu.RUnlock()
+		return "", errPromptDeferred
+	}
+	p.mu.RUnlock()
 	answer, err := p.prompt(ctx, "["+label+"] "+question, echo)
 	if ctx.Err() != nil {
 		return "", ctx.Err()
 	}
-	if err != nil || answer == "" {
+	if errors.Is(err, desktop.ErrPromptCanceled) || errors.Is(err, errPromptDeferred) || (err == nil && answer == "") {
 		p.mu.Lock()
 		p.cooldown[key] = time.Now().Add(10 * time.Minute)
 		p.mu.Unlock()
+		p.logf("[%s] 认证输入已取消或为空，10 分钟内暂停弹窗", label)
 		return "", errPromptDeferred
+	}
+	if err != nil {
+		return "", err
 	}
 	return answer, nil
 }
@@ -153,13 +172,16 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 					return nil, err
 				}
 				replies[i] = answer
-				if !ep.bastion && passwordPrompt(question) && password == "" {
+				if (!ep.bastion || ep.auth == "password") && passwordPrompt(question) && password == "" {
 					password, passwordSent = answer, true
 				}
 			}
 			promptErr = checkAuth()
 			return replies, promptErr
 		}), ssh.PasswordCallback(func() (string, error) {
+			if promptErr != nil {
+				return "", promptErr
+			}
 			if err := checkAuth(); err != nil {
 				promptErr = err
 				return "", err
@@ -167,7 +189,7 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 			if saved := configuredPassword(); saved != "" {
 				return saved, nil
 			}
-			if ep.bastion || passwordSent {
+			if passwordSent || (ep.bastion && ep.auth != "password") {
 				return "", errors.New("no unused SSH password available")
 			}
 			answer, err := ask("password: ", false)
@@ -217,12 +239,25 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 		}
 		if ctx.Err() == nil && err != nil && strings.Contains(err.Error(), "unable to authenticate") {
 			rejected := errors.New("SSH authentication was rejected")
-			// Bastion OTPs can expire, but an explicitly configured password
-			// that was submitted on a password node should not be retried.
-			if ep.auth == "password" && password != "" && !ep.bastion {
+			// Bastion OTPs can expire, but a configured password rejected on a
+			// password node is immediately blocked, while interactive typed
+			// passwords allow up to maxInteractiveAuthFailures attempts.
+			if ep.auth == "password" && password != "" {
 				p.mu.Lock()
 				if p.epoch == epoch && p.requestStillCurrentLocked(parent) {
-					p.refusals[ep.authKey] = rejected
+					if ep.password == "" {
+						delete(p.passwords, ep.authKey)
+					}
+					if !ep.bastion {
+						if ep.password != "" {
+							p.refusals[ep.authKey] = rejected
+						} else {
+							p.authFailures[ep.authKey]++
+							if p.authFailures[ep.authKey] >= maxInteractiveAuthFailures {
+								p.refusals[ep.authKey] = rejected
+							}
+						}
+					}
 				}
 				p.mu.Unlock()
 			}
@@ -231,19 +266,31 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 		return nil, remoteError(ctx, err, "SSH handshake or authentication failed")
 	}
 
+	now := time.Now()
 	client := ssh.NewClient(transport, channels, requests)
-	link := &poolLink{raw: raw, client: client, parent: ep.parent, closed: make(chan struct{}), lastUsed: time.Now()}
+	link := &poolLink{
+		label:     ep.label,
+		raw:       raw,
+		client:    client,
+		parent:    ep.parent,
+		closed:    make(chan struct{}),
+		createdAt: now,
+		lastUsed:  now,
+	}
+	p.logf("[%s] SSH 连接已建立 (%s@%s:%d)", ep.label, ep.user, ep.host, ep.port)
 	go func() {
-		_ = client.Wait()
+		waitErr := client.Wait()
 		close(link.closed)
+		p.logDrop(link, waitErr)
 	}()
-	if ep.auth == "password" && ep.password == "" && password != "" {
-		p.mu.Lock()
-		if p.epoch == epoch && p.requestStillCurrentLocked(parent) {
+	p.mu.Lock()
+	if p.epoch == epoch && p.requestStillCurrentLocked(parent) {
+		delete(p.authFailures, ep.authKey)
+		if ep.auth == "password" && ep.password == "" && password != "" {
 			p.passwords[ep.authKey] = password
 		}
-		p.mu.Unlock()
 	}
+	p.mu.Unlock()
 	return link, nil
 }
 

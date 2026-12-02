@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,11 +20,48 @@ type desktopBackend struct {
 	configFile, listen string
 	timeout            time.Duration
 	lazy               bool
+	autostart          bool
 	mu                 sync.Mutex
 	saveMu             sync.Mutex
 	logMu              sync.Mutex
 	service            *runningService
 	offlineCatalog     *skillsCatalog
+}
+
+const unknownResultWarning = "上一条操作结果未知。连接测试只确认能否连接，请先核查原操作。"
+
+func relaunchArgs(configFile, listen string, timeout time.Duration, lazy, autoStart bool) []string {
+	args := []string{"-desktop"}
+	if configFile != "" {
+		args = append(args, "-config", configFile)
+	}
+	if listen != "" {
+		args = append(args, "-listen", listen)
+	}
+	if timeout > 0 && timeout != 60*time.Second {
+		args = append(args, "-timeout", timeout.String())
+	}
+	if lazy {
+		args = append(args, "-lazy")
+	}
+	if autoStart {
+		args = append(args, "-autostart")
+	}
+	return args
+}
+
+func (b *desktopBackend) AutoStart() bool { return b.autostart }
+
+func (b *desktopBackend) Relaunch(autoStart bool) error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("无法定位当前程序: %w", err)
+	}
+	cmd := exec.Command(exe, relaunchArgs(b.configFile, b.listen, b.timeout, b.lazy, autoStart)...)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("启动新实例失败: %w", err)
+	}
+	return nil
 }
 
 func (b *desktopBackend) AppendLog(text string) {
@@ -38,11 +76,11 @@ func (b *desktopBackend) AppendLog(text string) {
 	_, _ = fmt.Fprintln(f, text)
 }
 
-func newDesktopBackend(ctx context.Context, configFile, listen string, timeout time.Duration, lazy bool) *desktopBackend {
+func newDesktopBackend(ctx context.Context, configFile, listen string, timeout time.Duration, lazy, autostart bool) *desktopBackend {
 	if abs, err := filepath.Abs(configFile); err == nil {
 		configFile = abs
 	}
-	b := &desktopBackend{parent: ctx, configFile: configFile, listen: listen, timeout: timeout, lazy: lazy}
+	b := &desktopBackend{parent: ctx, configFile: configFile, listen: listen, timeout: timeout, lazy: lazy, autostart: autostart}
 	b.offlineCatalog = skillsFor(configFile, func() SkillsConfig {
 		cfg, err := loadConfig(configFile)
 		if err != nil {
@@ -113,11 +151,13 @@ func (b *desktopBackend) Status() desktop.Status {
 	status.URL = service.url
 	for _, row := range service.tools.pool.Status() {
 		if row.Kind == "bastion" {
-			status.Bastions = append(status.Bastions, desktop.Bastion{Name: row.Alias, Connected: row.State == "connected", Detail: row.Detail})
+			status.Bastions = append(status.Bastions, desktop.Bastion{
+				Name: row.Alias, Connected: row.State == "connected", ConnectedAt: row.ConnectedAt, Detail: row.Detail,
+			})
 		} else {
 			status.Nodes = append(status.Nodes, desktop.Node{
 				Alias: row.Alias, Route: row.Via, Bastion: row.Bastion, Connection: row.State,
-				Access: row.Access, Detail: row.Detail, ProbeAt: row.Probe.at, ProbeTook: row.Probe.elapsed,
+				Access: row.Access, Detail: row.Detail, ConnectedAt: row.ConnectedAt, ProbeAt: row.Probe.at, ProbeTook: row.Probe.elapsed,
 			})
 		}
 	}
@@ -129,7 +169,13 @@ func (b *desktopBackend) Status() desktop.Status {
 		}
 	}
 	for _, row := range service.tools.recentActivity() {
-		status.Activity = append(status.Activity, desktop.Activity{At: row.Time, Alias: row.Host, Action: row.Action, Result: row.Status})
+		detail := ""
+		if row.Status == "结果未知" {
+			detail = unknownResultWarning
+		}
+		status.Activity = append(status.Activity, desktop.Activity{
+			At: row.Time, Alias: row.Host, Action: row.Action, Result: row.Status, Detail: detail,
+		})
 	}
 	return status
 }
@@ -183,6 +229,7 @@ func (b *desktopBackend) testAll(ctx context.Context, reconnect bool) (string, e
 			delete(pool.passwords, key)
 		}
 		clear(pool.refusals)
+		clear(pool.authFailures)
 		clear(pool.cooldown)
 		pool.mu.Unlock()
 	}
@@ -276,26 +323,49 @@ func (b *desktopBackend) ListSkills() ([]desktop.Skill, error) {
 	catalog := b.skillCatalog()
 	var items []desktop.Skill
 	for _, entry := range catalog.List() {
-		items = append(items, desktop.Skill{ID: entry.URI, Name: entry.Name, Origin: string(entry.Origin), Path: entry.Dir, Editable: string(entry.Origin) == "local"})
+		var supporting []string
+		for _, res := range entry.Resources {
+			if res.RelativePath != skillManifest {
+				supporting = append(supporting, res.RelativePath)
+			}
+		}
+		items = append(items, desktop.Skill{
+			ID:              entry.URI,
+			Name:            entry.Name,
+			Description:     entry.Description,
+			Origin:          string(entry.Origin),
+			Path:            entry.Dir,
+			Editable:        string(entry.Origin) == "local",
+			SupportingFiles: supporting,
+		})
 	}
 	return items, nil
 }
 
-func (b *desktopBackend) ReadSkill(id string) (string, error) {
+func (b *desktopBackend) ReadSkill(id string) (string, string, error) {
 	_, raw, err := b.skillCatalog().Read(id)
-	return string(raw), err
+	if err != nil {
+		return "", "", err
+	}
+	meta, body, err := splitSkillMarkdown(raw)
+	if err != nil {
+		return "", "", err
+	}
+	desc, _ := meta["description"].(string)
+	return desc, body, nil
 }
 
-func (b *desktopBackend) SaveSkill(id, name, text string) error {
+func (b *desktopBackend) SaveSkill(id, name, description, body string) error {
 	catalog := b.skillCatalog()
-	if id != "" {
-		entry, err := editableSkill(catalog, id)
-		if err != nil {
-			return err
-		}
-		name = entry.Name
+	if id == "" {
+		_, err := catalog.Create(name, description, body)
+		return err
 	}
-	_, err := catalog.SaveMarkdown(name, []byte(text), id != "")
+	entry, err := editableSkill(catalog, id)
+	if err != nil {
+		return err
+	}
+	_, err = catalog.Update(entry.Name, description, body)
 	return err
 }
 

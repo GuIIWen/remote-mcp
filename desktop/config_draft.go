@@ -20,7 +20,7 @@ type configField struct {
 	key, label, kind string
 }
 
-var configAlias = regexp.MustCompile("^[A-Za-z0-9_.-]+$")
+var configAlias = regexp.MustCompile("^[A-Za-z0-9_.][A-Za-z0-9_.-]*$")
 
 var configurationFields = map[string][]configField{
 	"daemon": {
@@ -139,7 +139,7 @@ func (d configDraft) entries() []configEntry {
 
 func (d configDraft) add(entry configEntry, from configEntry) error {
 	if !configAlias.MatchString(entry.name) {
-		return errors.New("名称只能包含字母、数字、点、下划线和连字符")
+		return errors.New("名称只能包含字母、数字、点、下划线和连字符，且不能以连字符开头")
 	}
 	table := d.table(entry.section)
 	if entry.section == "bastion" {
@@ -177,7 +177,7 @@ func (d configDraft) rename(entry configEntry, name string) error {
 		return nil
 	}
 	if !configAlias.MatchString(name) {
-		return errors.New("名称只能包含字母、数字、点、下划线和连字符")
+		return errors.New("名称只能包含字母、数字、点、下划线和连字符，且不能以连字符开头")
 	}
 	table := d.table(entry.section)
 	if entry.section == "bastion" {
@@ -292,4 +292,157 @@ func parseConfigValue(field configField, raw string) (any, error) {
 	default:
 		return value, nil
 	}
+}
+
+const (
+	accessLabelReadOnly = "仅查看"
+	accessLabelFull     = "允许执行和写入"
+)
+
+func accessValueToLabel(value string) string {
+	switch value {
+	case "read_only":
+		return accessLabelReadOnly
+	case "", "full":
+		return accessLabelFull
+	default:
+		return ""
+	}
+}
+
+func accessLabelToValue(label string) (string, error) {
+	switch strings.TrimSpace(label) {
+	case accessLabelReadOnly:
+		return "read_only", nil
+	case accessLabelFull:
+		return "full", nil
+	default:
+		return "", errors.New("请选择有效的 AI 权限")
+	}
+}
+
+func linesFromStringSlice(value any) string {
+	var lines []string
+	switch items := value.(type) {
+	case []string:
+		lines = items
+	case []any:
+		lines = make([]string, 0, len(items))
+		for _, item := range items {
+			if s, ok := item.(string); ok {
+				lines = append(lines, s)
+			} else if item != nil {
+				lines = append(lines, fmt.Sprint(item))
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func parseLinesList(text string) []string {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	raw := strings.Split(normalized, "\n")
+	out := make([]string, 0, len(raw))
+	for _, line := range raw {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
+}
+
+func (d configDraft) bastionNames() []string {
+	table, _ := d["bastion"].(map[string]any)
+	if len(table) == 0 {
+		return nil
+	}
+	if d.flatBastion() {
+		return []string{"default"}
+	}
+	names := make([]string, 0, len(table))
+	for name, value := range table {
+		if _, ok := value.(map[string]any); ok {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+func (d configDraft) boolField(entry configEntry, key string, defaultVal bool) bool {
+	fields := d.fields(entry)
+	if v, ok := fields[key].(bool); ok {
+		return v
+	}
+	return defaultVal
+}
+
+func (d configDraft) allowedState() (unrestricted bool, lines string) {
+	hosts, _ := d["hosts"].(map[string]any)
+	if hosts == nil {
+		return true, ""
+	}
+	val, exists := hosts["allowed"]
+	if !exists || val == nil {
+		return true, ""
+	}
+	return false, linesFromStringSlice(val)
+}
+
+func (d configDraft) setAllowedState(unrestricted bool, text string) {
+	hosts := d.table("hosts")
+	if unrestricted {
+		delete(hosts, "allowed")
+		return
+	}
+	hosts["allowed"] = parseLinesList(text)
+}
+
+func (d configDraft) setStringListField(entry configEntry, key, text string) {
+	fields := d.fields(entry)
+	items := parseLinesList(text)
+	if len(items) == 0 {
+		delete(fields, key)
+		return
+	}
+	fields[key] = items
+}
+
+func (d configDraft) entryLabel(entry configEntry) string {
+	switch entry.section {
+	case "daemon":
+		return "服务 [daemon]"
+	case "hosts":
+		return "白名单 [hosts]"
+	case "skills":
+		return "Skills [skills]"
+	case "bastion":
+		return "跳板机  " + entry.name
+	case "host":
+		via := "bastion"
+		if fields := d.fields(entry); fields != nil {
+			if v, ok := fields["via"].(string); ok && v != "" {
+				via = v
+			}
+		}
+		return fmt.Sprintf("节点  %s  (%s)", entry.name, via)
+	default:
+		return entry.name
+	}
+}
+
+func viaHintText(via, selectedBastion string, bastionCount int) string {
+	var text string
+	switch via {
+	case "hop":
+		text = "提示：hop 节点由跳板机上的 ssh 代为连接，本机的地址 / 密钥 / 密码字段不会生效。"
+	case "direct":
+		text = "提示：直连节点不经过跳板机；认证方式选 password 时若留空密码，将在连接时弹窗输入。"
+	default:
+		text = "提示：经跳板机隧道连接目标机；若跳板机无法解析节点名，请在「地址」中填写 IP 或域名。"
+	}
+	if via != "direct" && bastionCount > 1 && strings.TrimSpace(selectedBastion) == "" {
+		text += "\r\n⚠ 当前有多台跳板机，必须在「所属跳板机」中选择走哪一台，否则保存会报错。"
+	}
+	return text
 }

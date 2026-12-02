@@ -13,21 +13,23 @@ type PromptFunc func(context.Context, string, bool) (string, error)
 var ErrPromptCanceled = errors.New("authentication prompt canceled")
 
 type Node struct {
-	Alias      string
-	Route      string
-	Bastion    string
-	Connection string
-	Access     string
-	Detail     string
-	ProbeAt    time.Time
-	ProbeTook  time.Duration
+	Alias       string
+	Route       string
+	Bastion     string
+	Connection  string
+	Access      string
+	Detail      string
+	ConnectedAt time.Time
+	ProbeAt     time.Time
+	ProbeTook   time.Duration
 }
 
 type Bastion struct {
-	Name      string
-	Connected bool
-	Detail    string
-	Affected  []string
+	Name        string
+	Connected   bool
+	ConnectedAt time.Time
+	Detail      string
+	Affected    []string
 }
 
 type Activity struct {
@@ -48,16 +50,20 @@ type Status struct {
 }
 
 type Skill struct {
-	ID       string
-	Name     string
-	Origin   string
-	Path     string
-	Editable bool
+	ID              string
+	Name            string
+	Description     string
+	Origin          string
+	Path            string
+	Editable        bool
+	SupportingFiles []string
 }
 
 // Backend owns service and storage state. The UI calls its methods from background
 // goroutines, so it must synchronize shared state and honor canceled contexts.
 type Backend interface {
+	AutoStart() bool
+	Relaunch(autoStart bool) error
 	Start(prompt PromptFunc, logf func(string)) (string, error)
 	Stop() error
 	Status() Status
@@ -70,8 +76,8 @@ type Backend interface {
 	SaveConfig(string) (string, error)
 	ListSkills() ([]Skill, error)
 	SkillsDir() (string, error)
-	ReadSkill(string) (string, error)
-	SaveSkill(id, name, text string) error
+	ReadSkill(id string) (description, body string, err error)
+	SaveSkill(id, name, description, body string) error
 	ImportSkill(path string, replace bool) error
 	DeleteSkill(string) error
 }

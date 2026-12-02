@@ -10,7 +10,8 @@ if not exist "%config%" (
     exit /b 1
 )
 set "listen=%~2"
-if not defined listen set "listen=127.0.0.1:8766"
+set "listen_args="
+if defined listen set "listen_args=-listen "%listen%""
 
 set "extra="
 if not "%~3"=="" set "extra=%extra% %3"
@@ -56,5 +57,5 @@ if errorlevel 1 (
     set "launch_exe=%target%"
 )
 
-start "" "%launch_exe%" -desktop -config "%config%" -listen "%listen%"%extra%
+start "" "%launch_exe%" -desktop -config "%config%" %listen_args%%extra%
 exit /b 0

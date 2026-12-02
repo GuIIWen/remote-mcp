@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -76,11 +77,14 @@ type application struct {
 	relaunchAction   *walk.Action
 	reconnectAll     *walk.Action
 	remoteAuthAction *walk.Action
-	check            *walk.Action
-	copyURL        *walk.Action
-	copyClaude     *walk.Action
-	copyCodex      *walk.Action
-	trayStop       *walk.Action
+	check              *walk.Action
+	copyURL            *walk.Action
+	changePortAction   *walk.Action
+	installClaude      *walk.Action
+	installCodex       *walk.Action
+	installAntigravity *walk.Action
+	installAll         *walk.Action
+	trayStop           *walk.Action
 
 	data              Status
 	uiTransition      string
@@ -182,12 +186,12 @@ func (a *application) create() error {
 			Menu{Text: "工具", Items: []MenuItem{
 				Action{AssignTo: &a.check, Text: "检查 MCP 接入", OnTriggered: a.checkMCP},
 				Action{AssignTo: &a.copyURL, Text: "复制 MCP 地址", OnTriggered: func() { a.copy(a.data.URL) }},
-				Action{AssignTo: &a.copyClaude, Text: "复制 Claude Code 注册命令", OnTriggered: func() {
-					a.copy("claude mcp add --transport http --scope user remote-linux " + a.data.URL)
-				}},
-				Action{AssignTo: &a.copyCodex, Text: "复制 Codex 注册命令", OnTriggered: func() {
-					a.copy("codex mcp add remote-linux --url " + a.data.URL)
-				}},
+				Action{AssignTo: &a.changePortAction, Text: "修改监听端口…", OnTriggered: a.changePort},
+				Separator{},
+				Action{AssignTo: &a.installClaude, Text: "安装到 Claude Code", OnTriggered: func() { a.installClient("claude", "Claude Code") }},
+				Action{AssignTo: &a.installCodex, Text: "安装到 Codex", OnTriggered: func() { a.installClient("codex", "Codex") }},
+				Action{AssignTo: &a.installAntigravity, Text: "安装到 Antigravity", OnTriggered: func() { a.installClient("antigravity", "Antigravity") }},
+				Action{AssignTo: &a.installAll, Text: "一键安装到全部客户端", OnTriggered: func() { a.installClient("all", "全部客户端") }},
 				Separator{},
 				Action{Text: "清空日志", OnTriggered: a.clearLog},
 			}},
@@ -735,7 +739,10 @@ func (a *application) updateActions() {
 		{a.startAction, state == "stopped"}, {a.stopAction, running},
 		{a.relaunchAction, a.uiTransition == ""},
 		{a.reconnectAll, running && !a.nodeBusy}, {a.check, running && !a.checking},
-		{a.copyURL, running}, {a.copyClaude, running}, {a.copyCodex, running}, {a.trayStop, running},
+		{a.copyURL, running}, {a.changePortAction, a.uiTransition == ""},
+		{a.installClaude, a.uiTransition == ""}, {a.installCodex, a.uiTransition == ""},
+		{a.installAntigravity, a.uiTransition == ""}, {a.installAll, a.uiTransition == ""},
+		{a.trayStop, running},
 	} {
 		if option.action != nil {
 			_ = option.action.SetEnabled(option.enabled)
@@ -1178,4 +1185,66 @@ func (a *application) promptDialog(title string, echo bool) (string, error) {
 		return "", ErrPromptCanceled
 	}
 	return entered, nil
+}
+
+func (a *application) changePort() {
+	current := a.backend.CurrentPort()
+	var dlg *walk.Dialog
+	var input *walk.LineEdit
+	var accept, cancel *walk.PushButton
+	var submitted string
+	code, err := Dialog{
+		AssignTo:      &dlg,
+		Title:         "修改监听端口",
+		DefaultButton: &accept,
+		CancelButton:  &cancel,
+		MinSize:       Size{Width: 340, Height: 145},
+		Layout:        VBox{},
+		Children: []Widget{
+			Label{Text: fmt.Sprintf("当前端口：%d（修改后将写入 config.toml）", current)},
+			LineEdit{AssignTo: &input, Text: strconv.Itoa(current), CueBanner: "1 - 65535"},
+			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+				HSpacer{},
+				PushButton{AssignTo: &accept, Text: "保存", OnClicked: func() {
+					submitted = strings.TrimSpace(input.Text())
+					dlg.Accept()
+				}},
+				PushButton{AssignTo: &cancel, Text: "取消", OnClicked: func() { dlg.Cancel() }},
+			}},
+		},
+	}.Run(a.window)
+	if err != nil || code != walk.DlgCmdOK {
+		return
+	}
+	port, err := strconv.Atoi(submitted)
+	if err != nil || port < 1 || port > 65535 {
+		a.report("修改监听端口", errors.New("请输入 1 到 65535 之间的有效端口号"))
+		return
+	}
+	msg, err := a.backend.SetPort(port)
+	if err != nil {
+		a.report("修改监听端口", err)
+		return
+	}
+	a.log(msg)
+	answer := walk.MsgBox(a.window, "修改监听端口",
+		fmt.Sprintf("%s\n\n是否立即重启应用使新端口生效？\n（重启后可在「工具」菜单一键重新安装到 Claude Code / Codex / Antigravity）", msg),
+		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion)
+	if answer == walk.DlgCmdYes {
+		a.relaunchApp()
+	}
+}
+
+func (a *application) installClient(target, label string) {
+	go func() {
+		msg, err := a.backend.InstallClient(target)
+		a.dispatch(func() {
+			if err != nil {
+				a.report("安装到 "+label, err)
+				return
+			}
+			a.log(strings.ReplaceAll(msg, "\n", " | "))
+			walk.MsgBox(a.window, "安装到 "+label, msg+"\n\n重启或刷新对应客户端即可生效。", walk.MsgBoxOK|walk.MsgBoxIconInformation)
+		})
+	}()
 }

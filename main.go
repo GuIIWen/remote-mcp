@@ -52,7 +52,27 @@ func main() {
 	window := flag.Bool("desktop", false, "open the Windows desktop application")
 	autostart := flag.Bool("autostart", false, "automatically start the MCP service when opening the desktop window")
 	lazy := flag.Bool("lazy", false, "connect to configured hosts only on demand")
+	setPort := flag.Int("set-port", 0, "update [daemon].port in config.toml and exit")
+	installClient := flag.String("install-client", "", "auto-install MCP server into claude, codex, antigravity, or all and exit")
 	flag.Parse()
+	if *setPort != 0 {
+		if err := updateConfigPort(*configFile, *setPort); err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("ok: updated [daemon].port to %d in %s\n", *setPort, *configFile)
+		if *installClient == "" {
+			return
+		}
+	}
+	if strings.TrimSpace(*installClient) != "" {
+		url := resolveMCPURL(*configFile, *listen)
+		summary, err := installMCPClient("", *installClient, url)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(summary)
+		return
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	var err error

@@ -34,8 +34,8 @@ Remote MCP Go 是运行在 **Windows 本机**的 MCP 服务端与桌面应用（
 ```
 
 - `start-app.bat` 自动使用 `-ldflags "-H=windowsgui"` 编译 `.build\remote-mcp-desktop.exe` 并以后台独立进程启动桌面窗口，**不会残留黑色 cmd / PowerShell 窗口**。
-- 省略第一个参数时优先读取同目录 `config.toml`，不存在时回退到 `config.example.toml`；第二个参数默认 `127.0.0.1:8766`。
-- 在桌面窗口中通过 **服务 → 启动服务** 启动（或带 `-autostart` 自动启动）；修改 `[bastion]` / `[daemon]` 后可使用 **服务 → 重启应用** 完整重启进程。
+- 省略第一个参数时优先读取同目录 `config.toml`，不存在时回退到 `config.example.toml`；省略第二个监听地址参数时直接使用配置中的 `[daemon].port`（默认 `8765`）。
+- 在桌面窗口中通过 **服务 → 启动服务** 启动（或带 `-autostart` 自动启动）；可通过 **工具 → 修改监听端口…** 快捷改端口并重启，以及 **工具 → 安装到 Claude Code / Codex / Antigravity / 一键安装到全部客户端** 自动写入客户端全局 MCP 配置。
 - 桌面端内置图形化 **配置编辑**（表单 + 原始 TOML）、**Skills 管理**（即时生效）、**节点测试 / 重连**、**检查 MCP 接入** 以及系统托盘常驻。
 
 ### 独立可执行文件与命令行模式
@@ -113,9 +113,19 @@ access      = "full"
 default_cwd = "<远端家目录>"
 ```
 
-## 3. 接入 Claude Code 与 Codex
+## 3. 接入 Claude Code、Codex 与 Antigravity
 
-在桌面菜单 **工具** 中可直接一键复制注册命令，或手动执行（端口以实际监听地址为准）：
+在桌面菜单 **工具** 中可直接点击 **安装到 Claude Code**、**安装到 Codex**、**安装到 Antigravity** 或 **一键安装到全部客户端**（自动写入全局配置并备份 `.bak`），也可以用命令行快捷参数：
+
+```powershell
+# 修改监听端口并一键安装到全部客户端
+.\remote-mcp-go.exe -config config.toml -set-port 8765 -install-client all
+
+# 或分别指定客户端（claude / codex / antigravity / all）
+.\remote-mcp-go.exe -config config.toml -install-client antigravity
+```
+
+也可手动注册（端口以实际监听地址为准）：
 
 ```powershell
 # Claude Code

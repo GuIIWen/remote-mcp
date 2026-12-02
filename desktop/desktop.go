@@ -69,6 +69,9 @@ type Backend interface {
 	Stop() error
 	Status() Status
 	SetRemoteAuth(bool) error
+	CurrentPort() int
+	SetPort(int) (string, error)
+	InstallClient(target string) (string, error)
 	TestNode(context.Context, string) (string, error)
 	TestAll(context.Context) (string, error)
 	ReconnectNode(context.Context, string) (string, error)

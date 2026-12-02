@@ -4,7 +4,7 @@ Windows 上的 Remote MCP 服务，通过现有 TOML 配置访问已授权的 Li
 
 ## 启动
 
-从仓库根目录双击或运行 `start-app.bat`。脚本接受配置路径和监听地址，默认监听 `127.0.0.1:8766`（便于与原 Python 服务并行验收）。省略配置路径时优先读取根目录的 `config.toml`，找不到时回退到 `config.example.toml`。
+从仓库根目录双击或运行 `start-app.bat`。脚本接受可选的配置路径和监听地址：省略配置路径时优先读取根目录的 `config.toml`（找不到时回退到 `config.example.toml`），省略监听地址时直接使用配置中的 `[daemon].port`（默认 `8765`）。
 
 ```powershell
 .\start-app.bat
@@ -27,6 +27,10 @@ go build -mod=readonly -trimpath -ldflags "-H=windowsgui" -o remote-mcp-go.exe .
 
 # 或使用命令行模式（在当前终端读取交互凭据）
 go run -mod=readonly . -config 'D:\work\note\remote-mcp\config.toml' -listen 127.0.0.1:8766
+
+# 快捷修改监听端口 / 一键安装 MCP 配置到 Claude Code、Codex、Antigravity
+.\remote-mcp-go.exe -config config.toml -set-port 8767
+.\remote-mcp-go.exe -config config.toml -install-client all
 ```
 
 直接执行 EXE 时，省略 `-listen` 会使用 TOML 的 `[daemon].port`，缺省为 8765。`-autostart` 可在打开桌面窗口时自动启动服务；`-lazy` 可关闭启动及热更后的后台连接，适合单独核对配置和 MCP 协议。若以同一配置文件并行运行，只应通过其中一个实例编辑配置或本地 Skills。

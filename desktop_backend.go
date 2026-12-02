@@ -141,6 +141,40 @@ func (b *desktopBackend) SetRemoteAuth(enabled bool) error {
 	return nil
 }
 
+func (b *desktopBackend) CurrentPort() int {
+	b.mu.Lock()
+	listen := b.listen
+	b.mu.Unlock()
+	return resolveConfiguredPort(b.configFile, listen)
+}
+
+func (b *desktopBackend) SetPort(port int) (string, error) {
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
+	if err := updateConfigPort(b.configFile, port); err != nil {
+		return "", err
+	}
+	b.mu.Lock()
+	if b.listen != "" {
+		b.listen = fmt.Sprintf("127.0.0.1:%d", port)
+	}
+	b.mu.Unlock()
+	return fmt.Sprintf("已将监听端口修改为 %d（重启应用后生效）", port), nil
+}
+
+func (b *desktopBackend) InstallClient(target string) (string, error) {
+	url := ""
+	if service := b.current(); service != nil && service.url != "" {
+		url = service.url
+	} else {
+		b.mu.Lock()
+		listen := b.listen
+		b.mu.Unlock()
+		url = resolveMCPURL(b.configFile, listen)
+	}
+	return installMCPClient("", target, url)
+}
+
 func (b *desktopBackend) Stop() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()

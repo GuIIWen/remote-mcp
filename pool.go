@@ -29,10 +29,12 @@ const (
 type PromptFunc func(context.Context, string, bool) (string, error)
 
 var (
-	ErrAccessDenied   = errors.New("node access denied")
-	ErrResultUnknown  = errors.New("remote result unknown")
-	ErrRemoteTimeout  = errors.New("remote command timed out")
-	errPromptDeferred = errors.New("password or verification prompt was canceled")
+	ErrAccessDenied           = errors.New("node access denied")
+	ErrResultUnknown          = errors.New("remote result unknown")
+	ErrRemoteTimeout          = errors.New("remote command timed out")
+	ErrMFARequired            = errors.New("bastion MFA verification code required")
+	ErrStaticPasswordRequired = errors.New("static SSH password required")
+	errPromptDeferred         = errors.New("password or verification prompt was canceled")
 )
 
 type ReloadResult struct {
@@ -95,6 +97,7 @@ type Pool struct {
 	prompt           PromptFunc
 	promptSlot       chan struct{}
 	log              func(string)
+	remoteAuth       atomic.Bool
 	idleProbeAfter   time.Duration
 	idleProbeWait    time.Duration
 	heartbeatTimeout time.Duration
@@ -105,7 +108,7 @@ func newPool(cfg *config, prompt PromptFunc, logf ...func(string)) *Pool {
 	if len(logf) > 0 {
 		sink = logf[0]
 	}
-	return &Pool{
+	p := &Pool{
 		cfg: copyConfig(cfg), prompt: prompt, log: sink,
 		nodes: make(map[string]*poolSlot), bastions: make(map[string]*poolSlot),
 		revisions: make(map[string]uint64), errors: make(map[string]string), probes: make(map[string]probeSuccess),
@@ -116,6 +119,19 @@ func newPool(cfg *config, prompt PromptFunc, logf ...func(string)) *Pool {
 		idleProbeWait:    idleProbeTimeout,
 		heartbeatTimeout: defaultHeartbeatTimeout,
 	}
+	p.remoteAuth.Store(cfg.Daemon.RemoteAuth)
+	return p
+}
+
+func (p *Pool) RemoteAuth() bool {
+	return p.remoteAuth.Load()
+}
+
+func (p *Pool) SetRemoteAuth(enabled bool) {
+	p.remoteAuth.Store(enabled)
+	p.mu.Lock()
+	p.cfg.Daemon.RemoteAuth = enabled
+	p.mu.Unlock()
 }
 
 func (p *Pool) logf(format string, args ...any) {
@@ -190,10 +206,15 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 	old := p.cfg
 	merged := copyConfig(next)
 	var result ReloadResult
-	if old.Daemon != merged.Daemon {
+	oldDaemon, nextDaemon := old.Daemon, merged.Daemon
+	oldDaemon.RemoteAuth, nextDaemon.RemoteAuth = false, false
+	if oldDaemon != nextDaemon {
 		result.Restart = append(result.Restart, "daemon")
+		remoteAuth := merged.Daemon.RemoteAuth
 		merged.Daemon = old.Daemon
+		merged.Daemon.RemoteAuth = remoteAuth
 	}
+	p.remoteAuth.Store(merged.Daemon.RemoteAuth)
 	if !maps.Equal(old.Bastions, merged.Bastions) {
 		result.Restart = append(result.Restart, "bastion")
 		merged.Bastions = maps.Clone(old.Bastions)
@@ -526,7 +547,7 @@ func (p *Pool) getBastion(ctx context.Context, name string) (*poolLink, *poolSlo
 		p.invalidate(slot, link)
 	}
 	link, err := p.dial(ctx, sshEndpoint{
-		authKey: bastionAuthKey(name), label: "bastion " + name, host: b.Host, port: b.Port,
+		authKey: bastionAuthKey(name), label: "bastion " + name, bastionName: name, host: b.Host, port: b.Port,
 		user: b.User, auth: b.Auth, password: b.Password, key: b.Key, knownHosts: b.KnownHosts,
 		timeout: 120 * time.Second, bastion: true,
 	})
@@ -543,11 +564,11 @@ func (p *Pool) getBastion(ctx context.Context, name string) (*poolLink, *poolSlo
 	} else {
 		slot.link = link
 		delete(p.bastionErrors, name)
-		for host := range p.probes {
-			n := p.cfg.Nodes[host]
+		for host, n := range p.cfg.Nodes {
 			if n.Via != "direct" {
 				if route, _ := p.cfg.routeBastion(n); route == name {
 					delete(p.probes, host)
+					delete(p.errors, host)
 				}
 			}
 		}

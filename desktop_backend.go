@@ -23,6 +23,8 @@ type desktopBackend struct {
 	timeout            time.Duration
 	lazy               bool
 	autostart          bool
+	remoteAuth         bool
+	remoteAuthOverride bool
 	mu                 sync.Mutex
 	saveMu             sync.Mutex
 	logMu              sync.Mutex
@@ -83,6 +85,9 @@ func newDesktopBackend(ctx context.Context, configFile, listen string, timeout t
 		configFile = abs
 	}
 	b := &desktopBackend{parent: ctx, configFile: configFile, listen: listen, timeout: timeout, lazy: lazy, autostart: autostart}
+	if cfg, err := loadConfig(configFile); err == nil {
+		b.remoteAuth = cfg.Daemon.RemoteAuth
+	}
 	b.offlineCatalog = skillsFor(configFile, func() SkillsConfig {
 		cfg, err := loadConfig(configFile)
 		if err != nil {
@@ -108,8 +113,32 @@ func (b *desktopBackend) Start(prompt desktop.PromptFunc, logf func(string)) (st
 	if err != nil {
 		return "", err
 	}
+	if b.remoteAuthOverride {
+		service.tools.pool.SetRemoteAuth(b.remoteAuth)
+	} else {
+		b.remoteAuth = service.tools.pool.RemoteAuth()
+	}
 	b.service = service
 	return service.url, nil
+}
+
+func (b *desktopBackend) SetRemoteAuth(enabled bool) error {
+	b.mu.Lock()
+	b.remoteAuth = enabled
+	b.remoteAuthOverride = true
+	service := b.service
+	if service != nil {
+		select {
+		case <-service.done:
+			service = nil
+		default:
+		}
+	}
+	b.mu.Unlock()
+	if service != nil {
+		service.tools.pool.SetRemoteAuth(enabled)
+	}
+	return nil
 }
 
 func (b *desktopBackend) Stop() error {
@@ -144,13 +173,17 @@ func (b *desktopBackend) current() *runningService {
 }
 
 func (b *desktopBackend) Status() desktop.Status {
-	status := desktop.Status{State: "stopped"}
+	b.mu.Lock()
+	remoteAuth := b.remoteAuth
+	b.mu.Unlock()
+	status := desktop.Status{State: "stopped", RemoteAuth: remoteAuth}
 	service := b.current()
 	if service == nil {
 		return status
 	}
 	status.State = "running"
 	status.URL = service.url
+	status.RemoteAuth = service.tools.pool.RemoteAuth()
 	for _, row := range service.tools.pool.Status() {
 		if row.Kind == "bastion" {
 			status.Bastions = append(status.Bastions, desktop.Bastion{
@@ -357,7 +390,8 @@ func atomicConfigWrite(path string, data []byte) error {
 func (b *desktopBackend) SaveConfig(text string) (string, error) {
 	b.saveMu.Lock()
 	defer b.saveMu.Unlock()
-	if _, err := parseConfig(b.configFile, []byte(text)); err != nil {
+	parsed, err := parseConfig(b.configFile, []byte(text))
+	if err != nil {
 		return "", err
 	}
 	old, err := os.ReadFile(b.configFile)
@@ -371,6 +405,10 @@ func (b *desktopBackend) SaveConfig(text string) (string, error) {
 	if err = atomicConfigWrite(b.configFile, []byte(text)); err != nil {
 		return "", err
 	}
+	b.mu.Lock()
+	b.remoteAuth = parsed.Daemon.RemoteAuth
+	b.remoteAuthOverride = false
+	b.mu.Unlock()
 	if service := b.current(); service != nil {
 		message, err := service.tools.reload()
 		if err != nil {

@@ -40,8 +40,9 @@ go run -mod=readonly . -config 'D:\work\note\remote-mcp\config.toml' -listen 127
 | `read_file` | 按行读取文本 |
 | `write_file` / `edit_file` | 原子覆盖或替换文本 |
 | `grep` / `glob_files` | 搜索文本或查找匹配路径 |
+| `authenticate_bastion` | 开启远程认证模式后，用用户实时提供的一次性 MFA 动态码立即拨号认证跳板机（不落盘、不记录明文） |
 | `reset_connections` | 关闭缓存的 SSH 连接 |
-| `reload_config` | 热更节点、白名单和 Skills 设置，应用跳板及 daemon 设置需要重启 |
+| `reload_config` | 热更节点、白名单、Skills 及 `daemon.remote_auth`，应用其余跳板及 daemon 设置需要重启 |
 
 白名单 `hosts.allowed` 按 Python `fnmatch` 模式匹配节点别名：**留空或省略（`[]`）表示全部拒绝，`["*"]` 表示全部放行**。`read_only` 节点仅开放读取和搜索。连接复用涵盖直连、隧道和共用跳板。`hop` 通过跳板已有的 SSH 配置访问目标，也可进入配置中指定的 Docker 容器。
 

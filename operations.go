@@ -69,6 +69,11 @@ type globArgs struct {
 	Base    string `json:"base,omitempty"`
 }
 
+type authenticateBastionArgs struct {
+	Bastion string `json:"bastion,omitempty" jsonschema:"configured bastion name (optional when only default or a single bastion is configured)"`
+	Code    string `json:"code" jsonschema:"one-time MFA/TOTP verification code supplied live by the user (never a static password)"`
+}
+
 func addNodeTool[T any](srv *mcp.Server, svc *toolService, name, description string, write bool, alias func(T) string, invoke func(context.Context, node, T) (string, error)) {
 	mcp.AddTool(srv, &mcp.Tool{Name: name, Description: description}, func(ctx context.Context, _ *mcp.CallToolRequest, args T) (*mcp.CallToolResult, any, error) {
 		host := alias(args)
@@ -105,6 +110,21 @@ func (s *toolService) register(srv *mcp.Server) {
 		if err != nil {
 			return nil, nil, err
 		}
+		return textResult(msg), nil, nil
+	})
+	mcp.AddTool(srv, &mcp.Tool{Name: "authenticate_bastion", Description: "Authenticate a disconnected bastion using a live one-time MFA/TOTP code supplied by the user (only when remote_auth mode is enabled; never pass static passwords)"}, func(ctx context.Context, _ *mcp.CallToolRequest, args authenticateBastionArgs) (*mcp.CallToolResult, any, error) {
+		label := "bastion"
+		if name := strings.TrimSpace(args.Bastion); name != "" {
+			label = "bastion " + name
+		}
+		id := s.beginActivity(label, "authenticate_bastion")
+		msg, err := s.pool.AuthenticateBastion(ctx, args.Bastion, args.Code)
+		s.finishActivity(id, activityStatus(msg, err, false))
+		if err != nil {
+			s.audit(label, "authenticate_bastion", "failed: "+err.Error())
+			return nil, nil, err
+		}
+		s.audit(label, "authenticate_bastion", msg)
 		return textResult(msg), nil, nil
 	})
 }

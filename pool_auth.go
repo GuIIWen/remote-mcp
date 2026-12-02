@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -18,6 +21,39 @@ import (
 )
 
 var errHostKey = errors.New("SSH host key is not trusted")
+
+type oneTimeOTPKey struct{}
+
+type oneTimeOTP struct {
+	mu   sync.Mutex
+	code string
+	used bool
+}
+
+func (o *oneTimeOTP) take() (string, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.used || o.code == "" {
+		return "", false
+	}
+	code := o.code
+	o.code = ""
+	o.used = true
+	return code, true
+}
+
+func (o *oneTimeOTP) wasUsed() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.used
+}
+
+func (o *oneTimeOTP) clear() {
+	o.mu.Lock()
+	o.code = ""
+	o.used = true
+	o.mu.Unlock()
+}
 
 func remoteError(ctx context.Context, err error, message string) error {
 	var network net.Error
@@ -34,11 +70,11 @@ func remoteError(ctx context.Context, err error, message string) error {
 }
 
 type sshEndpoint struct {
-	authKey, label, host, user, auth, password, key, cert, knownHosts string
-	port                                                              uint16
-	timeout                                                           time.Duration
-	parent                                                            *poolLink
-	bastion                                                           bool
+	authKey, label, bastionName, host, user, auth, password, key, cert, knownHosts string
+	port                                                                           uint16
+	timeout                                                                        time.Duration
+	parent                                                                         *poolLink
+	bastion                                                                        bool
 }
 
 func nodeAuthKey(host string) string    { return "node:" + host }
@@ -95,9 +131,67 @@ func (p *Pool) ask(ctx context.Context, key, label, question string, echo bool) 
 	return answer, nil
 }
 
-func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
+func (p *Pool) AuthenticateBastion(ctx context.Context, name, code string) (string, error) {
+	if !p.RemoteAuth() {
+		return "", errors.New("remote authentication mode is disabled; enable 远程认证模式 in the desktop app or set [daemon] remote_auth = true in config.toml")
+	}
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return "", errors.New("verification code is required")
+	}
+	cfg := p.Snapshot()
+	if len(cfg.Bastions) == 0 {
+		return "", errors.New("no bastion is configured")
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		if _, ok := cfg.Bastions[defaultBastionName]; ok {
+			name = defaultBastionName
+		} else if len(cfg.Bastions) == 1 {
+			for only := range cfg.Bastions {
+				name = only
+			}
+		} else {
+			return "", fmt.Errorf("bastion name is required when multiple bastions are configured (%s)", strings.Join(slices.Sorted(maps.Keys(cfg.Bastions)), ", "))
+		}
+	}
+	if _, ok := cfg.Bastions[name]; !ok {
+		return "", fmt.Errorf("bastion %q is not configured", name)
+	}
+	p.clearAuth(bastionAuthKey(name), false)
+
+	// If the bastion already looks live, verify transport liveness before consuming the OTP.
+	slot := p.slotFor(name, true)
 	p.mu.RLock()
-	if p.cooldown[ep.authKey].After(time.Now()) {
+	existing := slot.link
+	p.mu.RUnlock()
+	if linkLive(existing) {
+		alive, err := p.probeIfIdle(ctx, existing, time.Unix(1, 0))
+		if err != nil {
+			return "", err
+		}
+		if alive {
+			return fmt.Sprintf("ok: bastion %s is already connected", name), nil
+		}
+		p.invalidate(slot, existing)
+	}
+
+	otp := &oneTimeOTP{code: code}
+	defer otp.clear()
+	p.logf("[bastion %s] 收到远程一次性动态码，正在拨号认证", name)
+	otpCtx := context.WithValue(ctx, oneTimeOTPKey{}, otp)
+	if _, _, err := p.getBastion(otpCtx, name); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("ok: bastion %s authenticated and connected", name), nil
+}
+
+func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
+	otp, hasOTP := parent.Value(oneTimeOTPKey{}).(*oneTimeOTP)
+	remoteMode := ep.bastion && (hasOTP || p.RemoteAuth())
+
+	p.mu.RLock()
+	if !hasOTP && p.cooldown[ep.authKey].After(time.Now()) {
 		p.mu.RUnlock()
 		return nil, errPromptDeferred
 	}
@@ -126,8 +220,10 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 	}
 
 	var promptErr error
+	sawNonPassword := false
+	typedPassword := ""
 	if ep.bastion || ep.auth == "password" {
-		passwordSent := false
+		passwordSentCount := 0
 		checkAuth := func() error {
 			p.mu.RLock()
 			defer p.mu.RUnlock()
@@ -139,12 +235,23 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 			}
 			return nil
 		}
-		configuredPassword := func() string {
-			if password == "" || passwordSent {
+		configuredPassword := func(inKbdInt bool) string {
+			if password == "" {
 				return ""
 			}
-			passwordSent = true
-			return password
+			if passwordSentCount == 0 {
+				passwordSentCount++
+				return password
+			}
+			// On a bastion with password + MFA, a failed/expired OTP often makes PAM
+			// re-prompt for the static password inside the same SSH handshake. Reuse
+			// the configured/cached static password automatically (capped to prevent
+			// lockouts), while still refusing to blindly loop a pure-password failure.
+			if inKbdInt && ep.bastion && sawNonPassword && passwordSentCount < maxInteractiveAuthFailures {
+				passwordSentCount++
+				return password
+			}
+			return ""
 		}
 		ask := func(question string, echo bool) (string, error) {
 			answer, err := p.ask(ctx, ep.authKey, ep.label, question, echo)
@@ -154,7 +261,16 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 			promptErr = err
 			return answer, err
 		}
+		staticPasswordUnavailable := func() error {
+			name := ep.bastionName
+			if name == "" {
+				name = ep.label
+			}
+			return fmt.Errorf("%w: bastion %q requires a static password (not configured or rejected); static passwords cannot be submitted via MCP — configure [bastion] password in config.toml or authenticate locally", ErrStaticPasswordRequired, name)
+		}
 		auth = append(auth, ssh.KeyboardInteractive(func(_, _ string, questions []string, echo []bool) ([]string, error) {
+			sentThisChallenge := false
+			challengeHadNonPassword := false
 			replies := make([]string, len(questions))
 			for i, question := range questions {
 				if err := checkAuth(); err != nil {
@@ -162,9 +278,32 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 					return nil, err
 				}
 				if passwordPrompt(question) {
-					if saved := configuredPassword(); saved != "" {
-						replies[i] = saved
+					if !sentThisChallenge {
+						if saved := configuredPassword(true); saved != "" {
+							sentThisChallenge = true
+							replies[i] = saved
+							continue
+						}
+					}
+					if remoteMode {
+						promptErr = staticPasswordUnavailable()
+						return nil, promptErr
+					}
+				} else {
+					challengeHadNonPassword = true
+					if ep.bastion && hasOTP {
+						code, ok := otp.take()
+						if !ok {
+							promptErr = fmt.Errorf("%w: submitted MFA code was rejected for bastion %q; ask the user for a fresh verification code and call authenticate_bastion again", ErrMFARequired, ep.bastionName)
+							return nil, promptErr
+						}
+						replies[i] = code
 						continue
+					}
+					if remoteMode {
+						q := strings.TrimSpace(question)
+						promptErr = fmt.Errorf("%w: bastion %q requires MFA verification (%s). Ask the user for a fresh one-time verification code and call authenticate_bastion", ErrMFARequired, ep.bastionName, q)
+						return nil, promptErr
 					}
 				}
 				answer, err := ask(question, i < len(echo) && echo[i])
@@ -172,9 +311,14 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 					return nil, err
 				}
 				replies[i] = answer
-				if (!ep.bastion || ep.auth == "password") && passwordPrompt(question) && password == "" {
-					password, passwordSent = answer, true
+				if passwordPrompt(question) && password == "" {
+					password, typedPassword = answer, answer
+					passwordSentCount++
+					sentThisChallenge = true
 				}
+			}
+			if challengeHadNonPassword {
+				sawNonPassword = true
 			}
 			promptErr = checkAuth()
 			return replies, promptErr
@@ -186,15 +330,23 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 				promptErr = err
 				return "", err
 			}
-			if saved := configuredPassword(); saved != "" {
+			if saved := configuredPassword(false); saved != "" {
 				return saved, nil
 			}
-			if passwordSent || (ep.bastion && ep.auth != "password") {
+			if remoteMode {
+				if passwordSentCount > 0 {
+					return "", errors.New("no unused SSH password available")
+				}
+				promptErr = staticPasswordUnavailable()
+				return "", promptErr
+			}
+			if passwordSentCount > 0 || (ep.bastion && ep.auth != "password") {
 				return "", errors.New("no unused SSH password available")
 			}
 			answer, err := ask("password: ", false)
 			if err == nil {
-				password, passwordSent = answer, true
+				password, typedPassword = answer, answer
+				passwordSentCount++
 			}
 			return answer, err
 		}))
@@ -242,10 +394,10 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 			// Bastion OTPs can expire, but a configured password rejected on a
 			// password node is immediately blocked, while interactive typed
 			// passwords allow up to maxInteractiveAuthFailures attempts.
-			if ep.auth == "password" && password != "" {
+			if (ep.auth == "password" || ep.bastion) && password != "" {
 				p.mu.Lock()
 				if p.epoch == epoch && p.requestStillCurrentLocked(parent) {
-					if ep.password == "" {
+					if ep.password == "" && (!ep.bastion || !sawNonPassword) {
 						delete(p.passwords, ep.authKey)
 					}
 					if !ep.bastion {
@@ -260,6 +412,12 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 					}
 				}
 				p.mu.Unlock()
+			}
+			if ep.bastion && hasOTP {
+				if otp.wasUsed() {
+					return nil, fmt.Errorf("%w: submitted MFA code was rejected for bastion %q; ask the user for a fresh verification code and call authenticate_bastion again", ErrMFARequired, ep.bastionName)
+				}
+				return nil, fmt.Errorf("SSH authentication was rejected before MFA prompt for bastion %q (check configured key/password)", ep.bastionName)
 			}
 			return nil, rejected
 		}
@@ -286,8 +444,8 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 	p.mu.Lock()
 	if p.epoch == epoch && p.requestStillCurrentLocked(parent) {
 		delete(p.authFailures, ep.authKey)
-		if ep.auth == "password" && ep.password == "" && password != "" {
-			p.passwords[ep.authKey] = password
+		if (ep.auth == "password" || ep.bastion) && ep.password == "" && typedPassword != "" {
+			p.passwords[ep.authKey] = typedPassword
 		}
 	}
 	p.mu.Unlock()
@@ -304,8 +462,11 @@ func (p *Pool) requestStillCurrentLocked(ctx context.Context) bool {
 }
 
 func passwordPrompt(question string) bool {
-	q := strings.ToLower(question)
-	for _, marker := range []string{"one-time", "one time", "onetime", "otp", "token", "verif", "code", "2fa", "mfa", "验证码", "动态"} {
+	q := strings.ToLower(strings.TrimSpace(question))
+	if strings.HasSuffix(q, "'s password:") || strings.HasSuffix(q, "'s password") {
+		return true
+	}
+	for _, marker := range []string{"one-time", "one time", "onetime", "otp", "token", "verif", "code", "2fa", "mfa", "验证码", "动态", "passcode", "authenticator", "totp"} {
 		if strings.Contains(q, marker) {
 			return false
 		}

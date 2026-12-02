@@ -42,11 +42,12 @@ type Activity struct {
 
 type Status struct {
 	// State is stopped, starting, running, or stopping.
-	State    string
-	URL      string
-	Nodes    []Node
-	Bastions []Bastion
-	Activity []Activity
+	State      string
+	URL        string
+	RemoteAuth bool
+	Nodes      []Node
+	Bastions   []Bastion
+	Activity   []Activity
 }
 
 type Skill struct {
@@ -67,6 +68,7 @@ type Backend interface {
 	Start(prompt PromptFunc, logf func(string)) (string, error)
 	Stop() error
 	Status() Status
+	SetRemoteAuth(bool) error
 	TestNode(context.Context, string) (string, error)
 	TestAll(context.Context) (string, error)
 	ReconnectNode(context.Context, string) (string, error)

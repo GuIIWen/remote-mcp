@@ -52,7 +52,7 @@ func TestLegacyAndModernMCP(t *testing.T) {
 		}
 		slices.Sort(names)
 		if !slices.Equal(names, []string{
-			"edit_file", "exec", "glob_files", "grep", "list_hosts",
+			"authenticate_bastion", "edit_file", "exec", "glob_files", "grep", "list_hosts",
 			"read_file", "reload_config", "reset_connections", "write_file",
 		}) {
 			t.Fatalf("%s tools = %v", version, names)

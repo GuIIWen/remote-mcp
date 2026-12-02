@@ -38,6 +38,7 @@ type daemonConfig struct {
 	AuditLog          string  `toml:"audit_log"`
 	ConnectTimeout    float64 `toml:"connect_timeout"`
 	HeartbeatInterval float64 `toml:"heartbeat_interval"`
+	RemoteAuth        bool    `toml:"remote_auth"`
 }
 
 type bastionConfig struct {

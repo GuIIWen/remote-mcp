@@ -55,6 +55,7 @@ type application struct {
 	tray         *walk.NotifyIcon
 	status       *walk.Label
 	url          *walk.LineEdit
+	remoteAuthBox *walk.CheckBox
 	health       *walk.Label
 	actionDetail *walk.TextEdit
 	actionResult *walk.Label
@@ -70,23 +71,25 @@ type application struct {
 	inspect      *walk.PushButton
 	reconnect    *walk.PushButton
 	deleteNode   *walk.PushButton
-	startAction    *walk.Action
-	stopAction     *walk.Action
-	relaunchAction *walk.Action
-	reconnectAll   *walk.Action
-	check          *walk.Action
+	startAction      *walk.Action
+	stopAction       *walk.Action
+	relaunchAction   *walk.Action
+	reconnectAll     *walk.Action
+	remoteAuthAction *walk.Action
+	check            *walk.Action
 	copyURL        *walk.Action
 	copyClaude     *walk.Action
 	copyCodex      *walk.Action
 	trayStop       *walk.Action
 
-	data          Status
-	uiTransition  string
-	nodeBusy      bool
-	checking      bool
-	allowClose    bool
-	minimizeAgain bool
-	inTray        bool
+	data              Status
+	uiTransition      string
+	nodeBusy          bool
+	checking          bool
+	allowClose        bool
+	minimizeAgain     bool
+	inTray            bool
+	syncingRemoteAuth bool
 	pinnedAlias   string
 	pinnedDetail  string
 	promptGate    chan struct{}
@@ -164,6 +167,11 @@ func (a *application) create() error {
 				Action{AssignTo: &a.reconnectAll, Text: "重新连接节点", OnTriggered: func() {
 					a.operate("重新连接节点", a.backend.ReconnectAll)
 				}},
+				Action{AssignTo: &a.remoteAuthAction, Text: "远程认证模式（通过 MCP 输动态码）", Checkable: true, OnTriggered: func() {
+					if !a.syncingRemoteAuth {
+						a.setRemoteAuth(a.remoteAuthAction.Checked())
+					}
+				}},
 				Separator{},
 				Action{AssignTo: &a.relaunchAction, Text: "重启应用", OnTriggered: a.relaunchApp},
 				Action{Text: "退出", OnTriggered: a.requestExit},
@@ -195,6 +203,16 @@ func (a *application) create() error {
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 				Label{AssignTo: &a.status, Text: "未启动", MinSize: Size{Width: 94}},
 				LineEdit{AssignTo: &a.url, ReadOnly: true, CueBanner: "服务启动后显示地址"},
+				CheckBox{
+					AssignTo:    &a.remoteAuthBox,
+					Text:        "远程认证模式",
+					ToolTipText: "开启后跳板机断线不弹本地窗口，改由 AI 通过 authenticate_bastion 提交一次性动态码",
+					OnCheckedChanged: func() {
+						if !a.syncingRemoteAuth {
+							a.setRemoteAuth(a.remoteAuthBox.Checked())
+						}
+					},
+				},
 			}},
 			Label{AssignTo: &a.health},
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
@@ -679,10 +697,32 @@ func formatUptime(since, now time.Time) string {
 	return fmt.Sprintf("%dh%dm", mins/60, mins%60)
 }
 
+func (a *application) setRemoteAuth(enabled bool) {
+	if err := a.backend.SetRemoteAuth(enabled); err != nil {
+		a.report("远程认证模式", err)
+		a.refresh()
+		return
+	}
+	if enabled {
+		a.log("已开启远程认证模式：跳板机断线不再弹本地验证窗，可通过 MCP authenticate_bastion 提交一次性动态码")
+	} else {
+		a.log("已关闭远程认证模式：恢复本地弹窗认证")
+	}
+	a.refresh()
+}
+
 func (a *application) updateActions() {
 	if a.status == nil || a.nodeTable == nil || a.activity == nil {
 		return
 	}
+	a.syncingRemoteAuth = true
+	if a.remoteAuthBox != nil && a.remoteAuthBox.Checked() != a.data.RemoteAuth {
+		a.remoteAuthBox.SetChecked(a.data.RemoteAuth)
+	}
+	if a.remoteAuthAction != nil && a.remoteAuthAction.Checked() != a.data.RemoteAuth {
+		_ = a.remoteAuthAction.SetChecked(a.data.RemoteAuth)
+	}
+	a.syncingRemoteAuth = false
 	state := a.state()
 	running := state == "running"
 	label, color := statusAppearance(state)

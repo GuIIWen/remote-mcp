@@ -28,6 +28,7 @@ var configurationFields = map[string][]configField{
 		{"audit_log", "审计日志", "path"},
 		{"connect_timeout", "目标机建连超时（秒）", "number"},
 		{"heartbeat_interval", "心跳间隔（秒）", "number"},
+		{"remote_auth", "远程认证模式（允许通过 MCP 提交动态码）", "boolean"},
 	},
 	"hosts": {
 		{"allowed", "节点白名单（TOML 数组）", "array"},

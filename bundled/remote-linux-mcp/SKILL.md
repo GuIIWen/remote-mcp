@@ -18,7 +18,7 @@ Remote MCP Go 是运行在 **Windows 本机**的 MCP 服务端与桌面应用（
 
 - `config.toml` 包含真实账号、密钥路径或密码，已被 `.gitignore` 排除。**严禁提交 `config.toml`，严禁在对话、日志或命令参数中回显密码**。
 - `default_cwd` 及所有远端工具路径均为 Linux 路径（容器节点为容器内路径）；仅 `key`、`cert`、`known_hosts`、`audit_log`、`skills.dirs` 为本机 Windows 路径（建议统一使用正斜杠 `/`）。
-- 跳板机 TOTP / 密码以及未写入配置的节点密码均在本地桌面弹窗或本地终端交互输入，AI 客户端不得尝试替用户绕过交互认证。
+- 跳板机 TOTP / 密码以及未写入配置的节点密码默认在本地桌面弹窗或本地终端交互输入；仅当用户主动开启**远程认证模式**（`[daemon] remote_auth = true` 或桌面端勾选「远程认证模式」）时，才允许向用户索取实时一次性动态码并通过 `authenticate_bastion` 提交（严禁通过对话传输静态密码）。
 - 当工具返回 **结果未知**（例如命令执行中途断线或取消）时，**不要盲目重试写入或变更命令**，先使用只读命令核查远端实际状态。
 
 ## 1. 启动与构建
@@ -61,6 +61,7 @@ go run -mod=readonly . -config config.toml -listen 127.0.0.1:8765
 | `[daemon] audit_log` | 审计日志 JSONL 路径，留空关闭（不记录密码） |
 | `[daemon] connect_timeout` | 目标机建连与通道打开超时（秒，默认 `20`） |
 | `[daemon] heartbeat_interval` | 跳板机应用层心跳间隔（秒，默认 `60`，`0` 关闭）；只复用现有连接，不触发弹窗 |
+| `[daemon] remote_auth` | 远程认证模式（默认 `false`；支持桌面端实时切换与热重载）；开启后跳板机断线不再阻塞弹本地窗口，改由 MCP `authenticate_bastion` 提交用户实时一次性动态码 |
 | `[bastion]` 或 `[bastion.<名>]` | 支持单跳板机或多跳板机：`host`、`port`（默认 `22`）、`user`、`auth`（`key`/`password`）、`key`、`password`、`known_hosts`、`keepalive_interval`（默认 `15`）、`keepalive_count_max`（默认 `8`） |
 | `[hosts] allowed` | `fnmatch` 节点白名单：留空或省略（`[]`）表示**全部拒绝**，`["*"]` 表示**全部放行** |
 | `[host.<别名>] via` | `"bastion"`（默认）、`"hop"` 或 `"direct"`；节点别名不能以 `-` 开头 |
@@ -126,7 +127,7 @@ codex mcp add remote-linux --url http://127.0.0.1:8765/mcp
 
 接入后先调用 `list_hosts` 核对跳板机状态、白名单、节点别名与读写权限。
 
-## 4. MCP 工具速查（共 9 个）
+## 4. MCP 工具速查（共 10 个）
 
 相对路径均以目标节点的 `default_cwd` 为基准，支持 `~` 与 `~/...`。输出统一按 30,000 字符截断。
 
@@ -139,7 +140,8 @@ codex mcp add remote-linux --url http://127.0.0.1:8765/mcp
 | `exec` | `full` | `host, command, cwd="", timeout=60`（1–86400 秒）；超时自动终止远端进程 |
 | `write_file` | `full` | `host, path, content`；原子写入，保留原权限并跟随软链接（兼容 BusyBox/Alpine） |
 | `edit_file` | `full` | `host, path, old_str, new_str, replace_all=false`；精确匹配替换（单文件编辑上限 32 MiB） |
-| `reload_config` | 无 | 热更新 `[host.*]`、`[hosts]` 与 `[skills]`；`[daemon]` / `[bastion]` 变更会提示需要重启 |
+| `authenticate_bastion` | 无（需开启远程认证模式） | `code, bastion=""`；仅在开启远程认证模式时可用，用用户实时提供的一次性动态码立即拨号认证跳板机（动态码不落盘、不写入审计日志） |
+| `reload_config` | 无 | 热更新 `[host.*]`、`[hosts]`、`[skills]` 与 `[daemon] remote_auth`；其它 `[daemon]` / `[bastion]` 变更会提示需要重启 |
 | `reset_connections` | 无 | 关闭全部缓存 SSH 连接并清除拒绝/冷却状态，下次调用按需重连 |
 
 ## 5. 常见故障排查

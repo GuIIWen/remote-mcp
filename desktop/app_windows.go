@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,9 +114,19 @@ type authentication struct {
 }
 
 // Run opens the Windows desktop application on its own locked UI thread.
-func Run(backend Backend) error {
+func Run(backend Backend) (runErr error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	defer func() {
+		if r := recover(); r != nil {
+			trace := string(debug.Stack())
+			if sink, ok := backend.(interface{ AppendLog(string) }); ok {
+				sink.AppendLog(time.Now().Format("15:04:05 ") + fmt.Sprintf("未捕获异常 (panic): %v\n%s", r, trace))
+			}
+			walk.MsgBox(nil, "Remote MCP 异常退出", fmt.Sprintf("程序遇到未捕获异常：%v\n\n详细堆栈已写入 app.log。", r), walk.MsgBoxOK|walk.MsgBoxIconError)
+			runErr = fmt.Errorf("desktop panic: %v", r)
+		}
+	}()
 
 	release, err := activateCommonControls()
 	if err != nil {

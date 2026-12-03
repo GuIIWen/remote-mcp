@@ -25,11 +25,12 @@ type configurationEditor struct {
 	hostPanel    *walk.Composite
 
 	// Daemon controls
-	daemonPort      *walk.LineEdit
-	daemonAuditLog  *walk.LineEdit
-	daemonTimeout   *walk.LineEdit
-	daemonHeartbeat *walk.LineEdit
-	daemonNoBastion *walk.Label
+	daemonPort       *walk.LineEdit
+	daemonAuditLog   *walk.LineEdit
+	daemonTimeout    *walk.LineEdit
+	daemonHeartbeat  *walk.LineEdit
+	daemonRemoteAuth *walk.CheckBox
+	daemonNoBastion  *walk.Label
 
 	// Hosts allowlist controls
 	hostsAllowedText *walk.TextEdit
@@ -233,6 +234,7 @@ func (e *configurationEditor) build() error {
 								e.pathRow("审计日志", "留空不记录；填路径则写 JSONL（不含密码）", &e.daemonAuditLog),
 								e.textRow("目标机建连超时(秒)", "默认 20", &e.daemonTimeout),
 								e.textRow("心跳间隔(秒)", "默认 60，0 关闭", &e.daemonHeartbeat),
+								CheckBox{AssignTo: &e.daemonRemoteAuth, Text: "远程认证模式（允许通过 MCP authenticate_bastion 提交一次性动态码）", OnCheckedChanged: e.markDirty},
 								Label{
 									AssignTo:  &e.daemonNoBastion,
 									Visible:   false,
@@ -345,7 +347,7 @@ func (e *configurationEditor) build() error {
 				Label{Text: "保存会重写 config.toml（注释不保留，旧版备份为 config.toml.bak）", TextColor: hintGray},
 				HSpacer{},
 				PushButton{Text: "保存并应用", OnClicked: e.save},
-				PushButton{Text: "关闭", OnClicked: e.window.Cancel},
+				PushButton{Text: "关闭", OnClicked: func() { e.window.Cancel() }},
 			}},
 		},
 	}).Create(e.app.window)
@@ -432,6 +434,7 @@ func (e *configurationEditor) showEntry(entry configEntry) {
 		_ = e.daemonAuditLog.SetText(configFieldValue(data["audit_log"]))
 		_ = e.daemonTimeout.SetText(configFieldValue(data["connect_timeout"]))
 		_ = e.daemonHeartbeat.SetText(configFieldValue(data["heartbeat_interval"]))
+		e.daemonRemoteAuth.SetChecked(e.draft.boolField(entry, "remote_auth", false))
 		e.daemonNoBastion.SetVisible(len(e.draft.bastionNames()) == 0)
 
 	case "hosts":
@@ -560,6 +563,11 @@ func (e *configurationEditor) commitActive() bool {
 	var err error
 	switch entry.section {
 	case "daemon":
+		if e.daemonRemoteAuth.Checked() {
+			data["remote_auth"] = true
+		} else {
+			delete(data, "remote_auth")
+		}
 		for _, item := range []struct {
 			field configField
 			val   string

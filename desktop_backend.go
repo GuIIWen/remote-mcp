@@ -428,8 +428,12 @@ func (b *desktopBackend) SaveConfig(text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	oldPort := 0
 	old, err := os.ReadFile(b.configFile)
 	if err == nil {
+		if prev, parseErr := parseConfig(b.configFile, old); parseErr == nil {
+			oldPort = prev.Daemon.Port
+		}
 		if err = atomicConfigWrite(b.configFile+".bak", old); err != nil {
 			return "", fmt.Errorf("备份配置失败: %w", err)
 		}
@@ -442,6 +446,9 @@ func (b *desktopBackend) SaveConfig(text string) (string, error) {
 	b.mu.Lock()
 	b.remoteAuth = parsed.Daemon.RemoteAuth
 	b.remoteAuthOverride = false
+	if b.listen != "" && oldPort > 0 && parsed.Daemon.Port != oldPort {
+		b.listen = fmt.Sprintf("127.0.0.1:%d", parsed.Daemon.Port)
+	}
 	b.mu.Unlock()
 	if service := b.current(); service != nil {
 		message, err := service.tools.reload()

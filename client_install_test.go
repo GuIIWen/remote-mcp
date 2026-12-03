@@ -229,4 +229,12 @@ func TestDesktopBackendSetPortUpdatesListenAndConfig(t *testing.T) {
 	if err != nil || parsed.Daemon.Port != 8799 {
 		t.Fatalf("config port after SetPort = %+v err=%v", parsed, err)
 	}
+
+	// SaveConfig changing [daemon].port should also sync listen override.
+	if _, err := b.SaveConfig("[daemon]\nport = 8801\n[hosts]\nallowed = []\n"); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+	if got := b.CurrentPort(); got != 8801 {
+		t.Fatalf("CurrentPort() after SaveConfig = %d, want 8801", got)
+	}
 }

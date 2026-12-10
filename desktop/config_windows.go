@@ -29,6 +29,7 @@ type configurationEditor struct {
 	daemonAuditLog   *walk.LineEdit
 	daemonTimeout    *walk.LineEdit
 	daemonHeartbeat  *walk.LineEdit
+	daemonGPUPoll    *walk.LineEdit
 	daemonRemoteAuth *walk.CheckBox
 	daemonNoBastion  *walk.Label
 
@@ -234,6 +235,7 @@ func (e *configurationEditor) build() error {
 								e.pathRow("审计日志", "留空不记录；填路径则写 JSONL（不含密码）", &e.daemonAuditLog),
 								e.textRow("目标机建连超时(秒)", "默认 20", &e.daemonTimeout),
 								e.textRow("心跳间隔(秒)", "默认 60，0 关闭", &e.daemonHeartbeat),
+								e.textRow("卡状态刷新间隔(秒)", "默认 300（5 分钟），0 关闭，保存后立即生效", &e.daemonGPUPoll),
 								CheckBox{AssignTo: &e.daemonRemoteAuth, Text: "远程认证模式（允许通过 MCP authenticate_bastion 提交一次性动态码）", OnCheckedChanged: e.markDirty},
 								Label{
 									AssignTo:  &e.daemonNoBastion,
@@ -434,6 +436,7 @@ func (e *configurationEditor) showEntry(entry configEntry) {
 		_ = e.daemonAuditLog.SetText(configFieldValue(data["audit_log"]))
 		_ = e.daemonTimeout.SetText(configFieldValue(data["connect_timeout"]))
 		_ = e.daemonHeartbeat.SetText(configFieldValue(data["heartbeat_interval"]))
+		_ = e.daemonGPUPoll.SetText(configFieldValue(data["gpu_poll_interval"]))
 		e.daemonRemoteAuth.SetChecked(e.draft.boolField(entry, "remote_auth", false))
 		e.daemonNoBastion.SetVisible(len(e.draft.bastionNames()) == 0)
 
@@ -576,6 +579,7 @@ func (e *configurationEditor) commitActive() bool {
 			{configField{"audit_log", "审计日志", "path"}, e.daemonAuditLog.Text()},
 			{configField{"connect_timeout", "目标机建连超时", "number"}, e.daemonTimeout.Text()},
 			{configField{"heartbeat_interval", "心跳间隔", "number"}, e.daemonHeartbeat.Text()},
+			{configField{"gpu_poll_interval", "卡状态刷新间隔", "number"}, e.daemonGPUPoll.Text()},
 		} {
 			if err = e.setParsedField(data, item.field, item.val); err != nil {
 				break

@@ -124,9 +124,14 @@ func startService(parent context.Context, configFile, listen string, timeout tim
 	ctx, cancel := context.WithCancel(parent)
 	pool := newPool(cfg, prompt, logf)
 	tools := &toolService{pool: pool, configFile: cfg.ConfigPath, timeout: timeout}
+	var warmUpDone chan struct{}
 	if !lazy {
 		tools.background = ctx
-		go pool.WarmUp(ctx)
+		warmUpDone = make(chan struct{})
+		go func() {
+			defer close(warmUpDone)
+			pool.WarmUp(ctx)
+		}()
 	}
 	catalog := skillsFor(cfg.ConfigPath, func() SkillsConfig { return pool.Snapshot().Skills })
 	svc := &runningService{tools: tools, catalog: catalog, url: "http://" + listener.Addr().String() + "/mcp", ctx: ctx, cancel: cancel, done: make(chan struct{})}
@@ -139,6 +144,7 @@ func startService(parent context.Context, configFile, listen string, timeout tim
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	go pool.Maintain(ctx)
+	go pool.MaintainGPU(ctx, warmUpDone)
 	go func() {
 		defer close(svc.done)
 		stopShutdown := context.AfterFunc(ctx, func() { _ = server.Close() })
@@ -170,7 +176,7 @@ func serviceHandler(svc *toolService, catalog *skillsCatalog, authority string) 
 	if catalog != nil {
 		options = &mcp.ServerOptions{Capabilities: skillsCapabilities()}
 	}
-	srv := mcp.NewServer(&mcp.Implementation{Name: "remote-linux", Version: "0.2.0"}, options)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "remote-linux", Version: "0.3.0"}, options)
 	svc.register(srv)
 	if catalog != nil {
 		catalog.Register(srv)

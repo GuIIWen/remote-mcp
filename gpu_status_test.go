@@ -1,0 +1,303 @@
+package main
+
+import (
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestParseGPUOutput(t *testing.T) {
+	t.Run("nvidia csv mixed", func(t *testing.T) {
+		out := "__NV__\n0, 46068\n4, 46068\n2048, 46068\n500, 8192\n100, 8192\n1024, 98288\n"
+		avail, tot, err := parseGPUOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		// 0/46068 free, 4/46068 free, 2048 busy, 500/8192 (>5%) busy, 100/8192 free, 1024/98288 (>=1024 MiB) busy
+		if avail != 3 || tot != 6 {
+			t.Fatalf("got %d/%d, want 3/6", avail, tot)
+		}
+	})
+
+	t.Run("hy-smi csv real nmz28", func(t *testing.T) {
+		out := `__HY_CSV__
+device,vram Total Memory (MiB),vram Total Used Memory (MiB)
+card0,98288,82976
+card1,98288,92810
+card2,98288,4
+card3,98288,4
+card4,98288,4
+card5,98288,4
+card6,98288,4
+card7,98288,4
+`
+		avail, tot, err := parseGPUOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if avail != 6 || tot != 8 {
+			t.Fatalf("got %d/%d, want 6/8", avail, tot)
+		}
+	})
+
+	t.Run("rocm-smi csv bytes unit", func(t *testing.T) {
+		out := `__HY_CSV__
+device,VRAM Total Memory (B),VRAM Total Used Memory (B)
+card0,34359738368,10485760
+card1,34359738368,17179869184
+`
+		avail, tot, err := parseGPUOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if avail != 1 || tot != 2 {
+			t.Fatalf("got %d/%d, want 1/2", avail, tot)
+		}
+	})
+
+	t.Run("hy-smi text fallback", func(t *testing.T) {
+		out := `__HY_CSV__
+__HY_TXT__
+HCU[0]		: vram Total Memory (MiB): 98288
+HCU[0]		: vram Total Used Memory (MiB): 82976
+HCU[1]		: vram Total Memory (MiB): 98288
+HCU[1]		: vram Total Used Memory (MiB): 4
+`
+		avail, tot, err := parseGPUOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if avail != 1 || tot != 2 {
+			t.Fatalf("got %d/%d, want 1/2", avail, tot)
+		}
+	})
+
+	t.Run("hy-smi percent fallback", func(t *testing.T) {
+		out := `__HY_CSV__
+__HY_TXT__
+__HY_PCT__
+HCU[0]		: HCU memory use (%): 84
+HCU[1]		: HCU memory use (%): 0
+HCU[2]		: HCU memory use (%): 3
+`
+		avail, tot, err := parseGPUOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if avail != 2 || tot != 3 {
+			t.Fatalf("got %d/%d, want 2/3", avail, tot)
+		}
+	})
+
+	t.Run("cpu only none", func(t *testing.T) {
+		avail, tot, err := parseGPUOutput("__NONE__\n", 0, "")
+		if err != nil || avail != 0 || tot != 0 {
+			t.Fatalf("got %d/%d, err=%v, want 0/0 nil", avail, tot, err)
+		}
+	})
+
+	t.Run("nvidia no devices", func(t *testing.T) {
+		avail, tot, err := parseGPUOutput("__NV__\nNo devices were found\n", 6, "")
+		if err != nil || avail != 0 || tot != 0 {
+			t.Fatalf("got %d/%d, err=%v, want 0/0 nil", avail, tot, err)
+		}
+	})
+}
+
+func TestPollGPUAutoConnectDirectReuseHostAndSkipOfflineBastion(t *testing.T) {
+	directGPU := startAdminSSH(t, "", func(cmd string) testExecution {
+		return testExecution{
+			known:  true,
+			stdout: "__NV__\n0, 46068\n4, 46068\n12000, 46068\n30000, 46068\n",
+		}
+	})
+
+	var nmz28Calls, nmz28CtrCalls, soloCtrCalls atomic.Int32
+	onlineJump := startAdminSSH(t, "", func(cmd string) testExecution {
+		if strings.Contains(cmd, "docker exec") && strings.Contains(cmd, "08bf") {
+			nmz28CtrCalls.Add(1)
+			return testExecution{known: true, stdout: "__NV__\n0, 10000\n"}
+		}
+		if strings.Contains(cmd, "docker exec") && strings.Contains(cmd, "solo-box") {
+			soloCtrCalls.Add(1)
+			return testExecution{known: true, stdout: "__NV__\n0, 46068\n20000, 46068\n"}
+		}
+		if strings.Contains(cmd, "'nmz28'") {
+			nmz28Calls.Add(1)
+			return testExecution{
+				known:  true,
+				stdout: "__HY_CSV__\ndevice,vram Total Memory (MiB),vram Total Used Memory (MiB)\ncard0,98288,80000\ncard1,98288,4\ncard2,98288,4\n",
+			}
+		}
+		return testExecution{known: true}
+	})
+
+	offlineJump := startAdminSSH(t, "", func(cmd string) testExecution {
+		return testExecution{known: true}
+	})
+
+	addrOf := func(l net.Listener) (string, uint16) {
+		h, p, err := net.SplitHostPort(l.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, _ := strconv.ParseUint(p, 10, 16)
+		return h, uint16(n)
+	}
+	dh, dp := addrOf(directGPU.listener)
+	oh, op := addrOf(onlineJump.listener)
+	fh, fp := addrOf(offlineJump.listener)
+
+	var promptCount atomic.Int32
+	prompt := func(context.Context, string, bool) (string, error) {
+		promptCount.Add(1)
+		return "", context.Canceled
+	}
+
+	cfg := &config{
+		Daemon: daemonConfig{Port: 8765, ConnectTimeout: 10, HeartbeatInterval: 60, GPUPollInterval: 300},
+		Bastions: map[string]bastionConfig{
+			"online":  {Host: oh, Port: op, User: "fixture", Auth: "key", Key: onlineJump.key, KnownHosts: onlineJump.trust},
+			"offline": {Host: fh, Port: fp, User: "fixture", Auth: "password", KnownHosts: offlineJump.trust},
+		},
+		Nodes: map[string]node{
+			"direct-gpu": {Via: "direct", Access: "full", Auth: "key", User: "fixture", Address: dh, Port: dp, Key: directGPU.key, KnownHosts: directGPU.trust},
+			"direct-pw":  {Via: "direct", Access: "full", Auth: "password", User: "fixture", Address: dh, Port: dp, KnownHosts: directGPU.trust},
+			"nmz28":      {Via: "hop", Bastion: "online", Access: "full", Node: "nmz28"},
+			"nmz28-ctr":  {Via: "hop", Bastion: "online", Access: "full", Node: "nmz28", Container: "08bf"},
+			"solo-ctr":   {Via: "hop", Bastion: "online", Access: "full", Node: "solo", Container: "solo-box"},
+			"off-node":   {Via: "hop", Bastion: "offline", Access: "full", Node: "off-node"},
+		},
+	}
+	cfg.Hosts.Allowed = []string{"*"}
+
+	pool := newPool(cfg, prompt)
+	defer pool.Reset()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	// Connect ONLY the "online" bastion beforehand; leave "direct-gpu" disconnected
+	// and "offline" bastion disconnected.
+	if _, _, err := pool.getBastion(ctx, "online"); err != nil {
+		t.Fatalf("getBastion(online) failed: %v", err)
+	}
+
+	summary, err := pool.PollGPU(ctx)
+	if err != nil {
+		t.Fatalf("PollGPU failed: %v", err)
+	}
+	if promptCount.Load() != 0 {
+		t.Fatalf("PollGPU triggered %d interactive prompts, want 0", promptCount.Load())
+	}
+	if nmz28Calls.Load() != 1 {
+		t.Fatalf("nmz28 probed %d times, want 1", nmz28Calls.Load())
+	}
+	if nmz28CtrCalls.Load() != 0 {
+		t.Fatalf("nmz28-ctr should reuse nmz28 without SSH probe, got %d calls", nmz28CtrCalls.Load())
+	}
+	if soloCtrCalls.Load() != 1 {
+		t.Fatalf("solo-ctr without host should probe inside container, got %d calls", soloCtrCalls.Load())
+	}
+	if summary.WithCards != 3 || summary.Skipped != 2 || summary.Failed != 0 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+
+	byAlias := map[string]NodeStatus{}
+	for _, row := range pool.Status() {
+		if row.Kind == "node" {
+			byAlias[row.Alias] = row
+		}
+	}
+
+	if g := byAlias["direct-gpu"].GPU; !g.Known || g.Available != 2 || g.Total != 4 {
+		t.Fatalf("direct-gpu GPU = %+v, want 2/4", g)
+	}
+	if byAlias["direct-gpu"].State != "connected" {
+		t.Fatalf("direct-gpu should auto-connect, state = %q", byAlias["direct-gpu"].State)
+	}
+	if g := byAlias["nmz28"].GPU; !g.Known || g.Available != 2 || g.Total != 3 || g.FromHost != "" {
+		t.Fatalf("nmz28 GPU = %+v, want 2/3", g)
+	}
+	if g := byAlias["nmz28-ctr"].GPU; !g.Known || g.Available != 2 || g.Total != 3 || g.FromHost != "nmz28" {
+		t.Fatalf("nmz28-ctr GPU = %+v, want inherited 2/3 from nmz28", g)
+	}
+	if g := byAlias["solo-ctr"].GPU; !g.Known || g.Available != 1 || g.Total != 2 || g.FromHost != "" {
+		t.Fatalf("solo-ctr GPU = %+v, want 1/2 from container", g)
+	}
+	if g := byAlias["off-node"].GPU; g.Known || g.Total != 0 {
+		t.Fatalf("off-node GPU should be empty, got %+v", g)
+	}
+	if g := byAlias["direct-pw"].GPU; g.Known || g.Total != 0 {
+		t.Fatalf("direct-pw GPU should be empty, got %+v", g)
+	}
+}
+
+func TestGPUPollIntervalConfigAndHotReload(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	raw := `[daemon]
+port = 8765
+
+[hosts]
+allowed = ["*"]
+
+[host.dev1]
+via = "direct"
+address = "127.0.0.1"
+user = "fixture"
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Daemon.GPUPollInterval != 300 {
+		t.Fatalf("default GPUPollInterval = %v, want 300", cfg.Daemon.GPUPollInterval)
+	}
+
+	b := newDesktopBackend(context.Background(), cfgPath, "", 60*time.Second, true, false)
+	if got := b.CurrentGPUPollInterval(); got != 300 {
+		t.Fatalf("CurrentGPUPollInterval = %d, want 300", got)
+	}
+	msg, err := b.SetGPUPollInterval(120)
+	if err != nil || !strings.Contains(msg, "2 分钟") {
+		t.Fatalf("SetGPUPollInterval(120) = %q, %v", msg, err)
+	}
+	if got := b.CurrentGPUPollInterval(); got != 120 {
+		t.Fatalf("CurrentGPUPollInterval after update = %d, want 120", got)
+	}
+
+	// Verify Pool.Apply hot-reloads gpu_poll_interval without flagging daemon restart.
+	pool := newPool(cfg, nil)
+	updatedCfg, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := pool.Apply(updatedCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(res.Restart, "daemon") {
+		t.Fatalf("changing gpu_poll_interval should not require daemon restart: %+v", res.Restart)
+	}
+	if got := pool.GPUPollInterval(); got != 120 {
+		t.Fatalf("pool.GPUPollInterval() after Apply = %v, want 120", got)
+	}
+
+	if msg, err := b.SetGPUPollInterval(0); err != nil || !strings.Contains(msg, "关闭") {
+		t.Fatalf("SetGPUPollInterval(0) = %q, %v", msg, err)
+	}
+	if got := b.CurrentGPUPollInterval(); got != 0 {
+		t.Fatalf("CurrentGPUPollInterval after disable = %d, want 0", got)
+	}
+}

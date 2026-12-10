@@ -23,6 +23,16 @@ import (
 var errHostKey = errors.New("SSH host key is not trusted")
 
 type oneTimeOTPKey struct{}
+type noPromptContextKey struct{}
+
+func withNoPrompt(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noPromptContextKey{}, true)
+}
+
+func isNoPrompt(ctx context.Context) bool {
+	v, _ := ctx.Value(noPromptContextKey{}).(bool)
+	return v
+}
 
 type oneTimeOTP struct {
 	mu   sync.Mutex
@@ -92,6 +102,9 @@ func (p *Pool) clearAuth(key string, clearPassword bool) {
 }
 
 func (p *Pool) ask(ctx context.Context, key, label, question string, echo bool) (string, error) {
+	if isNoPrompt(ctx) {
+		return "", errors.New("background probe skipped interactive authentication")
+	}
 	if p.prompt == nil {
 		return "", errors.New("interactive SSH password or verification code required")
 	}

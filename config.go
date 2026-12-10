@@ -39,6 +39,7 @@ type daemonConfig struct {
 	AuditLog          string  `toml:"audit_log"`
 	ConnectTimeout    float64 `toml:"connect_timeout"`
 	HeartbeatInterval float64 `toml:"heartbeat_interval"`
+	GPUPollInterval   float64 `toml:"gpu_poll_interval"`
 	RemoteAuth        bool    `toml:"remote_auth"`
 }
 
@@ -113,7 +114,7 @@ func loadConfig(filename string) (*config, error) {
 func parseConfig(filename string, raw []byte) (*config, error) {
 	raw = bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	cfg := &config{ConfigPath: filename}
-	cfg.Daemon = daemonConfig{Port: 8765, ConnectTimeout: 20, HeartbeatInterval: 60}
+	cfg.Daemon = daemonConfig{Port: 8765, ConnectTimeout: 20, HeartbeatInterval: 60, GPUPollInterval: defaultGPUPollInterval}
 	cfg.Skills.TTLMS = 300000
 	if err := toml.Unmarshal(raw, cfg); err != nil {
 		return nil, fmt.Errorf("invalid TOML configuration: %s", formatTOMLError(err))
@@ -164,6 +165,9 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 	}
 	if cfg.Daemon.HeartbeatInterval < 0 {
 		return nil, fmt.Errorf("invalid daemon.heartbeat_interval %v: must not be negative", cfg.Daemon.HeartbeatInterval)
+	}
+	if cfg.Daemon.GPUPollInterval < 0 {
+		return nil, fmt.Errorf("invalid daemon.gpu_poll_interval %v: must not be negative", cfg.Daemon.GPUPollInterval)
 	}
 	var pathErr error
 	cfg.Daemon.AuditLog, pathErr = credentialPath(dir, cfg.Daemon.AuditLog)

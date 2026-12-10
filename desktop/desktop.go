@@ -13,15 +13,21 @@ type PromptFunc func(context.Context, string, bool) (string, error)
 var ErrPromptCanceled = errors.New("authentication prompt canceled")
 
 type Node struct {
-	Alias       string
-	Route       string
-	Bastion     string
-	Connection  string
-	Access      string
-	Detail      string
-	ConnectedAt time.Time
-	ProbeAt     time.Time
-	ProbeTook   time.Duration
+	Alias        string
+	Route        string
+	Bastion      string
+	Connection   string
+	Access       string
+	Detail       string
+	ConnectedAt  time.Time
+	ProbeAt      time.Time
+	ProbeTook    time.Duration
+	GPUKnown     bool
+	GPUAvailable int
+	GPUTotal     int
+	GPUUpdatedAt time.Time
+	GPUError     string
+	GPUFromHost  string
 }
 
 type Bastion struct {
@@ -42,12 +48,13 @@ type Activity struct {
 
 type Status struct {
 	// State is stopped, starting, running, or stopping.
-	State      string
-	URL        string
-	RemoteAuth bool
-	Nodes      []Node
-	Bastions   []Bastion
-	Activity   []Activity
+	State          string
+	URL            string
+	RemoteAuth     bool
+	GPUPollSeconds int
+	Nodes          []Node
+	Bastions       []Bastion
+	Activity       []Activity
 }
 
 type Skill struct {
@@ -71,6 +78,9 @@ type Backend interface {
 	SetRemoteAuth(bool) error
 	CurrentPort() int
 	SetPort(int) (string, error)
+	CurrentGPUPollInterval() int
+	SetGPUPollInterval(int) (string, error)
+	RefreshGPU(context.Context) (string, error)
 	InstallClient(target string) (string, error)
 	TestNode(context.Context, string) (string, error)
 	TestAll(context.Context) (string, error)

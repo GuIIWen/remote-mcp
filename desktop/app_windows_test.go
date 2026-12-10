@@ -119,3 +119,53 @@ func TestEmbeddedAppIconLoadsCleanly(t *testing.T) {
 	}
 	defer icon.Dispose()
 }
+
+func TestGPUDisplayAndIntervalHelpers(t *testing.T) {
+	if got := gpuText(Node{Connection: "connected", Access: "full", GPUKnown: true, GPUAvailable: 6, GPUTotal: 8}); got != "6/8" {
+		t.Fatalf("gpuText active = %q, want 6/8", got)
+	}
+	if got := gpuText(Node{Connection: "offline", Access: "full", GPUKnown: true, GPUAvailable: 6, GPUTotal: 8}); got != "—" {
+		t.Fatalf("gpuText offline = %q, want —", got)
+	}
+	if got := gpuText(Node{Connection: "connected", Access: "denied", GPUKnown: true, GPUAvailable: 6, GPUTotal: 8}); got != "—" {
+		t.Fatalf("gpuText denied = %q, want —", got)
+	}
+	if got := gpuText(Node{Connection: "connected", Access: "full", GPUKnown: true, GPUAvailable: 0, GPUTotal: 0}); got != "—" {
+		t.Fatalf("gpuText cpu-only = %q, want —", got)
+	}
+
+	if got := formatGPUIntervalButton(300); got != "每 5 分钟" {
+		t.Fatalf("formatGPUIntervalButton(300) = %q", got)
+	}
+	if got := formatGPUIntervalButton(0); got != "刷新: 关" {
+		t.Fatalf("formatGPUIntervalButton(0) = %q", got)
+	}
+	if got := formatGPUIntervalButton(30); got != "每 30 秒" {
+		t.Fatalf("formatGPUIntervalButton(30) = %q", got)
+	}
+	if got := formatGPUIntervalInput(300); got != "5" {
+		t.Fatalf("formatGPUIntervalInput(300) = %q", got)
+	}
+	if got := formatGPUIntervalInput(30); got != "0.5" {
+		t.Fatalf("formatGPUIntervalInput(30) = %q", got)
+	}
+
+	if sec, err := parseGPUIntervalMinutes("5"); err != nil || sec != 300 {
+		t.Fatalf("parseGPUIntervalMinutes(5) = %d, %v", sec, err)
+	}
+	if sec, err := parseGPUIntervalMinutes("0.5"); err != nil || sec != 30 {
+		t.Fatalf("parseGPUIntervalMinutes(0.5) = %d, %v", sec, err)
+	}
+	if sec, err := parseGPUIntervalMinutes("0"); err != nil || sec != 0 {
+		t.Fatalf("parseGPUIntervalMinutes(0) = %d, %v", sec, err)
+	}
+	if _, err := parseGPUIntervalMinutes("0.05"); err == nil {
+		t.Fatal("expected <10s interval to be rejected")
+	}
+	if _, err := parseGPUIntervalMinutes("-1"); err == nil {
+		t.Fatal("expected negative interval to be rejected")
+	}
+	if _, err := parseGPUIntervalMinutes("2000"); err == nil {
+		t.Fatal("expected >24h interval to be rejected")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"reflect"
 	"runtime"
@@ -68,19 +69,23 @@ type application struct {
 	nodePanel    *walk.Composite
 	nodeTable    *walk.TableView
 	activity     *walk.TableView
-	testNode     *walk.PushButton
-	testAll      *walk.PushButton
-	inspect      *walk.PushButton
-	reconnect    *walk.PushButton
-	deleteNode   *walk.PushButton
-	startAction      *walk.Action
-	stopAction       *walk.Action
-	relaunchAction   *walk.Action
-	reconnectAll     *walk.Action
-	remoteAuthAction *walk.Action
-	check              *walk.Action
-	copyURL            *walk.Action
-	changePortAction   *walk.Action
+	testNode          *walk.PushButton
+	testAll           *walk.PushButton
+	inspect           *walk.PushButton
+	reconnect         *walk.PushButton
+	deleteNode        *walk.PushButton
+	refreshGPUButton  *walk.PushButton
+	gpuIntervalButton *walk.PushButton
+	startAction       *walk.Action
+	stopAction        *walk.Action
+	relaunchAction    *walk.Action
+	reconnectAll      *walk.Action
+	remoteAuthAction  *walk.Action
+	check             *walk.Action
+	copyURL           *walk.Action
+	changePortAction  *walk.Action
+	refreshGPUAction  *walk.Action
+	gpuIntervalAction *walk.Action
 	installClaude      *walk.Action
 	installCodex       *walk.Action
 	installAntigravity *walk.Action
@@ -90,6 +95,7 @@ type application struct {
 	data              Status
 	uiTransition      string
 	nodeBusy          bool
+	gpuRefreshing     bool
 	checking          bool
 	allowClose        bool
 	minimizeAgain     bool
@@ -172,8 +178,8 @@ func (a *application) create() error {
 	return (MainWindow{
 		AssignTo: &a.window,
 		Title:    "Remote MCP",
-		Size:     Size{Width: 990, Height: 650},
-		MinSize:  Size{Width: 820, Height: 510},
+		Size:     Size{Width: 1060, Height: 650},
+		MinSize:  Size{Width: 880, Height: 510},
 		Layout:   VBox{},
 		MenuItems: []MenuItem{
 			Menu{Text: "服务", Items: []MenuItem{
@@ -198,6 +204,9 @@ func (a *application) create() error {
 				Action{AssignTo: &a.check, Text: "检查 MCP 接入", OnTriggered: a.checkMCP},
 				Action{AssignTo: &a.copyURL, Text: "复制 MCP 地址", OnTriggered: func() { a.copy(a.data.URL) }},
 				Action{AssignTo: &a.changePortAction, Text: "修改监听端口…", OnTriggered: a.changePort},
+				Separator{},
+				Action{AssignTo: &a.refreshGPUAction, Text: "立即刷新卡状态", OnTriggered: a.refreshGPU},
+				Action{AssignTo: &a.gpuIntervalAction, Text: "卡状态刷新间隔…", OnTriggered: a.changeGPUInterval},
 				Separator{},
 				Action{AssignTo: &a.installClaude, Text: "安装到 Claude Code", OnTriggered: func() { a.installClient("claude", "Claude Code") }},
 				Action{AssignTo: &a.installCodex, Text: "安装到 Codex", OnTriggered: func() { a.installClient("codex", "Codex") }},
@@ -252,10 +261,15 @@ func (a *application) create() error {
 					}},
 					TextEdit{AssignTo: &a.logView, ReadOnly: true, VScroll: true, MinSize: Size{Height: 145}},
 				}},
-				Composite{AssignTo: &a.nodePanel, Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 392}, Children: []Widget{
-					Label{Text: "节点与跳板机状态"},
+				Composite{AssignTo: &a.nodePanel, Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 460}, Children: []Widget{
+					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+						Label{Text: "节点与跳板机状态"},
+						HSpacer{},
+						PushButton{AssignTo: &a.refreshGPUButton, Text: "刷新卡状态", OnClicked: a.refreshGPU},
+						PushButton{AssignTo: &a.gpuIntervalButton, Text: "每 5 分钟", ToolTipText: "点击自定义卡状态自动刷新间隔", OnClicked: a.changeGPUInterval},
+					}},
 					TableView{AssignTo: &a.nodeTable, Model: &a.nodeRows, MinSize: Size{Height: 125}, LastColumnStretched: true, Columns: []TableViewColumn{
-						{Title: "节点 / 跳板机", Width: 124}, {Title: "路由", Width: 70}, {Title: "连接状态", Width: 108, StyleCell: a.styleConnection}, {Title: "AI 权限", Width: 72},
+						{Title: "节点 / 跳板机", Width: 120}, {Title: "路由", Width: 64}, {Title: "连接状态", Width: 96, StyleCell: a.styleConnection}, {Title: "卡状态", Width: 68, StyleCell: a.styleGPU}, {Title: "AI 权限", Width: 68},
 					}, OnCurrentIndexChanged: a.updateActions},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 						PushButton{AssignTo: &a.testAll, Text: "测试全部", OnClicked: func() { a.operate("测试全部", a.backend.TestAll) }},
@@ -541,19 +555,19 @@ func (a *application) render(next Status) {
 		if bastion.Connected {
 			status = "已连接"
 		}
-		nodes = append(nodes, []string{"跳板机 " + bastion.Name, "跳板机", status, "—"})
+		nodes = append(nodes, []string{"跳板机 " + bastion.Name, "跳板机", status, "—", "—"})
 	}
 	for _, node := range next.Nodes {
 		route := map[string]string{"direct": "直连", "bastion": "隧道", "hop": "经跳板"}[node.Route]
 		access := map[string]string{"full": "读写", "read_only": "只读", "denied": "已拒绝"}[node.Access]
-		nodes = append(nodes, []string{node.Alias, route, connectionText(node), access})
+		nodes = append(nodes, []string{node.Alias, route, connectionText(node), gpuText(node), access})
 	}
 	if len(nodes) == 0 {
 		placeholder := "启动服务后显示节点"
 		if next.State == "running" {
 			placeholder = "暂无配置节点"
 		}
-		nodes = append(nodes, []string{placeholder, "", "", ""})
+		nodes = append(nodes, []string{placeholder, "", "", "", ""})
 	}
 	a.nodeRows.set(nodes)
 	if selected != "" {
@@ -608,6 +622,78 @@ func (a *application) styleConnection(style *walk.CellStyle) {
 	case "连接失败", "跳板机离线", "未登录":
 		style.TextColor = walk.RGB(173, 41, 47)
 	}
+}
+
+func gpuText(node Node) string {
+	if node.Access == "denied" || node.Connection == "offline" {
+		return "—"
+	}
+	if node.GPUKnown && node.GPUTotal > 0 {
+		return fmt.Sprintf("%d/%d", node.GPUAvailable, node.GPUTotal)
+	}
+	return "—"
+}
+
+func (a *application) styleGPU(style *walk.CellStyle) {
+	row := style.Row()
+	if row < 0 || row >= len(a.nodeRows.items) || len(a.nodeRows.items[row]) <= 3 {
+		return
+	}
+	text := a.nodeRows.items[row][3]
+	if strings.Contains(text, "/") {
+		if strings.HasPrefix(text, "0/") {
+			style.TextColor = walk.RGB(173, 41, 47)
+		} else {
+			style.TextColor = walk.RGB(22, 114, 53)
+		}
+		return
+	}
+	style.TextColor = walk.RGB(108, 117, 125)
+}
+
+func formatGPUIntervalButton(seconds int) string {
+	if seconds <= 0 {
+		return "刷新: 关"
+	}
+	if seconds%60 == 0 {
+		return fmt.Sprintf("每 %d 分钟", seconds/60)
+	}
+	if seconds < 60 {
+		return fmt.Sprintf("每 %d 秒", seconds)
+	}
+	return fmt.Sprintf("每 %dm%ds", seconds/60, seconds%60)
+}
+
+func formatGPUIntervalInput(seconds int) string {
+	if seconds <= 0 {
+		return "0"
+	}
+	if seconds%60 == 0 {
+		return strconv.Itoa(seconds / 60)
+	}
+	return strconv.FormatFloat(float64(seconds)/60.0, 'f', -1, 64)
+}
+
+func parseGPUIntervalMinutes(input string) (int, error) {
+	text := strings.TrimSpace(input)
+	if text == "" {
+		return 0, errors.New("请输入有效的分钟数（例如 5，填 0 关闭自动刷新）")
+	}
+	mins, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(mins) || math.IsInf(mins, 0) || mins < 0 {
+		return 0, errors.New("请输入不小于 0 的数字（单位：分钟）")
+	}
+	if mins == 0 {
+		return 0, nil
+	}
+	seconds := int(math.Round(mins * 60))
+	if seconds < 10 {
+		return 0, errors.New("开启自动刷新时间隔不能小于 10 秒（约 0.2 分钟）")
+	}
+	if seconds > 86400 {
+		return 0, errors.New("自动刷新间隔不能超过 1440 分钟（24 小时）")
+	}
+	return seconds, nil
 }
 
 func (a *application) tick() {
@@ -751,6 +837,8 @@ func (a *application) updateActions() {
 		{a.relaunchAction, a.uiTransition == ""},
 		{a.reconnectAll, running && !a.nodeBusy}, {a.check, running && !a.checking},
 		{a.copyURL, running}, {a.changePortAction, a.uiTransition == ""},
+		{a.refreshGPUAction, running && len(a.data.Nodes) > 0 && !a.gpuRefreshing},
+		{a.gpuIntervalAction, a.uiTransition == ""},
 		{a.installClaude, a.uiTransition == ""}, {a.installCodex, a.uiTransition == ""},
 		{a.installAntigravity, a.uiTransition == ""}, {a.installAll, a.uiTransition == ""},
 		{a.trayStop, running},
@@ -770,6 +858,16 @@ func (a *application) updateActions() {
 			a.deleteNode.SetEnabled(nodeSelected)
 		}
 		a.inspect.SetEnabled(a.activity.CurrentIndex() >= 0)
+	}
+	if a.refreshGPUButton != nil {
+		a.refreshGPUButton.SetEnabled(running && len(a.data.Nodes) > 0 && !a.gpuRefreshing)
+	}
+	if a.gpuIntervalButton != nil {
+		a.gpuIntervalButton.SetEnabled(a.uiTransition == "")
+		label := formatGPUIntervalButton(a.data.GPUPollSeconds)
+		if a.gpuIntervalButton.Text() != label {
+			_ = a.gpuIntervalButton.SetText(label)
+		}
 	}
 	if a.actionDetail != nil {
 		a.updateNodeDetail()
@@ -884,6 +982,23 @@ func (a *application) updateNodeDetail() {
 		}
 		if !n.ProbeAt.IsZero() && (n.Connection == "connected" || n.Connection == "via-bastion") {
 			detail += fmt.Sprintf("\r\n上次通过 %s · %.1fs", n.ProbeAt.Format("15:04:05"), n.ProbeTook.Seconds())
+		}
+		if n.Access != "denied" && n.Connection != "offline" {
+			if n.GPUKnown && n.GPUTotal > 0 {
+				line := fmt.Sprintf("\r\n卡状态 %d/%d 可用 · 更新 %s", n.GPUAvailable, n.GPUTotal, n.GPUUpdatedAt.Format("15:04:05"))
+				if n.GPUFromHost != "" {
+					line += "（复用 " + n.GPUFromHost + "）"
+				}
+				detail += line
+			} else if n.GPUKnown && n.GPUTotal == 0 && !n.GPUUpdatedAt.IsZero() {
+				line := fmt.Sprintf("\r\n无加速卡 · 更新 %s", n.GPUUpdatedAt.Format("15:04:05"))
+				if n.GPUFromHost != "" {
+					line += "（复用 " + n.GPUFromHost + "）"
+				}
+				detail += line
+			} else if n.GPUError != "" {
+				detail += "\r\n卡状态获取失败: " + n.GPUError
+			}
 		}
 	}
 	if a.pinnedDetail != "" && selectedAlias == a.pinnedAlias {
@@ -1244,6 +1359,73 @@ func (a *application) changePort() {
 	if answer == walk.DlgCmdYes {
 		a.relaunchApp()
 	}
+}
+
+func (a *application) refreshGPU() {
+	if a.gpuRefreshing || a.state() != "running" {
+		return
+	}
+	a.gpuRefreshing = true
+	_ = a.actionResult.SetText("刷新卡状态…")
+	a.updateActions()
+	go func() {
+		message, err := a.backend.RefreshGPU(a.ctx)
+		a.dispatch(func() {
+			a.gpuRefreshing = false
+			a.refresh()
+			if err != nil {
+				message = err.Error()
+			}
+			text := "刷新卡状态: " + message
+			a.log(text)
+			summary, _, _ := strings.Cut(text, "\n")
+			_ = a.actionResult.SetText(summary)
+		})
+	}()
+}
+
+func (a *application) changeGPUInterval() {
+	current := a.backend.CurrentGPUPollInterval()
+	var dlg *walk.Dialog
+	var input *walk.LineEdit
+	var accept, cancel *walk.PushButton
+	var submitted string
+	code, err := Dialog{
+		AssignTo:      &dlg,
+		Title:         "卡状态刷新间隔",
+		DefaultButton: &accept,
+		CancelButton:  &cancel,
+		MinSize:       Size{Width: 370, Height: 160},
+		Layout:        VBox{},
+		Children: []Widget{
+			Label{Text: fmt.Sprintf("当前设置：%s（默认 5 分钟，填 0 关闭自动刷新，立即生效）", formatGPUIntervalButton(current))},
+			LineEdit{AssignTo: &input, Text: formatGPUIntervalInput(current), CueBanner: "分钟数（例如 5，填 0 关闭）"},
+			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+				HSpacer{},
+				PushButton{AssignTo: &accept, Text: "保存", OnClicked: func() {
+					submitted = strings.TrimSpace(input.Text())
+					dlg.Accept()
+				}},
+				PushButton{AssignTo: &cancel, Text: "取消", OnClicked: func() { dlg.Cancel() }},
+			}},
+		},
+	}.Run(a.window)
+	if err != nil || code != walk.DlgCmdOK {
+		return
+	}
+	seconds, err := parseGPUIntervalMinutes(submitted)
+	if err != nil {
+		a.report("卡状态刷新间隔", err)
+		return
+	}
+	msg, err := a.backend.SetGPUPollInterval(seconds)
+	if err != nil {
+		a.report("卡状态刷新间隔", err)
+		return
+	}
+	a.log(msg)
+	_ = a.actionResult.SetText(msg)
+	a.refresh()
 }
 
 func (a *application) installClient(target, label string) {

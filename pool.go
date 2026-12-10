@@ -46,6 +46,7 @@ type NodeStatus struct {
 	Alias, Kind, Via, Bastion, Access, State, LastError, Detail string
 	Probe                                                       probeSuccess
 	ConnectedAt                                                 time.Time
+	GPU                                                         GPUStatus
 }
 
 type probeSuccess struct {
@@ -89,6 +90,9 @@ type Pool struct {
 	epoch            uint64
 	errors           map[string]string
 	probes           map[string]probeSuccess
+	gpuStatus        map[string]GPUStatus
+	gpuIntervalWake  chan struct{}
+	gpuPolling       atomic.Bool
 	bastionErrors    map[string]string
 	passwords        map[string]string
 	refusals         map[string]error
@@ -112,6 +116,7 @@ func newPool(cfg *config, prompt PromptFunc, logf ...func(string)) *Pool {
 		cfg: copyConfig(cfg), prompt: prompt, log: sink,
 		nodes: make(map[string]*poolSlot), bastions: make(map[string]*poolSlot),
 		revisions: make(map[string]uint64), errors: make(map[string]string), probes: make(map[string]probeSuccess),
+		gpuStatus: make(map[string]GPUStatus), gpuIntervalWake: make(chan struct{}, 1),
 		bastionErrors: make(map[string]string), passwords: make(map[string]string),
 		refusals: make(map[string]error), authFailures: make(map[string]int), cooldown: make(map[string]time.Time),
 		promptSlot:       make(chan struct{}, 1),
@@ -208,11 +213,15 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 	var result ReloadResult
 	oldDaemon, nextDaemon := old.Daemon, merged.Daemon
 	oldDaemon.RemoteAuth, nextDaemon.RemoteAuth = false, false
+	oldDaemon.GPUPollInterval, nextDaemon.GPUPollInterval = 0, 0
+	gpuIntervalChanged := old.Daemon.GPUPollInterval != merged.Daemon.GPUPollInterval
 	if oldDaemon != nextDaemon {
 		result.Restart = append(result.Restart, "daemon")
 		remoteAuth := merged.Daemon.RemoteAuth
+		gpuPollInterval := merged.Daemon.GPUPollInterval
 		merged.Daemon = old.Daemon
 		merged.Daemon.RemoteAuth = remoteAuth
+		merged.Daemon.GPUPollInterval = gpuPollInterval
 	}
 	p.remoteAuth.Store(merged.Daemon.RemoteAuth)
 	if !maps.Equal(old.Bastions, merged.Bastions) {
@@ -231,6 +240,7 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 			p.revisions[host]++
 			delete(p.errors, host)
 			delete(p.probes, host)
+			delete(p.gpuStatus, host)
 			delete(p.refusals, nodeAuthKey(host))
 			delete(p.authFailures, nodeAuthKey(host))
 		}
@@ -270,6 +280,9 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 	}
 	p.cfg = merged
 	p.mu.Unlock()
+	if gpuIntervalChanged {
+		p.notifyGPUPollInterval()
+	}
 	for _, link := range retire {
 		link.close()
 	}
@@ -692,6 +705,7 @@ func (p *Pool) Reset() {
 	clear(p.bastions)
 	clear(p.errors)
 	clear(p.probes)
+	clear(p.gpuStatus)
 	clear(p.bastionErrors)
 	clear(p.refusals)
 	clear(p.authFailures)
@@ -727,6 +741,7 @@ func (p *Pool) Status() []NodeStatus {
 		n := p.cfg.Nodes[host]
 		row := NodeStatus{Alias: host, Kind: "node", Via: n.Via, Access: n.Access, State: "idle", LastError: p.errors[host]}
 		row.Probe = p.probes[host]
+		row.GPU = p.gpuStatus[host]
 		if n.Via != "direct" {
 			row.Bastion, _ = p.cfg.routeBastion(n)
 		}

@@ -107,6 +107,34 @@ func updateConfigPort(configFile string, port int) error {
 	return nil
 }
 
+func updateConfigGPUPollInterval(configFile string, seconds int) error {
+	if seconds < 0 || seconds > 86400 {
+		return fmt.Errorf("卡状态刷新间隔必须在 0 到 86400 秒之间，当前为 %d", seconds)
+	}
+	raw, err := os.ReadFile(configFile)
+	if err != nil {
+		return fmt.Errorf("读取配置文件失败: %w", err)
+	}
+	updated := updateTOMLSectionKey(string(raw), "[daemon]", "gpu_poll_interval", strconv.Itoa(seconds))
+	if _, err := parseConfig(configFile, []byte(updated)); err != nil {
+		return fmt.Errorf("更新后的配置校验失败: %w", err)
+	}
+	if err := atomicConfigWrite(configFile+".bak", raw); err != nil {
+		return fmt.Errorf("备份配置文件失败: %w", err)
+	}
+	if err := atomicConfigWrite(configFile, []byte(updated)); err != nil {
+		return fmt.Errorf("写入配置文件失败: %w", err)
+	}
+	return nil
+}
+
+func resolveConfiguredGPUPollInterval(configFile string) int {
+	if cfg, err := loadConfig(configFile); err == nil && cfg.Daemon.GPUPollInterval >= 0 {
+		return int(cfg.Daemon.GPUPollInterval + 0.5)
+	}
+	return int(defaultGPUPollInterval)
+}
+
 func resolveConfiguredPort(configFile, listen string) int {
 	if listen != "" {
 		if _, p, err := net.SplitHostPort(listen); err == nil {

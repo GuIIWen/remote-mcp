@@ -162,6 +162,67 @@ func (b *desktopBackend) SetPort(port int) (string, error) {
 	return fmt.Sprintf("已将监听端口修改为 %d（重启应用后生效）", port), nil
 }
 
+func (b *desktopBackend) CurrentGPUPollInterval() int {
+	if service := b.current(); service != nil {
+		return int(service.tools.pool.GPUPollInterval() + 0.5)
+	}
+	return resolveConfiguredGPUPollInterval(b.configFile)
+}
+
+func (b *desktopBackend) SetGPUPollInterval(seconds int) (string, error) {
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
+	if err := updateConfigGPUPollInterval(b.configFile, seconds); err != nil {
+		return "", err
+	}
+	if service := b.current(); service != nil {
+		service.tools.pool.SetGPUPollInterval(float64(seconds))
+	}
+	if seconds == 0 {
+		return "已关闭卡状态自动刷新（立即生效）", nil
+	}
+	return fmt.Sprintf("已将卡状态自动刷新间隔设为 %s（立即生效）", formatGPUPollInterval(seconds)), nil
+}
+
+func formatGPUPollInterval(seconds int) string {
+	if seconds <= 0 {
+		return "已关闭"
+	}
+	if seconds%60 == 0 {
+		return fmt.Sprintf("%d 分钟", seconds/60)
+	}
+	if seconds < 60 {
+		return fmt.Sprintf("%d 秒", seconds)
+	}
+	return fmt.Sprintf("%d 分 %d 秒", seconds/60, seconds%60)
+}
+
+func (b *desktopBackend) RefreshGPU(ctx context.Context) (string, error) {
+	service := b.current()
+	if service == nil {
+		return "", errors.New("请先启动 MCP 服务")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(service.ctx, cancel)
+	defer stop()
+	summary, err := service.tools.pool.PollGPU(ctx)
+	if err != nil {
+		return "", err
+	}
+	parts := []string{fmt.Sprintf("有卡节点 %d（共 %d/%d 可用）", summary.WithCards, summary.TotalAvail, summary.TotalCards)}
+	if summary.NoCards > 0 {
+		parts = append(parts, fmt.Sprintf("无卡 %d", summary.NoCards))
+	}
+	if summary.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("失败 %d", summary.Failed))
+	}
+	if summary.Skipped > 0 {
+		parts = append(parts, fmt.Sprintf("跳过 %d", summary.Skipped))
+	}
+	return strings.Join(parts, " · "), nil
+}
+
 func (b *desktopBackend) InstallClient(target string) (string, error) {
 	url := ""
 	if service := b.current(); service != nil && service.url != "" {
@@ -210,7 +271,11 @@ func (b *desktopBackend) Status() desktop.Status {
 	b.mu.Lock()
 	remoteAuth := b.remoteAuth
 	b.mu.Unlock()
-	status := desktop.Status{State: "stopped", RemoteAuth: remoteAuth}
+	status := desktop.Status{
+		State:          "stopped",
+		RemoteAuth:     remoteAuth,
+		GPUPollSeconds: resolveConfiguredGPUPollInterval(b.configFile),
+	}
 	service := b.current()
 	if service == nil {
 		return status
@@ -218,6 +283,7 @@ func (b *desktopBackend) Status() desktop.Status {
 	status.State = "running"
 	status.URL = service.url
 	status.RemoteAuth = service.tools.pool.RemoteAuth()
+	status.GPUPollSeconds = int(service.tools.pool.GPUPollInterval() + 0.5)
 	for _, row := range service.tools.pool.Status() {
 		if row.Kind == "bastion" {
 			status.Bastions = append(status.Bastions, desktop.Bastion{
@@ -227,6 +293,8 @@ func (b *desktopBackend) Status() desktop.Status {
 			status.Nodes = append(status.Nodes, desktop.Node{
 				Alias: row.Alias, Route: row.Via, Bastion: row.Bastion, Connection: row.State,
 				Access: row.Access, Detail: row.Detail, ConnectedAt: row.ConnectedAt, ProbeAt: row.Probe.at, ProbeTook: row.Probe.elapsed,
+				GPUKnown: row.GPU.Known, GPUAvailable: row.GPU.Available, GPUTotal: row.GPU.Total,
+				GPUUpdatedAt: row.GPU.UpdatedAt, GPUError: row.GPU.Error, GPUFromHost: row.GPU.FromHost,
 			})
 		}
 	}
@@ -342,7 +410,13 @@ func (b *desktopBackend) ReconnectBastion(ctx context.Context, name string) (str
 	if service == nil {
 		return "", errors.New("请先启动 MCP 服务")
 	}
-	return service.tools.pool.ReconnectBastion(ctx, name)
+	msg, err := service.tools.pool.ReconnectBastion(ctx, name)
+	if err == nil && service.tools.pool.GPUPollInterval() > 0 {
+		go func() {
+			_, _ = service.tools.pool.PollGPU(service.ctx)
+		}()
+	}
+	return msg, err
 }
 
 func (b *desktopBackend) ReconnectAll(ctx context.Context) (string, error) {

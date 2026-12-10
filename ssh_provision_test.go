@@ -5,15 +5,19 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1398,4 +1402,363 @@ func TestBastionReplaceKnownHostPreservesSiblingsAndRefusesWildcards(t *testing.
 	if writesAfter2 != writesAfter1 || afterCase2 != wildInitial {
 		t.Fatalf("bastion known_hosts was modified despite wildcard refusal: writes=%d content=%q", writesAfter2, afterCase2)
 	}
+}
+
+func TestBastionReplaceKnownHostConcurrentAppendCASRetry(t *testing.T) {
+	oldKey := testGenerateSigner(t).PublicKey()
+	newKey := testGenerateSigner(t).PublicKey()
+	otherKey := testGenerateSigner(t).PublicKey()
+
+	var mu sync.Mutex
+	khContent := knownhosts.Line([]string{"target.local"}, oldKey) + "\n"
+	var reads atomic.Int32
+	var casConflicts atomic.Int32
+	var writes atomic.Int32
+	casHashRe := regexp.MustCompile(`"\$__cur" != "([0-9a-f]{64})"`)
+
+	hostSigner := testGenerateSigner(t)
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+	ln := loopbackListener(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				sConn, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sConn.Close()
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "session" {
+						_ = ch.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					go func(nc ssh.NewChannel) {
+						channel, creqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						defer channel.Close()
+						for req := range creqs {
+							if req.Type != "exec" {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(req.Payload, &p)
+							_ = req.Reply(true, nil)
+
+							if strings.Contains(p.Command, "mktemp") {
+								stdinData, _ := io.ReadAll(channel)
+								m := casHashRe.FindStringSubmatch(p.Command)
+								if len(m) != 2 {
+									_, _ = io.WriteString(channel.Stderr(), "missing CAS hash in bastion write script")
+									_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+									return
+								}
+								mu.Lock()
+								sum := sha256.Sum256([]byte(khContent))
+								curHash := hex.EncodeToString(sum[:])
+								if curHash != m[1] {
+									mu.Unlock()
+									casConflicts.Add(1)
+									_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{42}))
+									return
+								}
+								khContent = string(stdinData)
+								writes.Add(1)
+								mu.Unlock()
+								_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+
+							readNum := reads.Add(1)
+							mu.Lock()
+							snapshot := khContent
+							if readNum == 1 {
+								// Simulate a concurrent append of other-host AFTER initial read
+								// and BEFORE the first write attempt.
+								khContent += knownhosts.Line([]string{"other-host"}, otherKey) + "\n"
+							}
+							mu.Unlock()
+							_, _ = io.WriteString(channel, snapshot)
+							_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+							return
+						}
+					}(ch)
+				}
+			}(c)
+		}
+	}()
+
+	raw, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc, chans, reqs, err := ssh.NewClientConn(raw, ln.Addr().String(), &ssh.ClientConfig{
+		User:            "bastion",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := ssh.NewClient(cc, chans, reqs)
+	defer client.Close()
+	link := &poolLink{client: client, raw: raw, closed: make(chan struct{})}
+
+	target := resolvedHopTarget{sshTarget: "target.local", hostname: "target.local", port: 22}
+	if err := replaceBastionKnownHost(context.Background(), link, target, newKey); err != nil {
+		t.Fatalf("replaceBastionKnownHost failed: %v", err)
+	}
+
+	if reads.Load() != 2 || casConflicts.Load() != 1 || writes.Load() != 1 {
+		t.Fatalf("expected reads=2 casConflicts=1 writes=1, got reads=%d casConflicts=%d writes=%d",
+			reads.Load(), casConflicts.Load(), writes.Load())
+	}
+
+	mu.Lock()
+	finalContent := khContent
+	mu.Unlock()
+
+	tmpKH := filepath.Join(t.TempDir(), "known_hosts")
+	if err := os.WriteFile(tmpKH, []byte(finalContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check, err := knownhosts.New(tmpKH)
+	if err != nil {
+		t.Fatalf("knownhosts.New failed: %v\n%s", err, finalContent)
+	}
+	if err := check("target.local:22", &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 22}, newKey); err != nil {
+		t.Fatalf("target.local did not validate with newKey: %v\n%s", err, finalContent)
+	}
+	if err := check("other-host:22", &net.TCPAddr{IP: net.ParseIP("10.0.0.2"), Port: 22}, otherKey); err != nil {
+		t.Fatalf("concurrently appended other-host was lost: %v\n%s", err, finalContent)
+	}
+	if strings.Contains(finalContent, knownhosts.Line([]string{"target.local"}, oldKey)) {
+		t.Fatalf("old target.local key was not removed:\n%s", finalContent)
+	}
+
+	// Sub-check: execute the real production bastion lock + CAS scripts under sh.
+	t.Run("real-shell-lock-and-cas", func(t *testing.T) {
+		shPath := findPOSIXShell(t)
+		fakeHome := t.TempDir()
+		env := []string{"HOME=" + filepath.ToSlash(fakeHome)}
+		sshDir := filepath.Join(fakeHome, ".ssh")
+		khPath := filepath.Join(sshDir, "known_hosts")
+
+		// 1. Missing-file CAS succeeds when known_hosts does not exist yet.
+		line1 := knownhosts.Line([]string{"first.local"}, oldKey) + "\n"
+		_, stderr, code := runShellScript(shPath, buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel), line1, env)
+		if code != 0 {
+			t.Fatalf("missing-sentinel replace failed (code=%d): %s", code, stderr)
+		}
+		// 2. Missing-file CAS rejects (exit 42) once known_hosts exists.
+		_, stderr, code = runShellScript(shPath, buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel), "clobber\n", env)
+		if code != 42 {
+			t.Fatalf("expected exit 42 when file concurrently appeared, got code=%d stderr=%s", code, stderr)
+		}
+		// 3. Append uses the same lock and appends other-host cleanly.
+		appendScript := buildBastionAppendKnownHostScript(knownhosts.Line([]string{"other-host"}, otherKey))
+		_, stderr, code = runShellScript(shPath, appendScript, "", env)
+		if code != 0 {
+			t.Fatalf("append script failed (code=%d): %s", code, stderr)
+		}
+		// 4. Replace with stale hash (line1 hash) exits 42 and leaves appended other-host intact.
+		staleSum := sha256.Sum256([]byte(line1))
+		_, stderr, code = runShellScript(shPath, buildBastionReplaceKnownHostScript(hex.EncodeToString(staleSum[:])), "stale-overwrite\n", env)
+		if code != 42 {
+			t.Fatalf("expected exit 42 on stale hash after concurrent append, got code=%d stderr=%s", code, stderr)
+		}
+		gotAfterStale, err := os.ReadFile(khPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(gotAfterStale), "other-host") {
+			t.Fatalf("stale replace corrupted known_hosts:\n%s", string(gotAfterStale))
+		}
+		// 5. Replace with fresh hash succeeds and leaves zero lock/temp artifacts.
+		freshSum := sha256.Sum256(gotAfterStale)
+		merged := knownhosts.Line([]string{"first.local"}, newKey) + "\n" + knownhosts.Line([]string{"other-host"}, otherKey) + "\n"
+		_, stderr, code = runShellScript(shPath, buildBastionReplaceKnownHostScript(hex.EncodeToString(freshSum[:])), merged, env)
+		if code != 0 {
+			t.Fatalf("fresh-hash replace failed (code=%d): %s", code, stderr)
+		}
+		entries, err := os.ReadDir(sshDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Name() != "known_hosts" {
+				t.Fatalf("left behind unexpected file/dir in .ssh: %q", e.Name())
+			}
+		}
+	})
+}
+
+func TestKnownHostsRotationPreservesCertAuthorityAndRevoked(t *testing.T) {
+	caKey := testGenerateSigner(t).PublicKey()
+	revokedKey := testGenerateSigner(t).PublicKey()
+	oldKey := testGenerateSigner(t).PublicKey()
+	newKey := testGenerateSigner(t).PublicKey()
+
+	caLine := "@cert-authority hosta.local " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(caKey)))
+	caWildLine := "@cert-authority *.local " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(caKey)))
+	revokedLine := "@revoked hosta.local " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(revokedKey)))
+	oldHostLine := knownhosts.Line([]string{"hosta.local"}, oldKey)
+	siblingLine := knownhosts.Line([]string{"sibling.local"}, oldKey)
+	newHostLine := knownhosts.Line([]string{"hosta.local"}, newKey)
+
+	initial := strings.Join([]string{
+		caLine,
+		caWildLine,
+		revokedLine,
+		oldHostLine,
+		siblingLine,
+	}, "\n") + "\n"
+
+	assertPreserved := func(t *testing.T, label, got string) {
+		t.Helper()
+		for _, wantLine := range []string{caLine, caWildLine, revokedLine, siblingLine, newHostLine} {
+			if !strings.Contains(got, wantLine+"\n") {
+				t.Fatalf("%s: expected line %q to be preserved/present in:\n%s", label, wantLine, got)
+			}
+		}
+		if strings.Contains(got, oldHostLine) {
+			t.Fatalf("%s: old host key line was not removed:\n%s", label, got)
+		}
+	}
+
+	// 1. Direct helper (used by bastion rotation, removeLines == nil).
+	updatedBastionContent, err := replaceKnownHostsContent(initial, nil, []string{"hosta.local"}, []string{"hosta.local"}, newKey)
+	if err != nil {
+		t.Fatalf("replaceKnownHostsContent failed: %v", err)
+	}
+	assertPreserved(t, "replaceKnownHostsContent", updatedBastionContent)
+
+	// 2. Local helper (localKnownHostsManager.callback + explicit replaceLines).
+	dir := t.TempDir()
+	khPath := filepath.Join(dir, "known_hosts")
+	if err := os.WriteFile(khPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr := &localKnownHostsManager{
+		path:    khPath,
+		confirm: func(context.Context, desktop.HostKeyMismatch) bool { return true },
+	}
+	cb := mgr.callback(context.Background(), "hosta", nil)
+	if err := cb("hosta.local:22", &net.TCPAddr{IP: net.ParseIP("10.0.0.10"), Port: 22}, newKey); err != nil {
+		t.Fatalf("local callback rotation failed: %v", err)
+	}
+	localAfter, err := os.ReadFile(khPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPreserved(t, "localKnownHostsManager.callback", string(localAfter))
+
+	// Even if explicit line numbers include @cert-authority / @revoked lines, they stay untouched.
+	if err := os.WriteFile(khPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.replaceLines(map[int]bool{1: true, 2: true, 3: true, 4: true}, "hosta.local", nil, newKey); err != nil {
+		t.Fatalf("local replaceLines failed: %v", err)
+	}
+	localExplicitAfter, err := os.ReadFile(khPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPreserved(t, "localKnownHostsManager.replaceLines", string(localExplicitAfter))
+
+	// 3. Full bastion helper via mock bastion SSH server.
+	var mu sync.Mutex
+	bastionKH := initial
+	hostSigner := testGenerateSigner(t)
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+	ln := loopbackListener(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				sConn, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sConn.Close()
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "session" {
+						_ = ch.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					go func(nc ssh.NewChannel) {
+						channel, creqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						defer channel.Close()
+						for req := range creqs {
+							if req.Type != "exec" {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(req.Payload, &p)
+							_ = req.Reply(true, nil)
+							if strings.Contains(p.Command, "mktemp") {
+								stdinData, _ := io.ReadAll(channel)
+								mu.Lock()
+								bastionKH = string(stdinData)
+								mu.Unlock()
+							} else {
+								mu.Lock()
+								out := bastionKH
+								mu.Unlock()
+								_, _ = io.WriteString(channel, out)
+							}
+							_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+							return
+						}
+					}(ch)
+				}
+			}(c)
+		}
+	}()
+
+	raw, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc, chans, reqs, err := ssh.NewClientConn(raw, ln.Addr().String(), &ssh.ClientConfig{
+		User:            "bastion",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := ssh.NewClient(cc, chans, reqs)
+	defer client.Close()
+	link := &poolLink{client: client, raw: raw, closed: make(chan struct{})}
+
+	target := resolvedHopTarget{sshTarget: "hosta.local", hostname: "hosta.local", port: 22}
+	if err := replaceBastionKnownHost(context.Background(), link, target, newKey); err != nil {
+		t.Fatalf("replaceBastionKnownHost failed: %v", err)
+	}
+	mu.Lock()
+	bastionAfter := bastionKH
+	mu.Unlock()
+	assertPreserved(t, "replaceBastionKnownHost", bastionAfter)
 }

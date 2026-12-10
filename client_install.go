@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -485,6 +487,189 @@ func updateTOMLInlineTableLine(line, key, formattedValue string) (string, bool) 
 	return lhs + "=" + rhs[:openIdx+1] + newInner + rhs[closeIdx:], true
 }
 
+type tomlLine struct {
+	text string
+	eol  string
+}
+
+func splitTOMLLines(raw string) []tomlLine {
+	if raw == "" {
+		return nil
+	}
+	var lines []tomlLine
+	start := 0
+	for start < len(raw) {
+		nl := strings.IndexByte(raw[start:], '\n')
+		if nl < 0 {
+			lines = append(lines, tomlLine{text: raw[start:], eol: ""})
+			break
+		}
+		nl += start
+		if nl > start && raw[nl-1] == '\r' {
+			lines = append(lines, tomlLine{text: raw[start : nl-1], eol: "\r\n"})
+		} else {
+			lines = append(lines, tomlLine{text: raw[start:nl], eol: "\n"})
+		}
+		start = nl + 1
+	}
+	return lines
+}
+
+func joinTOMLLines(lines []tomlLine) string {
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(l.text)
+		b.WriteString(l.eol)
+	}
+	return b.String()
+}
+
+// tomlBracketDelta returns the net change in `[` vs `]` depth outside TOML
+// strings and comments for one line, starting from startState.
+func tomlBracketDelta(line string, startState tomlMultilineState) int {
+	state := startState
+	delta := 0
+	for i := 0; i < len(line); {
+		switch state {
+		case tomlStateBasicMultiline:
+			if line[i] == '\\' {
+				if i+1 < len(line) {
+					i += 2
+				} else {
+					return delta
+				}
+				continue
+			}
+			if strings.HasPrefix(line[i:], `"""`) {
+				run := 3
+				for i+run < len(line) && line[i+run] == '"' && run < 5 {
+					run++
+				}
+				i += run
+				state = tomlStateNormal
+				continue
+			}
+			i++
+		case tomlStateLiteralMultiline:
+			if strings.HasPrefix(line[i:], "'''") {
+				run := 3
+				for i+run < len(line) && line[i+run] == '\'' && run < 5 {
+					run++
+				}
+				i += run
+				state = tomlStateNormal
+				continue
+			}
+			i++
+		default:
+			ch := line[i]
+			if ch == '#' {
+				return delta
+			}
+			if strings.HasPrefix(line[i:], `"""`) {
+				state = tomlStateBasicMultiline
+				i += 3
+				continue
+			}
+			if strings.HasPrefix(line[i:], "'''") {
+				state = tomlStateLiteralMultiline
+				i += 3
+				continue
+			}
+			if ch == '"' {
+				i++
+				for i < len(line) {
+					if line[i] == '\\' {
+						i += 2
+						continue
+					}
+					if line[i] == '"' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if ch == '\'' {
+				i++
+				for i < len(line) {
+					if line[i] == '\'' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if ch == '[' {
+				delta++
+			} else if ch == ']' {
+				delta--
+			}
+			i++
+		}
+	}
+	return delta
+}
+
+func tomlValuesEqual(a, b any) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	switch av := a.(type) {
+	case float64:
+		bv, ok := b.(float64)
+		if !ok {
+			return false
+		}
+		if math.IsNaN(av) && math.IsNaN(bv) {
+			return true
+		}
+		return av == bv
+	case float32:
+		bv, ok := b.(float32)
+		if !ok {
+			return false
+		}
+		if math.IsNaN(float64(av)) && math.IsNaN(float64(bv)) {
+			return true
+		}
+		return av == bv
+	case map[string]any:
+		bv, ok := b.(map[string]any)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for k, aval := range av {
+			bval, exists := bv[k]
+			if !exists || !tomlValuesEqual(aval, bval) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		bv, ok := b.([]any)
+		if !ok || len(av) != len(bv) {
+			return false
+		}
+		for i := range av {
+			if !tomlValuesEqual(av[i], bv[i]) {
+				return false
+			}
+		}
+		return true
+	case time.Time:
+		bv, ok := b.(time.Time)
+		if !ok {
+			return false
+		}
+		return av.Equal(bv)
+	default:
+		return reflect.DeepEqual(a, b)
+	}
+}
+
 func verifyTOMLSectionKey(before, after, sectionHeader, key string, want any) error {
 	beforeTrimmed := strings.TrimPrefix(before, "\ufeff")
 	beforeDoc := map[string]any{}
@@ -513,7 +698,7 @@ func verifyTOMLSectionKey(before, after, sectionHeader, key string, want any) er
 	if !exists {
 		return fmt.Errorf("更新后的 TOML 在节 %s 中缺少键 %q", sectionHeader, key)
 	}
-	if got != want {
+	if !tomlValuesEqual(got, want) {
 		return fmt.Errorf("更新后的 TOML 中 %s.%s = %v，期望 %v", sectionHeader, key, got, want)
 	}
 
@@ -534,18 +719,21 @@ func verifyTOMLSectionKey(before, after, sectionHeader, key string, want any) er
 		expCur = sub
 	}
 	expCur[key] = want
-	if !reflect.DeepEqual(expectedDoc, afterDoc) {
+	if !tomlValuesEqual(expectedDoc, afterDoc) {
 		return fmt.Errorf("更新后的 TOML 意外修改了 %s.%s 之外的配置项", sectionHeader, key)
 	}
 	return nil
 }
 
-func insertBeforeTrailingBlanks(lines []string, entry string) []string {
+func insertBeforeTrailingBlanks(lines []tomlLine, entry tomlLine) []tomlLine {
 	idx := len(lines)
-	for idx > 0 && strings.TrimSpace(lines[idx-1]) == "" {
+	for idx > 0 && strings.TrimSpace(lines[idx-1].text) == "" {
 		idx--
 	}
-	lines = append(lines, "")
+	if idx > 0 && lines[idx-1].eol == "" {
+		lines[idx-1].eol = entry.eol
+	}
+	lines = append(lines, tomlLine{})
 	copy(lines[idx+1:], lines[idx:])
 	lines[idx] = entry
 	return lines
@@ -592,52 +780,95 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 		return false
 	}
 
-	lineEnding := "\n"
+	defaultEOL := "\n"
 	if strings.Contains(raw, "\r\n") {
-		lineEnding = "\r\n"
+		defaultEOL = "\r\n"
 	}
-	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
-	lines := strings.Split(normalized, "\n")
-	// Avoid duplicating a trailing empty line during manipulation; restore at the end.
-	hadTrailingNewline := len(lines) > 0 && lines[len(lines)-1] == ""
-	if hadTrailingNewline {
-		lines = lines[:len(lines)-1]
+	effectiveEOL := func(eol, fallback string) string {
+		if eol != "" {
+			return eol
+		}
+		if fallback != "" {
+			return fallback
+		}
+		return defaultEOL
 	}
 
-	out := make([]string, 0, len(lines)+3)
+	lines := splitTOMLLines(raw)
+	out := make([]tomlLine, 0, len(lines)+3)
 	inSection := false
 	inArrayTable := false
 	sawSection := false
 	wroteKey := false
+	sectionEOL := defaultEOL
 	var currentSection []string
 	state := tomlStateNormal
 	skipMultilineValue := false
+	replacedMultilineIdx := -1
 	lastDottedIdx := -1
+	dottedEOL := defaultEOL
+	trackingDottedEnd := false
+	dottedBracketDepth := 0
 	var dottedRelPrefix []string
 	dottedIndent := ""
 
 	for _, line := range lines {
-		nextState := advanceTOMLMultilineState(line, state)
+		nextState := advanceTOMLMultilineState(line.text, state)
 		if state != tomlStateNormal {
 			if !skipMultilineValue {
 				out = append(out, line)
+				if trackingDottedEnd {
+					lastDottedIdx = len(out) - 1
+					dottedEOL = effectiveEOL(line.eol, dottedEOL)
+				}
+			} else if nextState == tomlStateNormal && replacedMultilineIdx >= 0 && line.eol != "" {
+				out[replacedMultilineIdx].eol = line.eol
+			}
+			if trackingDottedEnd {
+				dottedBracketDepth += tomlBracketDelta(line.text, state)
+				if dottedBracketDepth < 0 {
+					dottedBracketDepth = 0
+				}
 			}
 			state = nextState
 			if state == tomlStateNormal {
 				skipMultilineValue = false
+				replacedMultilineIdx = -1
+				if trackingDottedEnd && dottedBracketDepth == 0 {
+					trackingDottedEnd = false
+				}
 			}
 			continue
 		}
 
-		trimmed := strings.TrimSpace(line)
+		if trackingDottedEnd && dottedBracketDepth > 0 {
+			out = append(out, line)
+			lastDottedIdx = len(out) - 1
+			dottedEOL = effectiveEOL(line.eol, dottedEOL)
+			dottedBracketDepth += tomlBracketDelta(line.text, state)
+			if dottedBracketDepth < 0 {
+				dottedBracketDepth = 0
+			}
+			state = nextState
+			if state == tomlStateNormal && dottedBracketDepth == 0 {
+				trackingDottedEnd = false
+			}
+			continue
+		}
+
+		trimmed := strings.TrimSpace(line.text)
 		if header, isTable := parseTOMLTableHeader(trimmed); isTable {
 			if inSection && !wroteKey {
-				out = insertBeforeTrailingBlanks(out, key+" = "+formattedValue)
+				out = insertBeforeTrailingBlanks(out, tomlLine{
+					text: key + " = " + formattedValue,
+					eol:  sectionEOL,
+				})
 				wroteKey = true
 			}
 			inSection = matchesHeader(header)
 			if inSection {
 				sawSection = true
+				sectionEOL = effectiveEOL(line.eol, defaultEOL)
 			}
 			if segs, ok := tomlTablePath(header); ok {
 				currentSection = segs
@@ -652,7 +883,7 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 		}
 
 		if !inArrayTable && !wroteKey {
-			if lhs, rhs, ok := splitTOMLKeyValue(line); ok {
+			if lhs, rhs, ok := splitTOMLKeyValue(line.text); ok {
 				if relPath, ok := parseTOMLKeyPath(lhs); ok {
 					absPath := make([]string, 0, len(currentSection)+len(relPath))
 					absPath = append(absPath, currentSection...)
@@ -660,10 +891,14 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 
 					switch {
 					case inSection && len(relPath) == 1 && relPath[0] == key:
-						out = append(out, key+" = "+formattedValue)
+						out = append(out, tomlLine{
+							text: key + " = " + formattedValue,
+							eol:  effectiveEOL(line.eol, sectionEOL),
+						})
 						wroteKey = true
 						if nextState != tomlStateNormal {
 							skipMultilineValue = true
+							replacedMultilineIdx = len(out) - 1
 						}
 						state = nextState
 						continue
@@ -672,17 +907,24 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 						if nextState == tomlStateNormal {
 							comment = extractTOMLTrailingComment(rhs)
 						}
-						out = append(out, strings.TrimRight(lhs, " \t")+" = "+formattedValue+comment)
+						out = append(out, tomlLine{
+							text: strings.TrimRight(lhs, " \t") + " = " + formattedValue + comment,
+							eol:  effectiveEOL(line.eol, defaultEOL),
+						})
 						wroteKey = true
 						sawSection = true
 						if nextState != tomlStateNormal {
 							skipMultilineValue = true
+							replacedMultilineIdx = len(out) - 1
 						}
 						state = nextState
 						continue
 					case matchesTargetPath(absPath):
-						if updatedLine, updatedOK := updateTOMLInlineTableLine(line, key, formattedValue); updatedOK {
-							out = append(out, updatedLine)
+						if updatedLine, updatedOK := updateTOMLInlineTableLine(line.text, key, formattedValue); updatedOK {
+							out = append(out, tomlLine{
+								text: updatedLine,
+								eol:  effectiveEOL(line.eol, defaultEOL),
+							})
 							wroteKey = true
 							sawSection = true
 							state = nextState
@@ -693,7 +935,13 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 						len(currentSection) < len(primaryTarget):
 						lastDottedIdx = len(out)
 						dottedRelPrefix = slices.Clone(relPath[:len(primaryTarget)-len(currentSection)])
-						dottedIndent = leadingWhitespace(line)
+						dottedIndent = leadingWhitespace(line.text)
+						dottedEOL = effectiveEOL(line.eol, defaultEOL)
+						dottedBracketDepth = tomlBracketDelta(rhs, tomlStateNormal)
+						if dottedBracketDepth < 0 {
+							dottedBracketDepth = 0
+						}
+						trackingDottedEnd = nextState != tomlStateNormal || dottedBracketDepth > 0
 					}
 				}
 			}
@@ -703,29 +951,42 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 		state = nextState
 	}
 	if inSection && !wroteKey {
-		out = insertBeforeTrailingBlanks(out, key+" = "+formattedValue)
+		out = insertBeforeTrailingBlanks(out, tomlLine{
+			text: key + " = " + formattedValue,
+			eol:  sectionEOL,
+		})
 		wroteKey = true
 	}
 	if !wroteKey && !sawSection {
 		if lastDottedIdx >= 0 {
-			entry := dottedIndent + formatTOMLDottedKey(dottedRelPrefix, key) + " = " + formattedValue
+			entry := tomlLine{
+				text: dottedIndent + formatTOMLDottedKey(dottedRelPrefix, key) + " = " + formattedValue,
+				eol:  dottedEOL,
+			}
+			if out[lastDottedIdx].eol == "" {
+				out[lastDottedIdx].eol = dottedEOL
+			}
 			insertAt := lastDottedIdx + 1
-			out = append(out, "")
+			out = append(out, tomlLine{})
 			copy(out[insertAt+1:], out[insertAt:])
 			out[insertAt] = entry
 		} else {
-			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
-				out = append(out, "")
+			if len(out) > 0 {
+				if out[len(out)-1].eol == "" {
+					out[len(out)-1].eol = defaultEOL
+				}
+				if strings.TrimSpace(out[len(out)-1].text) != "" {
+					out = append(out, tomlLine{text: "", eol: defaultEOL})
+				}
 			}
-			out = append(out, sectionHeader, key+" = "+formattedValue)
+			out = append(out,
+				tomlLine{text: sectionHeader, eol: defaultEOL},
+				tomlLine{text: key + " = " + formattedValue, eol: defaultEOL},
+			)
 		}
 	}
 
-	result := strings.Join(out, lineEnding)
-	if hadTrailingNewline || result != "" {
-		result += lineEnding
-	}
-	return result
+	return joinTOMLLines(out)
 }
 
 func updateConfigPort(configFile string, port int) error {

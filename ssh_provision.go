@@ -7,7 +7,9 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -409,17 +411,10 @@ func stripKnownHostFromLine(line string, candidates []string, explicitTarget boo
 		}
 		return line, true, nil
 	}
-	marker := ""
+	// Preserve OpenSSH directive/marker lines (@cert-authority, @revoked, etc.)
+	// untouched during normal host key rotation.
 	if strings.HasPrefix(rest, "@") {
-		ws := strings.IndexAny(rest, " \t")
-		if ws < 0 {
-			if explicitTarget {
-				return "", false, nil
-			}
-			return line, true, nil
-		}
-		marker = rest[:ws]
-		rest = strings.TrimLeft(rest[ws:], " \t")
+		return line, true, nil
 	}
 	ws := strings.IndexAny(rest, " \t")
 	if ws <= 0 {
@@ -479,9 +474,6 @@ func stripKnownHostFromLine(line string, candidates []string, explicitTarget boo
 		return "", false, nil
 	}
 	hostPart := strings.Join(kept, ",")
-	if marker != "" {
-		return marker + " " + hostPart + tail, true, nil
-	}
 	return hostPart + tail, true, nil
 }
 
@@ -954,7 +946,7 @@ func checkBastionKnownHost(ctx context.Context, link *poolLink, target resolvedH
 	hasEntry := false
 	for _, rawLine := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "@") {
 			continue
 		}
 		// known_hosts line format: <host> <type> <base64> [comment]
@@ -984,54 +976,150 @@ func checkBastionKnownHost(ctx context.Context, link *poolLink, target resolvedH
 	return false, oldFP, nil
 }
 
-func replaceBastionKnownHost(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKey ssh.PublicKey) error {
-	specs := bastionKnownHostSpecs(target)
-	readCmd := `f="$HOME/.ssh/known_hosts"; if [ -f "$f" ]; then cat -- "$f"; fi`
-	existing, stderr, code, err := runOnBastionLink(ctx, link, readCmd, "", 10*time.Second)
-	if err != nil {
-		return err
+const (
+	bastionKnownHostsMissingSentinel = "__MISSING__"
+	maxBastionKnownHostsRetries      = 4
+)
+
+func bastionKnownHostsTrapScript() string {
+	return `__lkf="$HOME/.ssh/.known_hosts.remote-mcp.lock"
+__lkd=""
+__lk_held=0
+__cleanup() {
+  if [ -n "${tmp:-}" ]; then rm -f -- "$tmp"; fi
+  if [ "$__lk_held" = 1 ]; then
+    rm -f -- "$__lkf" || true
+    exec 9>&- 2>/dev/null || true
+    __lk_held=0
+  fi
+  if [ -n "$__lkd" ]; then
+    rmdir -- "$__lkd" 2>/dev/null || true
+    __lkd=""
+  fi
+}
+trap '__cleanup' EXIT
+trap '__cleanup; exit 130' INT
+trap '__cleanup; exit 143' TERM
+`
+}
+
+func bastionKnownHostsAcquireLockScript() string {
+	return `if command -v flock >/dev/null 2>&1 && [ -e /proc/self/fd/0 ] && stat -c '%d:%i' -L /proc/self/fd/0 >/dev/null 2>&1; then
+  __n=0
+  while [ "$__n" -lt 60 ]; do
+    exec 9>>"$__lkf"
+    flock 9
+    __i1=$(stat -c '%d:%i' -- "$__lkf" 2>/dev/null || true)
+    __i2=$(stat -c '%d:%i' -L /proc/self/fd/0 <&9 2>/dev/null || true)
+    if [ -n "$__i1" ] && [ "$__i1" = "$__i2" ]; then
+      __lk_held=1
+      break
+    fi
+    exec 9>&- 2>/dev/null || true
+    __n=$((__n + 1))
+  done
+  [ "$__lk_held" = 1 ] || exit 1
+else
+  __lk_path="$__lkf.d"
+  __n=0
+  while true; do
+    if mkdir -- "$__lk_path" 2>/dev/null; then
+      __lkd="$__lk_path"
+      break
+    fi
+    __n=$((__n + 1))
+    [ "$__n" -lt 200 ] || exit 1
+    sleep 0.05 2>/dev/null || sleep 1
+  done
+fi
+`
+}
+
+func buildBastionReplaceKnownHostScript(origHash string) string {
+	var casCheck string
+	if origHash == bastionKnownHostsMissingSentinel {
+		casCheck = `if [ -e "$f" ]; then exit 42; fi
+`
+	} else {
+		casCheck = fmt.Sprintf(`if [ ! -f "$f" ]; then exit 42; fi
+__cur=""
+if command -v sha256sum >/dev/null 2>&1; then __cur=$(sha256sum -- "$f" | awk '{print $1}')
+elif command -v shasum >/dev/null 2>&1; then __cur=$(shasum -a 256 -- "$f" | awk '{print $1}')
+elif command -v openssl >/dev/null 2>&1; then __cur=$(openssl dgst -sha256 "$f" | awk '{print $NF}')
+fi
+if [ -n "$__cur" ] && [ "$__cur" != %q ]; then exit 42; fi
+`, origHash)
 	}
-	if code != 0 {
-		return fmt.Errorf("读取跳板机 known_hosts 失败: %s", strings.TrimSpace(stderr))
-	}
-	updated, err := replaceKnownHostsContent(existing, nil, specs, specs, serverKey)
-	if err != nil {
-		return fmt.Errorf("更新跳板机 known_hosts 失败: %w", err)
-	}
-	writeScript := `set -e
+	return `set -e
 umask 077
 mkdir -p "$HOME/.ssh"
 f="$HOME/.ssh/known_hosts"
 tmp=$(mktemp "$HOME/.ssh/.known_hosts.XXXXXX")
-trap 'rm -f -- "$tmp"' EXIT
-cat > "$tmp"
+` + bastionKnownHostsTrapScript() + `cat > "$tmp"
 chmod 600 "$tmp"
-mv -f -- "$tmp" "$f"
+` + bastionKnownHostsAcquireLockScript() + casCheck + `mv -f -- "$tmp" "$f"
 `
-	_, stderr, code, err = runOnBastionLink(ctx, link, "sh -c "+shellQuote(writeScript), updated, 10*time.Second)
-	if err != nil {
-		return err
-	}
-	if code != 0 {
-		return fmt.Errorf("更新跳板机 known_hosts 失败: %s", strings.TrimSpace(stderr))
-	}
-	return nil
 }
 
-func appendBastionKnownHost(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKey ssh.PublicKey) error {
-	specs := bastionKnownHostSpecs(target)
-	keyLine := knownhosts.Line(specs, serverKey)
-	script := fmt.Sprintf(`set -e
+func buildBastionAppendKnownHostScript(keyLine string) string {
+	return fmt.Sprintf(`set -e
 umask 077
 mkdir -p "$HOME/.ssh"
 f="$HOME/.ssh/known_hosts"
-touch "$f"
+tmp=""
+%s%stouch "$f"
 chmod 600 "$f"
 if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then
   printf '\n' >> "$f"
 fi
 printf '%%s\n' %s >> "$f"
-`, shellQuote(keyLine))
+`, bastionKnownHostsTrapScript(), bastionKnownHostsAcquireLockScript(), shellQuote(keyLine))
+}
+
+func replaceBastionKnownHost(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKey ssh.PublicKey) error {
+	specs := bastionKnownHostSpecs(target)
+	readCmd := `f="$HOME/.ssh/known_hosts"; if [ ! -e "$f" ]; then exit 3; fi; cat -- "$f"`
+	for attempt := 0; attempt < maxBastionKnownHostsRetries; attempt++ {
+		existing, stderr, code, err := runOnBastionLink(ctx, link, readCmd, "", 10*time.Second)
+		if err != nil {
+			return err
+		}
+		origHash := bastionKnownHostsMissingSentinel
+		if code == 3 {
+			existing = ""
+		} else if code != 0 {
+			return fmt.Errorf("读取跳板机 known_hosts 失败: %s", strings.TrimSpace(stderr))
+		} else {
+			sum := sha256.Sum256([]byte(existing))
+			origHash = hex.EncodeToString(sum[:])
+		}
+		updated, err := replaceKnownHostsContent(existing, nil, specs, specs, serverKey)
+		if err != nil {
+			return fmt.Errorf("更新跳板机 known_hosts 失败: %w", err)
+		}
+		writeScript := buildBastionReplaceKnownHostScript(origHash)
+		_, stderr, code, err = runOnBastionLink(ctx, link, "sh -c "+shellQuote(writeScript), updated, 10*time.Second)
+		if err != nil {
+			return err
+		}
+		if code == 42 {
+			if attempt+1 < maxBastionKnownHostsRetries {
+				continue
+			}
+			return errors.New("更新跳板机 known_hosts 失败: 并发修改冲突，请重试")
+		}
+		if code != 0 {
+			return fmt.Errorf("更新跳板机 known_hosts 失败: %s", strings.TrimSpace(stderr))
+		}
+		return nil
+	}
+	return errors.New("更新跳板机 known_hosts 失败: 并发修改冲突，请重试")
+}
+
+func appendBastionKnownHost(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKey ssh.PublicKey) error {
+	specs := bastionKnownHostSpecs(target)
+	keyLine := knownhosts.Line(specs, serverKey)
+	script := buildBastionAppendKnownHostScript(keyLine)
 	_, stderr, code, err := runOnBastionLink(ctx, link, "sh -s", script, 10*time.Second)
 	if err != nil {
 		return err
@@ -1627,6 +1715,7 @@ func (b *desktopBackend) provisionOneTarget(
 
 type bastionKnownHostsSync struct {
 	mu          sync.Mutex
+	fileMu      sync.Mutex
 	confirmSlot chan struct{}
 }
 
@@ -1634,7 +1723,9 @@ func newBastionKnownHostsSync() *bastionKnownHostsSync {
 	return &bastionKnownHostsSync{confirmSlot: make(chan struct{}, 1)}
 }
 
-func (s *bastionKnownHostsSync) ensureConfirmSlotLocked() chan struct{} {
+func (s *bastionKnownHostsSync) ensureConfirmSlot() chan struct{} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.confirmSlot == nil {
 		s.confirmSlot = make(chan struct{}, 1)
 	}
@@ -1650,23 +1741,23 @@ func (s *bastionKnownHostsSync) callback(
 	onPrompt func(waiting bool),
 ) ssh.HostKeyCallback {
 	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
-		s.mu.Lock()
-		slot := s.ensureConfirmSlotLocked()
+		slot := s.ensureConfirmSlot()
+		s.fileMu.Lock()
 		matched, oldFP, checkErr := checkBastionKnownHost(ctx, link, resolved, key)
 		if checkErr != nil {
-			s.mu.Unlock()
+			s.fileMu.Unlock()
 			return checkErr
 		}
 		if matched {
-			s.mu.Unlock()
+			s.fileMu.Unlock()
 			return nil
 		}
 		if oldFP == "" {
 			err := appendBastionKnownHost(ctx, link, resolved, key)
-			s.mu.Unlock()
+			s.fileMu.Unlock()
 			return err
 		}
-		s.mu.Unlock()
+		s.fileMu.Unlock()
 
 		prompting := false
 		startPrompt := func() {
@@ -1688,9 +1779,9 @@ func (s *bastionKnownHostsSync) callback(
 			return err
 		}
 
-		s.mu.Lock()
+		s.fileMu.Lock()
 		matched, freshOldFP, checkErr := checkBastionKnownHost(ctx, link, resolved, key)
-		s.mu.Unlock()
+		s.fileMu.Unlock()
 		if checkErr != nil {
 			<-slot
 			return checkErr
@@ -1718,8 +1809,8 @@ func (s *bastionKnownHostsSync) callback(
 			return errors.New("跳板机主机指纹已变更，用户拒绝连接")
 		}
 
-		s.mu.Lock()
-		defer s.mu.Unlock()
+		s.fileMu.Lock()
+		defer s.fileMu.Unlock()
 		matched, _, checkErr = checkBastionKnownHost(ctx, link, resolved, key)
 		if checkErr != nil {
 			return checkErr
@@ -1743,10 +1834,10 @@ func handleBastionHostKeyMismatch(
 	if err != nil {
 		return false, err
 	}
-	bastionSync.mu.Lock()
-	slot := bastionSync.ensureConfirmSlotLocked()
+	slot := bastionSync.ensureConfirmSlot()
+	bastionSync.fileMu.Lock()
 	matched, oldFP, checkErr := checkBastionKnownHost(ctx, link, target, newKey)
-	bastionSync.mu.Unlock()
+	bastionSync.fileMu.Unlock()
 	if checkErr != nil {
 		return false, checkErr
 	}
@@ -1756,9 +1847,9 @@ func handleBastionHostKeyMismatch(
 	if err := take(ctx, slot); err != nil {
 		return false, err
 	}
-	bastionSync.mu.Lock()
+	bastionSync.fileMu.Lock()
 	matched, freshOldFP, checkErr := checkBastionKnownHost(ctx, link, target, newKey)
-	bastionSync.mu.Unlock()
+	bastionSync.fileMu.Unlock()
 	if checkErr != nil {
 		<-slot
 		return false, checkErr
@@ -1782,8 +1873,8 @@ func handleBastionHostKeyMismatch(
 	if !accepted {
 		return false, nil
 	}
-	bastionSync.mu.Lock()
-	defer bastionSync.mu.Unlock()
+	bastionSync.fileMu.Lock()
+	defer bastionSync.fileMu.Unlock()
 	matched, _, checkErr = checkBastionKnownHost(ctx, link, target, newKey)
 	if checkErr != nil {
 		return false, checkErr

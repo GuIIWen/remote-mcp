@@ -416,16 +416,48 @@ func hopCASCheckScript(expectedSHA256 string) string {
 		`if [ -n "$__cur" ] && [ "$__cur" != "` + expectedSHA256 + `" ]; then exit 42; fi; `
 }
 
-func (s *toolService) writeHopRaw(ctx context.Context, n node, alias, filename, content string, mode *int, expectedSHA256 string) error {
+func buildHopWriteCommand(cwd, filename string, mode *int, expectedSHA256 string) string {
 	modeScript := `if [ -e "$t" ]; then m=$(stat -c %a -- "$t") || exit 1; else m=644; fi; `
 	if mode != nil {
 		modeScript = fmt.Sprintf("m=%o; ", *mode)
 	}
-	cmd := hopTarget(n.DefaultCWD, filename) + modeScript +
-		`d=$(dirname -- "$t") || exit 1; tmp=$(mktemp -- "$d/.mcp-XXXXXX") || exit 1; ` +
-		`trap 'rm -f -- "$tmp"' EXIT; base64 -d > "$tmp" && chmod "$m" "$tmp" || exit 1; ` +
+	return hopTarget(cwd, filename) +
+		`d=$(dirname -- "$t") || exit 1; b=$(basename -- "$t") || exit 1; ` +
+		`tmp=$(mktemp -- "$d/.mcp-XXXXXX") || exit 1; ` +
+		`__lkf=""; __lkd=""; __lk_held=0; ` +
+		`__cleanup() { rm -f -- "$tmp"; if [ "$__lk_held" = 1 ]; then rm -f -- "$__lkf"; exec 9>&- 2>/dev/null || true; __lk_held=0; fi; if [ -n "$__lkd" ]; then rmdir -- "$__lkd" 2>/dev/null || true; __lkd=""; fi; }; ` +
+		`trap '__cleanup' EXIT; trap '__cleanup; exit 130' INT; trap '__cleanup; exit 143' TERM; ` +
+		`base64 -d > "$tmp" || exit 1; ` +
+		`__lk=""; ` +
+		`if command -v sha256sum >/dev/null 2>&1; then __lk=$(printf '%s' "$b" | sha256sum | awk '{print $1}'); ` +
+		`elif command -v shasum >/dev/null 2>&1; then __lk=$(printf '%s' "$b" | shasum -a 256 | awk '{print $1}'); ` +
+		`elif command -v openssl >/dev/null 2>&1; then __lk=$(printf '%s' "$b" | openssl dgst -sha256 | awk '{print $NF}'); ` +
+		`elif command -v cksum >/dev/null 2>&1; then __lk=$(printf '%s' "$b" | cksum | awk '{print $1 "-" $2}'); ` +
+		`else __lk=$(printf '%s' "$b" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-120); fi; ` +
+		`[ -n "$__lk" ] || exit 1; ` +
+		`__lkf="$d/.mcp-lock-$__lk"; ` +
+		`if command -v flock >/dev/null 2>&1 && [ -e /proc/self/fd/0 ] && stat -c '%d:%i' -L /proc/self/fd/0 >/dev/null 2>&1; then ` +
+		`__n=0; while [ "$__n" -lt 60 ]; do ` +
+		`exec 9>>"$__lkf" || exit 1; ` +
+		`flock 9 || { exec 9>&- 2>/dev/null || true; exit 1; }; ` +
+		`__i1=$(stat -c '%d:%i' -- "$__lkf" 2>/dev/null || true); ` +
+		`__i2=$(stat -c '%d:%i' -L /proc/self/fd/0 <&9 2>/dev/null || true); ` +
+		`if [ -n "$__i1" ] && [ "$__i1" = "$__i2" ]; then __lk_held=1; break; fi; ` +
+		`exec 9>&- 2>/dev/null || true; __n=$((__n + 1)); done; ` +
+		`[ "$__lk_held" = 1 ] || exit 1; ` +
+		`else ` +
+		`__lk_path="$__lkf.d"; __n=0; ` +
+		`while true; do if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; break; fi; ` +
+		`__n=$((__n + 1)); [ "$__n" -lt 200 ] || exit 1; sleep 0.05 2>/dev/null || sleep 1; done; ` +
+		`fi; ` +
+		modeScript +
+		`chmod -- "$m" "$tmp" || exit 1; ` +
 		hopCASCheckScript(expectedSHA256) +
 		`[ ! -d "$t" ] || exit 1; mv -f -- "$tmp" "$t"`
+}
+
+func (s *toolService) writeHopRaw(ctx context.Context, n node, alias, filename, content string, mode *int, expectedSHA256 string) error {
+	cmd := buildHopWriteCommand(n.DefaultCWD, filename, mode, expectedSHA256)
 	r, err := s.pool.Run(ctx, alias, cmd, base64.StdEncoding.EncodeToString([]byte(content)), s.timeout, true)
 	if err != nil {
 		return err

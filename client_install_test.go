@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -506,4 +507,155 @@ func TestUpdateConfigPortDottedKeyAndInlineTable(t *testing.T) {
 	if err != nil || parsed4.Daemon.Port != 9000 || parsed4.Daemon.GPUPollInterval != 120 {
 		t.Fatalf("unexpected parsed config after inline-table gpu_poll_interval insert: %+v err=%v", parsed4, err)
 	}
+}
+
+func TestInstallCodexPreservesMixedLineEndingsInMultilineString(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexPath := filepath.Join(codexDir, "config.toml")
+
+	// LF inside multi-line developer_instructions + CRLF in [mcp_servers.remote-linux].
+	devBlock := "developer_instructions = \"\"\"\na\nb\n\"\"\"\n"
+	initial := devBlock +
+		"\r\n[mcp_servers.remote-linux]\r\n" +
+		"url = \"http://old/mcp\"\r\n"
+	if err := os.WriteFile(codexPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := installCodexMCPClient(codexPath, "http://127.0.0.1:9100/mcp"); err != nil {
+		t.Fatalf("installCodexMCPClient failed on mixed LF/CRLF config: %v", err)
+	}
+	gotBytes, err := os.ReadFile(codexPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	if !strings.HasPrefix(got, devBlock) {
+		t.Fatalf("developer_instructions bytes/LF were modified:\ngot:  %q\nwant prefix: %q", got, devBlock)
+	}
+	if !strings.Contains(got, "[mcp_servers.remote-linux]\r\nurl = \"http://127.0.0.1:9100/mcp\"\r\n") {
+		t.Fatalf("CRLF section was not updated cleanly:\n%q", got)
+	}
+
+	var doc map[string]any
+	if err := toml.Unmarshal(gotBytes, &doc); err != nil {
+		t.Fatalf("updated mixed-EOL TOML failed to parse: %v\n%q", err, got)
+	}
+	if doc["developer_instructions"] != "a\nb\n" {
+		t.Fatalf("developer_instructions decoded value changed: got %q, want %q", doc["developer_instructions"], "a\nb\n")
+	}
+	if doc["mcp_servers"].(map[string]any)["remote-linux"].(map[string]any)["url"] != "http://127.0.0.1:9100/mcp" {
+		t.Fatalf("remote-linux url not updated: %#v", doc["mcp_servers"])
+	}
+}
+
+func TestUpdateConfigPortWithUnrelatedNaNValue(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "nan.toml")
+	raw := "extra = nan\nnested = [nan, 1.5]\n\n[daemon]\nport = 8765\n\n[hosts]\nallowed = [\"*\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigPort(cfgPath, 9222); err != nil {
+		t.Fatalf("updateConfigPort failed when config contains unrelated nan: %v", err)
+	}
+	gotBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if err := toml.Unmarshal(gotBytes, &doc); err != nil {
+		t.Fatalf("invalid TOML after update: %v\n%s", err, string(gotBytes))
+	}
+	extra, ok := doc["extra"].(float64)
+	if !ok || !math.IsNaN(extra) {
+		t.Fatalf("expected extra=NaN to be preserved, got %#v", doc["extra"])
+	}
+	if doc["daemon"].(map[string]any)["port"] != int64(9222) {
+		t.Fatalf("expected daemon.port = 9222, got %#v", doc["daemon"])
+	}
+}
+
+func TestInstallCodexDottedMultilineKeyInsertsAfterClosingDelimiter(t *testing.T) {
+	t.Run("basic-multiline-string", func(t *testing.T) {
+		codexPath := filepath.Join(t.TempDir(), "config.toml")
+		raw := "mcp_servers.remote-linux.note = \"\"\"\nline1\nline2\n\"\"\"\n\n[mcp_servers.other]\ncommand = \"node\"\n"
+		if err := os.WriteFile(codexPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installCodexMCPClient(codexPath, "http://127.0.0.1:9333/mcp"); err != nil {
+			t.Fatalf("installCodexMCPClient failed on multiline dotted key: %v", err)
+		}
+		gotBytes, err := os.ReadFile(codexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := string(gotBytes)
+		var doc map[string]any
+		if err := toml.Unmarshal(gotBytes, &doc); err != nil {
+			t.Fatalf("updated TOML invalid: %v\n%s", err, got)
+		}
+		rl := doc["mcp_servers"].(map[string]any)["remote-linux"].(map[string]any)
+		if rl["note"] != "line1\nline2\n" {
+			t.Fatalf("multiline dotted key note was corrupted: %q\n%s", rl["note"], got)
+		}
+		if rl["url"] != "http://127.0.0.1:9333/mcp" {
+			t.Fatalf("expected url inserted after closing delimiter, got %#v\n%s", rl, got)
+		}
+		closeIdx := strings.Index(got, "\"\"\"\n")
+		urlIdx := strings.Index(got, "mcp_servers.remote-linux.url = ")
+		if closeIdx < 0 || urlIdx < 0 || urlIdx < closeIdx {
+			t.Fatalf("expected url line after closing \"\"\", got:\n%s", got)
+		}
+	})
+
+	t.Run("literal-multiline-string", func(t *testing.T) {
+		codexPath := filepath.Join(t.TempDir(), "config.toml")
+		raw := "mcp_servers.remote-linux.note = '''\nline1\nline2\n'''\n"
+		if err := os.WriteFile(codexPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installCodexMCPClient(codexPath, "http://127.0.0.1:9444/mcp"); err != nil {
+			t.Fatalf("installCodexMCPClient failed on literal multiline dotted key: %v", err)
+		}
+		gotBytes, err := os.ReadFile(codexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := toml.Unmarshal(gotBytes, &doc); err != nil {
+			t.Fatalf("updated TOML invalid: %v\n%s", err, string(gotBytes))
+		}
+		rl := doc["mcp_servers"].(map[string]any)["remote-linux"].(map[string]any)
+		if rl["note"] != "line1\nline2\n" || rl["url"] != "http://127.0.0.1:9444/mcp" {
+			t.Fatalf("unexpected parsed map: %#v\n%s", rl, string(gotBytes))
+		}
+	})
+
+	t.Run("multiline-array", func(t *testing.T) {
+		codexPath := filepath.Join(t.TempDir(), "config.toml")
+		raw := "mcp_servers.remote-linux.args = [\n  \"--flag\",\n  \"value\"\n]\n"
+		if err := os.WriteFile(codexPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := installCodexMCPClient(codexPath, "http://127.0.0.1:9555/mcp"); err != nil {
+			t.Fatalf("installCodexMCPClient failed on multiline array dotted key: %v", err)
+		}
+		gotBytes, err := os.ReadFile(codexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := toml.Unmarshal(gotBytes, &doc); err != nil {
+			t.Fatalf("updated TOML invalid: %v\n%s", err, string(gotBytes))
+		}
+		rl := doc["mcp_servers"].(map[string]any)["remote-linux"].(map[string]any)
+		if rl["url"] != "http://127.0.0.1:9555/mcp" {
+			t.Fatalf("expected url inserted after multiline array, got %#v\n%s", rl, string(gotBytes))
+		}
+	})
 }

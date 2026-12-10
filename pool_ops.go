@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,14 +11,217 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
 )
 
+const defaultMaxOutputBytes = 256 << 10
+
 type CommandResult struct {
-	Stdout, Stderr string
-	Code           int
+	Stdout, Stderr  string
+	Code            int
+	StdoutTruncated bool
+	StderrTruncated bool
+}
+
+type runOutputLimits struct {
+	stdoutBytes    int
+	stdoutKeepTail bool
+	stderrBytes    int
+	stderrKeepTail bool
+}
+
+func defaultRunOutputLimits() runOutputLimits {
+	return runOutputLimits{
+		stdoutBytes:    defaultMaxOutputBytes,
+		stdoutKeepTail: true,
+		stderrBytes:    defaultMaxOutputBytes,
+		stderrKeepTail: true,
+	}
+}
+
+// boundedOutputBuffer is an io.Writer that retains at most maxBytes of streamed
+// command output (head + circular tail when keepTail is true, or head-only when
+// keepTail is false) while discarding excess bytes without unbounded allocation.
+type boundedOutputBuffer struct {
+	headCap    int
+	tailCap    int
+	keepTail   bool
+	head       []byte
+	tail       []byte
+	tailPos    int
+	tailFull   bool
+	totalBytes int64
+	dropped    int64
+	totalRunes int64
+}
+
+func newBoundedOutputBuffer(maxBytes int, keepTail bool) *boundedOutputBuffer {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxOutputBytes
+	}
+	if !keepTail {
+		return &boundedOutputBuffer{headCap: maxBytes}
+	}
+	headCap := maxBytes / 2
+	tailCap := maxBytes - headCap
+	if headCap == 0 {
+		headCap = maxBytes
+		tailCap = 0
+	}
+	return &boundedOutputBuffer{
+		headCap:  headCap,
+		tailCap:  tailCap,
+		keepTail: tailCap > 0,
+	}
+}
+
+func countUTF8RuneStarts(p []byte) int64 {
+	var n int64
+	for _, b := range p {
+		if (b & 0xc0) != 0x80 {
+			n++
+		}
+	}
+	return n
+}
+
+func (b *boundedOutputBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if origLen == 0 {
+		return 0, nil
+	}
+	b.totalBytes += int64(origLen)
+	b.totalRunes += countUTF8RuneStarts(p)
+
+	if len(b.head) < b.headCap {
+		take := min(len(p), b.headCap-len(b.head))
+		b.head = append(b.head, p[:take]...)
+		p = p[take:]
+		if len(p) == 0 {
+			return origLen, nil
+		}
+	}
+	if !b.keepTail || b.tailCap == 0 {
+		b.dropped += int64(len(p))
+		return origLen, nil
+	}
+	if b.tail == nil {
+		initCap := min(max(len(p), 4096), b.tailCap)
+		b.tail = make([]byte, 0, initCap)
+	}
+	if !b.tailFull {
+		space := b.tailCap - len(b.tail)
+		if len(p) <= space {
+			b.tail = append(b.tail, p...)
+			return origLen, nil
+		}
+		b.tail = append(b.tail, p[:space]...)
+		p = p[space:]
+		b.tailFull = true
+		b.tailPos = 0
+	}
+	b.dropped += int64(len(p))
+	if len(p) >= b.tailCap {
+		copy(b.tail, p[len(p)-b.tailCap:])
+		b.tailPos = 0
+		return origLen, nil
+	}
+	first := min(len(p), b.tailCap-b.tailPos)
+	copy(b.tail[b.tailPos:], p[:first])
+	b.tailPos = (b.tailPos + first) % b.tailCap
+	if rem := p[first:]; len(rem) > 0 {
+		copy(b.tail[b.tailPos:], rem)
+		b.tailPos = (b.tailPos + len(rem)) % b.tailCap
+	}
+	return origLen, nil
+}
+
+func (b *boundedOutputBuffer) Truncated() bool {
+	return b.dropped > 0
+}
+
+func (b *boundedOutputBuffer) BufferedBytes() int {
+	return len(b.head) + len(b.tail)
+}
+
+func (b *boundedOutputBuffer) orderedTail() []byte {
+	if len(b.tail) == 0 {
+		return nil
+	}
+	if !b.tailFull || b.tailPos == 0 {
+		return b.tail
+	}
+	out := make([]byte, len(b.tail))
+	n := copy(out, b.tail[b.tailPos:])
+	copy(out[n:], b.tail[:b.tailPos])
+	return out
+}
+
+func trimTrailingIncompleteUTF8(p []byte) []byte {
+	for cut := 1; cut <= 3 && cut <= len(p); cut++ {
+		tail := p[len(p)-cut:]
+		if utf8.RuneStart(tail[0]) {
+			if !utf8.FullRune(tail) {
+				return p[:len(p)-cut]
+			}
+			break
+		}
+	}
+	return p
+}
+
+func trimLeadingUTF8Continuation(p []byte) []byte {
+	i := 0
+	for i < len(p) && i < 3 && !utf8.RuneStart(p[i]) {
+		i++
+	}
+	return p[i:]
+}
+
+func (b *boundedOutputBuffer) Format(maxRunes int) (string, bool) {
+	if !b.Truncated() {
+		if len(b.tail) == 0 {
+			return strings.ToValidUTF8(string(b.head), "\uFFFD"), false
+		}
+		combined := make([]byte, len(b.head)+len(b.tail))
+		copy(combined, b.head)
+		copy(combined[len(b.head):], b.tail)
+		return strings.ToValidUTF8(string(combined), "\uFFFD"), false
+	}
+	if !b.keepTail {
+		return strings.ToValidUTF8(string(trimTrailingIncompleteUTF8(b.head)), "\uFFFD"), true
+	}
+	headStr := strings.ToValidUTF8(string(trimTrailingIncompleteUTF8(b.head)), "\uFFFD")
+	tailStr := strings.ToValidUTF8(string(trimLeadingUTF8Continuation(b.orderedTail())), "\uFFFD")
+	half := maxRunes / 2
+	headRunes := utf8.RuneCountInString(headStr)
+	if headRunes > half {
+		headEnd := 0
+		for range half {
+			_, size := utf8.DecodeRuneInString(headStr[headEnd:])
+			headEnd += size
+		}
+		headStr = headStr[:headEnd]
+		headRunes = half
+	}
+	tailRunes := utf8.RuneCountInString(tailStr)
+	if tailRunes > half {
+		tailStart := len(tailStr)
+		for range half {
+			_, size := utf8.DecodeLastRuneInString(tailStr[:tailStart])
+			tailStart -= size
+		}
+		tailStr = tailStr[tailStart:]
+		tailRunes = half
+	}
+	omitted := b.totalRunes - int64(headRunes) - int64(tailRunes)
+	if omitted < 1 {
+		omitted = 1
+	}
+	return fmt.Sprintf("%s\n…[truncated %d chars]…\n%s", headStr, omitted, tailStr), true
 }
 
 var errSFTPUnavailable = errors.New("SSH server rejected the SFTP subsystem")
@@ -144,6 +346,10 @@ func (p *Pool) Run(ctx context.Context, host, command, stdin string, timeout tim
 }
 
 func (p *Pool) run(ctx context.Context, host, command, stdin string, timeout time.Duration, write, fresh bool) (CommandResult, error) {
+	return p.runWithLimits(ctx, host, command, stdin, timeout, write, fresh, defaultRunOutputLimits())
+}
+
+func (p *Pool) runWithLimits(ctx context.Context, host, command, stdin string, timeout time.Duration, write, fresh bool, limits runOutputLimits) (CommandResult, error) {
 	ctx, n, err := p.BeginRequest(ctx, host, write)
 	if err != nil {
 		return CommandResult{}, err
@@ -162,9 +368,10 @@ func (p *Pool) run(ctx context.Context, host, command, stdin string, timeout tim
 	defer cancel()
 	stop := watchOperation(operation, link, session, true)
 	defer stop()
-	var output, diagnostics bytes.Buffer
-	session.Stdout = &output
-	session.Stderr = &diagnostics
+	output := newBoundedOutputBuffer(limits.stdoutBytes, limits.stdoutKeepTail)
+	diagnostics := newBoundedOutputBuffer(limits.stderrBytes, limits.stderrKeepTail)
+	session.Stdout = output
+	session.Stderr = diagnostics
 	if stdin != "" {
 		session.Stdin = strings.NewReader(stdin)
 	}
@@ -191,9 +398,13 @@ func (p *Pool) run(ctx context.Context, host, command, stdin string, timeout tim
 	if operation.Err() != nil {
 		return CommandResult{}, operationFailure(operation, timeout)
 	}
+	stdoutText, stdoutTruncated := output.Format(maxOutputRunes)
+	stderrText, stderrTruncated := diagnostics.Format(maxOutputRunes)
 	result := CommandResult{
-		Stdout: strings.ToValidUTF8(output.String(), "\uFFFD"),
-		Stderr: strings.ToValidUTF8(diagnostics.String(), "\uFFFD"),
+		Stdout:          stdoutText,
+		Stderr:          stderrText,
+		StdoutTruncated: stdoutTruncated,
+		StderrTruncated: stderrTruncated,
 	}
 	if err != nil {
 		var exit *ssh.ExitError

@@ -23,6 +23,7 @@ import (
 
 type testExecution struct {
 	stdout string
+	stderr string
 	code   uint32
 	known  bool
 }
@@ -132,6 +133,9 @@ func (f *adminSSHFixture) session(pending ssh.NewChannel) {
 		f.seen <- request.Command
 		response := f.exec(request.Command)
 		_, _ = io.WriteString(channel, response.stdout)
+		if response.stderr != "" {
+			_, _ = io.WriteString(channel.Stderr(), response.stderr)
+		}
 		if response.known {
 			_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{response.code}))
 		}

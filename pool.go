@@ -223,7 +223,6 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 		merged.Daemon.RemoteAuth = remoteAuth
 		merged.Daemon.GPUPollInterval = gpuPollInterval
 	}
-	p.remoteAuth.Store(merged.Daemon.RemoteAuth)
 	if !maps.Equal(old.Bastions, merged.Bastions) {
 		result.Restart = append(result.Restart, "bastion")
 		merged.Bastions = maps.Clone(old.Bastions)
@@ -279,6 +278,7 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 		}
 	}
 	p.cfg = merged
+	p.remoteAuth.Store(merged.Daemon.RemoteAuth)
 	p.mu.Unlock()
 	if gpuIntervalChanged {
 		p.notifyGPUPollInterval()

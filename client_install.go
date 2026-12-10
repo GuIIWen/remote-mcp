@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -16,16 +17,178 @@ import (
 
 const mcpServerName = "remote-linux"
 
+// parseTOMLTableHeader extracts the bracketed table (`[...]`) or array-of-tables
+// (`[[...]]`) header token from a line, ignoring leading/trailing whitespace and
+// any trailing `# ...` comment outside quoted strings.
+func parseTOMLTableHeader(line string) (string, bool) {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "[") {
+		return "", false
+	}
+	isArray := strings.HasPrefix(trimmed, "[[")
+	start := 1
+	if isArray {
+		start = 2
+	}
+	var inQuote byte
+	escaped := false
+	closeIdx := -1
+	for i := start; i < len(trimmed); i++ {
+		ch := trimmed[i]
+		if inQuote != 0 {
+			if inQuote == '"' {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+			}
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			inQuote = ch
+		case '#':
+			return "", false
+		case ']':
+			if isArray {
+				if i+1 < len(trimmed) && trimmed[i+1] == ']' {
+					closeIdx = i + 2
+				} else {
+					return "", false
+				}
+			} else {
+				closeIdx = i + 1
+			}
+		}
+		if closeIdx != -1 {
+			break
+		}
+	}
+	if closeIdx == -1 {
+		return "", false
+	}
+	rest := strings.TrimSpace(trimmed[closeIdx:])
+	if rest != "" && !strings.HasPrefix(rest, "#") {
+		return "", false
+	}
+	header := trimmed[:closeIdx]
+	var check map[string]any
+	if err := toml.Unmarshal([]byte(header+"\n"), &check); err != nil {
+		return "", false
+	}
+	return header, true
+}
+
+// tomlTablePath returns the key path of a standard TOML table header (`[...]`).
+// Array-of-tables headers (`[[...]]`) return ok=false so they never match a
+// standard table target, while parseTOMLTableHeader still recognizes them as
+// starting a new section.
+func tomlTablePath(header string) ([]string, bool) {
+	trimmed := strings.TrimSpace(header)
+	if strings.HasPrefix(trimmed, "[[") {
+		return nil, false
+	}
+	var doc map[string]any
+	if err := toml.Unmarshal([]byte(trimmed+"\n"), &doc); err != nil {
+		return nil, false
+	}
+	var segments []string
+	cur := doc
+	for len(cur) == 1 {
+		var nextKey string
+		var nextVal any
+		for k, v := range cur {
+			nextKey, nextVal = k, v
+		}
+		segments = append(segments, nextKey)
+		sub, ok := nextVal.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		cur = sub
+	}
+	return segments, len(segments) > 0
+}
+
+func verifyTOMLSectionKey(raw, sectionHeader, key string, want any) error {
+	var doc map[string]any
+	if err := toml.Unmarshal([]byte(raw), &doc); err != nil {
+		return err
+	}
+	segments, ok := tomlTablePath(sectionHeader)
+	if !ok {
+		return fmt.Errorf("无效的 TOML 节头 %q", sectionHeader)
+	}
+	cur := doc
+	for _, seg := range segments {
+		sub, ok := cur[seg].(map[string]any)
+		if !ok {
+			return fmt.Errorf("更新后的 TOML 缺少节 %s", sectionHeader)
+		}
+		cur = sub
+	}
+	got, exists := cur[key]
+	if !exists {
+		return fmt.Errorf("更新后的 TOML 在节 %s 中缺少键 %q", sectionHeader, key)
+	}
+	if got != want {
+		return fmt.Errorf("更新后的 TOML 中 %s.%s = %v，期望 %v", sectionHeader, key, got, want)
+	}
+	return nil
+}
+
+func insertBeforeTrailingBlanks(lines []string, entry string) []string {
+	idx := len(lines)
+	for idx > 0 && strings.TrimSpace(lines[idx-1]) == "" {
+		idx--
+	}
+	lines = append(lines, "")
+	copy(lines[idx+1:], lines[idx:])
+	lines[idx] = entry
+	return lines
+}
+
 func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchHeaders ...string) string {
 	raw = strings.TrimPrefix(raw, "\ufeff")
 	headers := append([]string{sectionHeader}, matchHeaders...)
-	matchesHeader := func(trimmed string) bool {
+	var targetPaths [][]string
+	for _, h := range headers {
+		if segs, ok := tomlTablePath(h); ok {
+			targetPaths = append(targetPaths, segs)
+		}
+	}
+	matchesHeader := func(header string) bool {
+		if segs, ok := tomlTablePath(header); ok {
+			for _, target := range targetPaths {
+				if slices.Equal(segs, target) {
+					return true
+				}
+			}
+		}
 		for _, h := range headers {
-			if trimmed == h {
+			if header == h {
 				return true
 			}
 		}
 		return false
+	}
+	matchesKey := func(trimmed string) bool {
+		if strings.HasPrefix(trimmed, "#") {
+			return false
+		}
+		k, _, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			return false
+		}
+		k = strings.TrimSpace(k)
+		return k == key || k == strconv.Quote(key) || k == "'"+key+"'"
 	}
 
 	lineEnding := "\n"
@@ -47,29 +210,27 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
+		if header, isTable := parseTOMLTableHeader(trimmed); isTable {
 			if inSection && !wroteKey {
-				out = append(out, key+" = "+formattedValue)
+				out = insertBeforeTrailingBlanks(out, key+" = "+formattedValue)
 				wroteKey = true
 			}
-			inSection = matchesHeader(trimmed)
+			inSection = matchesHeader(header)
 			if inSection {
 				sawSection = true
 			}
 			out = append(out, line)
 			continue
 		}
-		if inSection && !wroteKey {
-			if k, _, ok := strings.Cut(trimmed, "="); ok && strings.TrimSpace(k) == key {
-				out = append(out, key+" = "+formattedValue)
-				wroteKey = true
-				continue
-			}
+		if inSection && !wroteKey && matchesKey(trimmed) {
+			out = append(out, key+" = "+formattedValue)
+			wroteKey = true
+			continue
 		}
 		out = append(out, line)
 	}
 	if inSection && !wroteKey {
-		out = append(out, key+" = "+formattedValue)
+		out = insertBeforeTrailingBlanks(out, key+" = "+formattedValue)
 		wroteKey = true
 	}
 	if !sawSection {
@@ -95,6 +256,9 @@ func updateConfigPort(configFile string, port int) error {
 		return fmt.Errorf("读取配置文件失败: %w", err)
 	}
 	updated := updateTOMLSectionKey(string(raw), "[daemon]", "port", strconv.Itoa(port))
+	if err := verifyTOMLSectionKey(updated, "[daemon]", "port", int64(port)); err != nil {
+		return fmt.Errorf("更新后的配置校验失败: %w", err)
+	}
 	if _, err := parseConfig(configFile, []byte(updated)); err != nil {
 		return fmt.Errorf("更新后的配置校验失败: %w", err)
 	}
@@ -116,6 +280,9 @@ func updateConfigGPUPollInterval(configFile string, seconds int) error {
 		return fmt.Errorf("读取配置文件失败: %w", err)
 	}
 	updated := updateTOMLSectionKey(string(raw), "[daemon]", "gpu_poll_interval", strconv.Itoa(seconds))
+	if err := verifyTOMLSectionKey(updated, "[daemon]", "gpu_poll_interval", int64(seconds)); err != nil {
+		return fmt.Errorf("更新后的配置校验失败: %w", err)
+	}
 	if _, err := parseConfig(configFile, []byte(updated)); err != nil {
 		return fmt.Errorf("更新后的配置校验失败: %w", err)
 	}
@@ -297,8 +464,7 @@ func installCodexMCPClient(path, mcpURL string) (string, error) {
 		`[mcp_servers."`+mcpServerName+`"]`,
 		`[mcp_servers.'`+mcpServerName+`']`,
 	)
-	var check map[string]any
-	if err := toml.Unmarshal([]byte(updated), &check); err != nil {
+	if err := verifyTOMLSectionKey(updated, "[mcp_servers."+mcpServerName+"]", "url", mcpURL); err != nil {
 		return "", fmt.Errorf("更新后的 Codex TOML 校验失败: %w", err)
 	}
 	if err := atomicConfigWrite(path, []byte(updated)); err != nil {

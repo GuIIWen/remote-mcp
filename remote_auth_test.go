@@ -372,3 +372,51 @@ func TestRemoteAuthHotReloadsWithoutRestartAndDesktopBackendToggles(t *testing.T
 		t.Fatal("expected live SetRemoteAuth(false) to turn off remote auth immediately")
 	}
 }
+
+func TestPoolApplyFailureLeavesRemoteAuthUnchanged(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	initialRaw := "[daemon]\nport = 8765\nremote_auth = false\n[hosts]\nallowed = [\"*\"]\n"
+	initialCfg, err := parseConfig(cfgPath, []byte(initialRaw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := newPool(initialCfg, nil)
+	defer pool.Reset()
+	if pool.RemoteAuth() {
+		t.Fatal("expected remote_auth=false initially")
+	}
+
+	// Changing remote_auth while introducing a new bastion and a host referencing it
+	// fails validateRoutes() because bastion changes are deferred until restart.
+	failingRaw := strings.Join([]string{
+		"[daemon]",
+		"port = 8765",
+		"remote_auth = true",
+		"[hosts]",
+		`allowed = ["*"]`,
+		"[bastion.corp]",
+		`host = "127.0.0.1"`,
+		"port = 22",
+		`user = "jump"`,
+		"[host.gpu01]",
+		`via = "bastion"`,
+		`bastion = "corp"`,
+		`address = "10.0.0.1"`,
+		"port = 22",
+		`user = "dev"`,
+	}, "\n")
+	nextCfg, err := parseConfig(cfgPath, []byte(failingRaw))
+	if err != nil {
+		t.Fatalf("parseConfig failed: %v", err)
+	}
+	if _, err := pool.Apply(nextCfg); err == nil {
+		t.Fatal("expected Pool.Apply to fail when a new host references a restart-deferred bastion")
+	}
+	if pool.RemoteAuth() {
+		t.Fatal("Pool.Apply mutated pool.remoteAuth despite returning an error")
+	}
+	if pool.Snapshot().Daemon.RemoteAuth {
+		t.Fatal("Pool.Apply mutated snapshot Daemon.RemoteAuth despite returning an error")
+	}
+}

@@ -13,12 +13,111 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/pkg/sftp"
 )
 
 var maxEditFileBytes int64 = maxRequestBytes
+
+type keyedLockEntry struct {
+	ch   chan struct{}
+	refs int
+}
+
+// keyedLocker serializes operations per string key with reference-counted
+// cleanup and context cancellation while waiting.
+type keyedLocker struct {
+	mu    sync.Mutex
+	locks map[string]*keyedLockEntry
+}
+
+func (k *keyedLocker) lock(ctx context.Context, key string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = make(map[string]*keyedLockEntry)
+	}
+	entry := k.locks[key]
+	if entry == nil {
+		entry = &keyedLockEntry{ch: make(chan struct{}, 1)}
+		k.locks[key] = entry
+	}
+	entry.refs++
+	k.mu.Unlock()
+
+	releaseRef := func() {
+		k.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(k.locks, key)
+		}
+		k.mu.Unlock()
+	}
+
+	select {
+	case entry.ch <- struct{}{}:
+		return func() {
+			<-entry.ch
+			releaseRef()
+		}, nil
+	case <-ctx.Done():
+		releaseRef()
+		return nil, ctx.Err()
+	}
+}
+
+func fileLockKey(host, canonicalPath string) string {
+	return host + "\x00" + canonicalPath
+}
+
+func cleanTildePath(value string) string {
+	prefix := tildePath.FindString(value)
+	if prefix == "" {
+		return path.Clean(value)
+	}
+	base := strings.TrimSuffix(prefix, "/")
+	rest := strings.TrimPrefix(value[len(prefix):], "/")
+	if rest == "" {
+		return base
+	}
+	cleaned := path.Clean("/" + rest)
+	if cleaned == "/" {
+		return base
+	}
+	return base + cleaned
+}
+
+func normalizeHopLockPath(cwd, filename string) string {
+	if path.IsAbs(filename) {
+		return path.Clean(filename)
+	}
+	if tildePath.MatchString(filename) {
+		return cleanTildePath(filename)
+	}
+	if cwd == "" || cwd == "." {
+		return path.Clean(filename)
+	}
+	if tildePath.MatchString(cwd) {
+		return cleanTildePath(strings.TrimSuffix(cwd, "/") + "/" + filename)
+	}
+	return path.Clean(path.Join(cwd, filename))
+}
+
+func maxHopReadStdoutBytes(limit int64) int {
+	if limit < 0 {
+		limit = 0
+	}
+	encoded := ((limit + 2) / 3) * 4
+	total := encoded + encoded/32 + 4096
+	if total > math.MaxInt {
+		return math.MaxInt
+	}
+	return int(total)
+}
 
 func (s *toolService) readFile(ctx context.Context, n node, a readArgs) (string, error) {
 	offset, limit := 1, maxLineCount
@@ -87,6 +186,9 @@ func (s *toolService) readShell(ctx context.Context, n node, alias, filename str
 	}
 	if r.Stdout == "" {
 		return "(empty)", nil
+	}
+	if r.StdoutTruncated {
+		return r.Stdout, nil
 	}
 	return truncateOutput(r.Stdout), nil
 }
@@ -181,14 +283,23 @@ func hopTarget(cwd, filename string) string {
 }
 
 func (s *toolService) readHopRaw(ctx context.Context, n node, alias, filename string) (string, int, error) {
+	limit := maxEditFileBytes
 	cmd := hopTarget(n.DefaultCWD, filename) +
-		`[ -f "$t" ] || exit 3; stat -c %a -- "$t" && base64 -- "$t"`
-	r, err := s.pool.Run(ctx, alias, cmd, "", s.timeout, true)
+		fmt.Sprintf(`[ -f "$t" ] || exit 3; sz=$(stat -c %%s -- "$t") || exit 1; [ "$sz" -le %d ] || exit 4; stat -c %%a -- "$t" && base64 -- "$t"`, limit)
+	r, err := s.pool.runWithLimits(ctx, alias, cmd, "", s.timeout, true, false, runOutputLimits{
+		stdoutBytes:    maxHopReadStdoutBytes(limit),
+		stdoutKeepTail: false,
+		stderrBytes:    defaultMaxOutputBytes,
+		stderrKeepTail: true,
+	})
 	if err != nil {
 		return "", 0, err
 	}
 	if r.Code == 3 {
 		return "", 0, fmt.Errorf("file not found: %s", filename)
+	}
+	if r.Code == 4 || r.StdoutTruncated {
+		return "", 0, fmt.Errorf("file %s exceeds the %d byte edit size limit", filename, limit)
 	}
 	if r.Code != 0 {
 		return "", 0, fmt.Errorf("hop read failed: %s", formatCommand(r))
@@ -204,6 +315,9 @@ func (s *toolService) readHopRaw(ctx context.Context, n node, alias, filename st
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", 0, errors.New("hop read returned invalid file content")
+	}
+	if int64(len(data)) > limit {
+		return "", 0, fmt.Errorf("file %s exceeds the %d byte edit size limit", filename, limit)
 	}
 	if !utf8.Valid(data) {
 		return "", 0, errors.New("remote file is not valid UTF-8")
@@ -236,7 +350,14 @@ func (s *toolService) writeFile(ctx context.Context, n node, a writeArgs) (strin
 	s.audit(a.Host, "write_file", a.Path)
 	var err error
 	if n.Via == "hop" {
-		err = s.writeHopRaw(ctx, n, a.Host, a.Path, a.Content, nil)
+		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+		unlock, lockErr := s.fileLocks.lock(opCtx, fileLockKey(a.Host, normalizeHopLockPath(n.DefaultCWD, a.Path)))
+		if lockErr != nil {
+			return "", lockErr
+		}
+		defer unlock()
+		err = s.writeHopRaw(opCtx, n, a.Host, a.Path, a.Content, nil)
 	} else {
 		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
@@ -249,6 +370,11 @@ func (s *toolService) writeFile(ctx context.Context, n node, a writeArgs) (strin
 			if e != nil {
 				return e
 			}
+			unlock, e := s.fileLocks.lock(ctx, fileLockKey(a.Host, name))
+			if e != nil {
+				return e
+			}
+			defer unlock()
 			mode, e := fileMode(c, name)
 			if errors.Is(e, os.ErrNotExist) {
 				mode = 0644
@@ -288,7 +414,14 @@ func (s *toolService) editFile(ctx context.Context, n node, a editArgs) (string,
 	s.audit(a.Host, "edit_file", a.Path)
 	var count int
 	if n.Via == "hop" {
-		original, mode, err := s.readHopRaw(ctx, n, a.Host, a.Path)
+		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
+		defer cancel()
+		unlock, err := s.fileLocks.lock(opCtx, fileLockKey(a.Host, normalizeHopLockPath(n.DefaultCWD, a.Path)))
+		if err != nil {
+			return "", err
+		}
+		defer unlock()
+		original, mode, err := s.readHopRaw(opCtx, n, a.Host, a.Path)
 		if err != nil {
 			return "", err
 		}
@@ -296,7 +429,7 @@ func (s *toolService) editFile(ctx context.Context, n node, a editArgs) (string,
 		if err != nil {
 			return "", err
 		}
-		if err = s.writeHopRaw(ctx, n, a.Host, a.Path, updated, &mode); err != nil {
+		if err = s.writeHopRaw(opCtx, n, a.Host, a.Path, updated, &mode); err != nil {
 			return "", err
 		}
 		count = matched
@@ -312,6 +445,11 @@ func (s *toolService) editFile(ctx context.Context, n node, a editArgs) (string,
 			if err != nil {
 				return err
 			}
+			unlock, err := s.fileLocks.lock(ctx, fileLockKey(a.Host, name))
+			if err != nil {
+				return err
+			}
+			defer unlock()
 			mode, err := fileMode(c, name)
 			if errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("file not found: %s", a.Path)

@@ -238,3 +238,106 @@ func TestDesktopBackendSetPortUpdatesListenAndConfig(t *testing.T) {
 		t.Fatalf("CurrentPort() after SaveConfig = %d, want 8801", got)
 	}
 }
+
+func TestUpdateConfigPortWithTrailingHeaderComments(t *testing.T) {
+	dir := t.TempDir()
+
+	// Case 1: [daemon] omits port, next section has trailing `# comment` and its own `port = 22`.
+	cfg1 := filepath.Join(dir, "trailing_comment.toml")
+	raw1 := strings.Join([]string{
+		"[daemon]",
+		"remote_auth = false",
+		"",
+		"[host.fixture] # comment",
+		`via = "direct"`,
+		`address = "127.0.0.1"`,
+		"port = 22",
+		`user = "fixture"`,
+		`auth = "key"`,
+		"",
+		"[hosts]",
+		`allowed = ["*"]`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(cfg1, []byte(raw1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigPort(cfg1, 9000); err != nil {
+		t.Fatalf("updateConfigPort failed: %v", err)
+	}
+	parsed1, err := loadConfig(cfg1)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if parsed1.Daemon.Port != 9000 {
+		t.Fatalf("[daemon].port = %d, want 9000", parsed1.Daemon.Port)
+	}
+	if parsed1.Nodes["fixture"].Port != 22 {
+		t.Fatalf("[host.fixture].port = %d, want 22 (must not be overwritten)", parsed1.Nodes["fixture"].Port)
+	}
+
+	// Case 2: [daemon] itself has a trailing `# comment` and omits port, followed by
+	// another commented header.
+	cfg2 := filepath.Join(dir, "daemon_comment.toml")
+	raw2 := strings.Join([]string{
+		"[daemon] # daemon section comment",
+		"remote_auth = true",
+		"",
+		`[host."node.1"] # quoted node name with trailing comment`,
+		`via = "direct"`,
+		`address = "127.0.0.1"`,
+		"port = 2222",
+		`user = "fixture"`,
+		`auth = "key"`,
+		"",
+		"[hosts]",
+		`allowed = ["*"]`,
+		"",
+	}, "\n")
+	if err := os.WriteFile(cfg2, []byte(raw2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigPort(cfg2, 9100); err != nil {
+		t.Fatalf("updateConfigPort with commented [daemon] failed: %v", err)
+	}
+	parsed2, err := loadConfig(cfg2)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	if parsed2.Daemon.Port != 9100 {
+		t.Fatalf("[daemon].port = %d, want 9100", parsed2.Daemon.Port)
+	}
+	if parsed2.Nodes["node.1"].Port != 2222 {
+		t.Fatalf(`[host."node.1"].port = %d, want 2222`, parsed2.Nodes["node.1"].Port)
+	}
+	// Updating [daemon] # comment again when port already exists should update in-place.
+	if err := updateConfigPort(cfg2, 9200); err != nil {
+		t.Fatalf("second updateConfigPort failed: %v", err)
+	}
+	parsed2b, err := loadConfig(cfg2)
+	if err != nil {
+		t.Fatalf("loadConfig second time failed: %v", err)
+	}
+	if parsed2b.Daemon.Port != 9200 || parsed2b.Nodes["node.1"].Port != 2222 {
+		t.Fatalf("unexpected ports after second update: daemon=%d node=%d", parsed2b.Daemon.Port, parsed2b.Nodes["node.1"].Port)
+	}
+
+	// Case 3: [[array_of_tables]] and quoted `#` inside table headers must also terminate [daemon].
+	raw3 := "[daemon] # comment\nremote_auth = false\n\n[[extra]] # array table\nport = 22\n\n[other.\"a#b\"] # hash in quoted header\nport = 33\n"
+	updated3 := updateTOMLSectionKey(raw3, "[daemon]", "port", "9300")
+	var doc3 map[string]any
+	if err := toml.Unmarshal([]byte(updated3), &doc3); err != nil {
+		t.Fatalf("updated TOML invalid: %v\n%s", err, updated3)
+	}
+	if err := verifyTOMLSectionKey(updated3, "[daemon]", "port", int64(9300)); err != nil {
+		t.Fatalf("verifyTOMLSectionKey failed: %v\n%s", err, updated3)
+	}
+	extras, ok := doc3["extra"].([]any)
+	if !ok || len(extras) != 1 || extras[0].(map[string]any)["port"] != int64(22) {
+		t.Fatalf("[[extra]].port was corrupted: %#v\n%s", doc3["extra"], updated3)
+	}
+	otherMap, ok := doc3["other"].(map[string]any)
+	if !ok || otherMap["a#b"].(map[string]any)["port"] != int64(33) {
+		t.Fatalf(`[other."a#b"].port was corrupted: %#v\n%s`, doc3["other"], updated3)
+	}
+}

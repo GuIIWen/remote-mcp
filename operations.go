@@ -28,10 +28,11 @@ type toolService struct {
 	timeout    time.Duration
 	background context.Context
 
-	mu       sync.Mutex
-	auditMu  sync.Mutex
-	activity []Activity
-	nextID   uint64
+	mu        sync.Mutex
+	auditMu   sync.Mutex
+	fileLocks keyedLocker
+	activity  []Activity
+	nextID    uint64
 }
 
 type execArgs struct {
@@ -258,10 +259,18 @@ func truncateOutput(s string) string {
 func formatCommand(r CommandResult) string {
 	out := []string{fmt.Sprintf("exit_code: %d", r.Code)}
 	if r.Stdout != "" {
-		out = append(out, "stdout:\n"+truncateOutput(r.Stdout))
+		stdout := r.Stdout
+		if !r.StdoutTruncated {
+			stdout = truncateOutput(stdout)
+		}
+		out = append(out, "stdout:\n"+stdout)
 	}
 	if r.Stderr != "" {
-		out = append(out, "stderr:\n"+truncateOutput(r.Stderr))
+		stderr := r.Stderr
+		if !r.StderrTruncated {
+			stderr = truncateOutput(stderr)
+		}
+		out = append(out, "stderr:\n"+stderr)
 	}
 	return strings.Join(out, "\n")
 }
@@ -367,14 +376,16 @@ func globRegex(pattern string) string {
 
 func (s *toolService) globFiles(ctx context.Context, n node, a globArgs) (string, error) {
 	const maxResults = 200
-	cmd := changeDir(n.DefaultCWD) + changeDir(a.Base) + "find . -name .git -prune -o -regextype posix-extended -regex " +
-		quoteShell(globRegex(a.Pattern)) + " -print | head -n 201"
+	// Preserve find's exit status across the pipe to head without relying on
+	// bash-only `set -o pipefail`: capture find's status via FD 3 while routing
+	// head's output to original stdout (FD 4).
+	cmd := changeDir(n.DefaultCWD) + changeDir(a.Base) +
+		`{ __rc=$({ { find . -name .git -prune -o -regextype posix-extended -regex ` +
+		quoteShell(globRegex(a.Pattern)) +
+		` -print; printf '%s\n' "$?" >&3; } | head -n 201 3>&- >&4; } 3>&1); exit "${__rc:-1}"; } 4>&1`
 	r, err := s.pool.Run(ctx, a.Host, cmd, "", s.timeout, false)
 	if err != nil {
 		return "", err
-	}
-	if r.Code != 0 {
-		return formatCommand(r), nil
 	}
 	items := []string{}
 	for _, line := range strings.Split(r.Stdout, "\n") {
@@ -382,10 +393,30 @@ func (s *toolService) globFiles(ctx context.Context, n node, a globArgs) (string
 			items = append(items, strings.TrimPrefix(line, "./"))
 		}
 	}
+	truncated := len(items) > maxResults
+	// When find produces more than 200 matches, head -n 201 exits early and find
+	// may exit with SIGPIPE (141 or -13). Treat that as normal truncation.
+	sigpipeTruncation := truncated && (r.Code == 141 || r.Code == -13)
+	if r.Code != 0 && !sigpipeTruncation {
+		return formatCommand(r), nil
+	}
+	if strings.TrimSpace(r.Stderr) != "" {
+		if len(items) == 0 {
+			return formatCommand(r), nil
+		}
+		stderr := r.Stderr
+		if !r.StderrTruncated {
+			stderr = truncateOutput(stderr)
+		}
+		if truncated {
+			return strings.Join(items[:maxResults], "\n") + "\n…[truncated to first 200 results]…\nstderr:\n" + stderr, nil
+		}
+		return strings.Join(items, "\n") + "\nstderr:\n" + stderr, nil
+	}
 	switch {
 	case len(items) == 0:
 		return "(no matches)", nil
-	case len(items) > maxResults:
+	case truncated:
 		return strings.Join(items[:maxResults], "\n") + "\n…[truncated to first 200 results]…", nil
 	default:
 		return strings.Join(items, "\n"), nil

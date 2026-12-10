@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -329,7 +330,10 @@ func (m *localKnownHostsManager) callback(ctx context.Context, targetLabel strin
 	}
 }
 
-const knownHostCertAuthorityMarker = "@cert-authority"
+const (
+	knownHostCertAuthorityMarker = "@cert-authority"
+	knownHostRevokedMarker       = "@revoked"
+)
 
 func (m *localKnownHostsManager) knownKeyTypes(endpoint string) []string {
 	m.mu.Lock()
@@ -1049,7 +1053,7 @@ func resolveBastionTarget(ctx context.Context, link *poolLink, targetHost string
 			}
 		case "userknownhostsfile":
 			rawVal := strings.TrimSpace(trimmed[len(fields[0]):])
-			files, khErr := resolveBastionKnownHostsFiles(ctx, link, rawVal)
+			files, khErr := resolveBastionKnownHostsFiles(rawVal)
 			if khErr != nil {
 				out.knownHostsErr = khErr
 				out.knownHostsFiles = nil
@@ -1147,9 +1151,7 @@ func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
 				if tok == "" || strings.EqualFold(tok, "none") || tok == "/dev/null" {
 					continue
 				}
-				if !slices.Contains(split, tok) {
-					split = append(split, tok)
-				}
+				split = append(split, tok)
 			}
 			if len(split) < 2 {
 				bareMerge = false
@@ -1183,66 +1185,60 @@ func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
 	return rawEntries
 }
 
+func normalizeBastionKnownHostsPath(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || p == "~/" {
+		return "~"
+	}
+	if strings.HasPrefix(p, "~/") {
+		cleaned := path.Clean(strings.TrimPrefix(p, "~/"))
+		if cleaned == "." {
+			return "~"
+		}
+		return "~/" + cleaned
+	}
+	return path.Clean(p)
+}
+
 // parseSSHUserKnownHostsFiles parses the value of OpenSSH `ssh -G`
 // `userknownhostsfile` output while preserving spaces inside path names
 // (because `ssh -G` strips quotes) and keeping multiple configured files.
 func parseSSHUserKnownHostsFiles(rawValue string) []string {
 	entries := parseSSHUserKnownHostsEntries(rawValue)
 	var out []string
+	var seen []string
 	for _, e := range entries {
-		if !slices.Contains(out, e.text) {
+		norm := normalizeBastionKnownHostsPath(e.text)
+		if !slices.Contains(seen, norm) {
+			seen = append(seen, norm)
 			out = append(out, e.text)
 		}
 	}
 	return out
 }
 
-func resolveBastionKnownHostsFiles(ctx context.Context, link *poolLink, rawValue string) ([]string, error) {
+func resolveBastionKnownHostsFiles(rawValue string) ([]string, error) {
 	entries := parseSSHUserKnownHostsEntries(rawValue)
 	if len(entries) == 0 {
 		return nil, nil
 	}
 	var out []string
+	var seen []string
 	for _, e := range entries {
-		if !e.bareMerge {
-			if !slices.Contains(out, e.text) {
-				out = append(out, e.text)
-			}
-			continue
+		if e.bareMerge {
+			return nil, fmt.Errorf(
+				"跳板机 ssh -G 返回的 UserKnownHostsFile (%q) 存在歧义：无法区分包含空格的单个相对路径 %q 与多个相对路径 %v，请在跳板机 SSH 配置中改为显式路径（如 ~/... 或 /...）",
+				rawValue, e.text, e.split,
+			)
 		}
-		splitChecks := make([]string, 0, len(e.split))
-		for _, tok := range e.split {
-			splitChecks = append(splitChecks, `[ -e `+shellQuote(tok)+` ]`)
+		norm := normalizeBastionKnownHostsPath(e.text)
+		if !slices.Contains(seen, norm) {
+			seen = append(seen, norm)
+			out = append(out, e.text)
 		}
-		probeCmd := fmt.Sprintf(
-			`__j=0; __s=0; if [ -e %s ]; then __j=1; fi; if %s; then __s=1; fi; printf '%%s %%s\n' "$__j" "$__s"`,
-			shellQuote(e.text),
-			strings.Join(splitChecks, " || "),
-		)
-		stdout, _, code, err := runOnBastionLink(ctx, link, probeCmd, "", 8*time.Second)
-		if err == nil && code == 0 {
-			fields := strings.Fields(stdout)
-			if len(fields) >= 2 {
-				if fields[0] == "1" && fields[1] == "0" {
-					if !slices.Contains(out, e.text) {
-						out = append(out, e.text)
-					}
-					continue
-				}
-				if fields[0] == "0" && fields[1] == "1" {
-					for _, tok := range e.split {
-						if !slices.Contains(out, tok) {
-							out = append(out, tok)
-						}
-					}
-					continue
-				}
-			}
-		}
-		return nil, fmt.Errorf(
-			"跳板机 ssh -G 返回的 UserKnownHostsFile (%q) 存在歧义：无法区分包含空格的单个相对路径 %q 与多个相对路径 %v，请在跳板机 SSH 配置中改为显式路径（如 ~/... 或 /...）",
-			rawValue, e.text, e.split,
-		)
 	}
 	return out, nil
 }
@@ -1269,8 +1265,9 @@ func bastionKnownHostSpecs(target resolvedHopTarget) []string {
 	return specs
 }
 
-func isDefaultBastionKnownHostsPath(path string) bool {
-	return path == "" || path == "~/.ssh/known_hosts"
+func isDefaultBastionKnownHostsPath(p string) bool {
+	norm := normalizeBastionKnownHostsPath(p)
+	return norm == "" || norm == "~/.ssh/known_hosts"
 }
 
 func bastionKnownHostsPathExprFor(path string) string {
@@ -1305,11 +1302,14 @@ func bastionKnownHostsLockExpr(target resolvedHopTarget) string {
 func bastionKnownHostsCheckFiles(target resolvedHopTarget) []string {
 	if len(target.knownHostsFiles) > 0 {
 		out := make([]string, 0, len(target.knownHostsFiles))
+		seen := make([]string, 0, len(target.knownHostsFiles))
 		for _, f := range target.knownHostsFiles {
 			if f == "" || strings.EqualFold(f, "none") || f == "/dev/null" {
 				continue
 			}
-			if !slices.Contains(out, f) {
+			norm := normalizeBastionKnownHostsPath(f)
+			if !slices.Contains(seen, norm) {
+				seen = append(seen, norm)
 				out = append(out, f)
 			}
 		}
@@ -1357,6 +1357,25 @@ func checkBastionKnownHost(ctx context.Context, link *poolLink, target resolvedH
 	return checkBastionKnownHostKeys(ctx, link, target, []ssh.PublicKey{serverKey})
 }
 
+func bastionHostCertPrincipalAddrs(target resolvedHopTarget) []string {
+	port := target.port
+	if port <= 0 {
+		port = 22
+	}
+	portStr := strconv.Itoa(port)
+	if target.hostKeyAlias != "" {
+		return []string{net.JoinHostPort(target.hostKeyAlias, portStr)}
+	}
+	var addrs []string
+	if target.hostname != "" {
+		addrs = append(addrs, net.JoinHostPort(target.hostname, portStr))
+	}
+	if target.sshTarget != "" && target.sshTarget != target.hostname {
+		addrs = append(addrs, net.JoinHostPort(target.sshTarget, portStr))
+	}
+	return addrs
+}
+
 func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKeys []ssh.PublicKey) (bool, string, error) {
 	if target.knownHostsErr != nil {
 		return false, "", target.knownHostsErr
@@ -1365,17 +1384,42 @@ func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resol
 	if err != nil {
 		return false, "", err
 	}
-	serverBytesList := make([][]byte, 0, len(serverKeys))
-	for _, sk := range serverKeys {
-		if sk != nil {
-			serverBytesList = append(serverBytesList, sk.Marshal())
-		}
-	}
-	oldFP := ""
-	hasEntry := false
+	specs := bastionKnownHostSpecs(target)
+	var (
+		plainKeys   []ssh.PublicKey
+		caKeys      []ssh.PublicKey
+		revokedKeys [][]byte
+	)
 	for _, rawLine := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "@") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "@") {
+			fields := strings.Fields(line)
+			if len(fields) < 4 {
+				continue
+			}
+			marker := fields[0]
+			if !strings.EqualFold(marker, knownHostCertAuthorityMarker) && !strings.EqualFold(marker, knownHostRevokedMarker) {
+				continue
+			}
+			if !knownHostLineMatchesCandidates(fields[1], specs) {
+				continue
+			}
+			keyBytes, decErr := base64.StdEncoding.DecodeString(fields[3])
+			if decErr != nil {
+				continue
+			}
+			pk, parseErr := ssh.ParsePublicKey(keyBytes)
+			if parseErr != nil {
+				continue
+			}
+			if strings.EqualFold(marker, knownHostCertAuthorityMarker) {
+				caKeys = append(caKeys, pk)
+			} else {
+				revokedKeys = append(revokedKeys, pk.Marshal())
+			}
 			continue
 		}
 		// known_hosts line format: <host> <type> <base64> [comment]
@@ -1391,9 +1435,91 @@ func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resol
 		if parseErr != nil {
 			continue
 		}
-		hasEntry = true
+		plainKeys = append(plainKeys, pk)
+	}
+
+	isRevoked := func(pk ssh.PublicKey) bool {
+		if pk == nil || len(revokedKeys) == 0 {
+			return false
+		}
+		b := pk.Marshal()
+		for _, rb := range revokedKeys {
+			if bytes.Equal(b, rb) {
+				return true
+			}
+		}
+		return false
+	}
+
+	var (
+		plainServerBytes [][]byte
+		certCount        int
+		plainCount       int
+		revokedPlain     int
+		lastCertErr      error
+	)
+	principalAddrs := bastionHostCertPrincipalAddrs(target)
+	for _, sk := range serverKeys {
+		if sk == nil {
+			continue
+		}
+		if cert, ok := sk.(*ssh.Certificate); ok {
+			certCount++
+			if isRevoked(cert) || isRevoked(cert.Key) || isRevoked(cert.SignatureKey) {
+				return false, "", errors.New("目标主机密钥已被跳板机 known_hosts 吊销 (@revoked)")
+			}
+			checker := &ssh.CertChecker{
+				IsHostAuthority: func(auth ssh.PublicKey, _ string) bool {
+					if auth == nil {
+						return false
+					}
+					authBytes := auth.Marshal()
+					for _, ca := range caKeys {
+						if bytes.Equal(authBytes, ca.Marshal()) {
+							return true
+						}
+					}
+					return false
+				},
+				IsRevoked: func(c *ssh.Certificate) bool {
+					return isRevoked(c) || isRevoked(c.Key) || isRevoked(c.SignatureKey)
+				},
+			}
+			if len(principalAddrs) == 0 {
+				lastCertErr = errors.New("目标主机标识为空")
+				continue
+			}
+			for _, addr := range principalAddrs {
+				if checkErr := checker.CheckHostKey(addr, nil, cert); checkErr == nil {
+					return true, "", nil
+				} else {
+					lastCertErr = checkErr
+				}
+			}
+			continue
+		}
+		plainCount++
+		if isRevoked(sk) {
+			revokedPlain++
+			continue
+		}
+		plainServerBytes = append(plainServerBytes, sk.Marshal())
+	}
+
+	if certCount > 0 && plainCount == 0 {
+		if lastCertErr == nil {
+			lastCertErr = errors.New("主机证书未被跳板机 known_hosts 中的 @cert-authority 信任")
+		}
+		return false, "", fmt.Errorf("跳板机 known_hosts 主机证书校验失败: %w", lastCertErr)
+	}
+	if plainCount > 0 && revokedPlain == plainCount {
+		return false, "", errors.New("目标主机密钥已被跳板机 known_hosts 吊销 (@revoked)")
+	}
+
+	oldFP := ""
+	for _, pk := range plainKeys {
 		pkBytes := pk.Marshal()
-		for _, sb := range serverBytesList {
+		for _, sb := range plainServerBytes {
 			if bytes.Equal(pkBytes, sb) {
 				return true, "", nil
 			}
@@ -1402,7 +1528,7 @@ func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resol
 			oldFP = ssh.FingerprintSHA256(pk)
 		}
 	}
-	if !hasEntry {
+	if len(plainKeys) == 0 {
 		return false, "", nil
 	}
 	return false, oldFP, nil
@@ -1416,6 +1542,7 @@ func bastionKnownHostKeyTypes(ctx context.Context, link *poolLink, target resolv
 	if err != nil {
 		return nil
 	}
+	specs := bastionKnownHostSpecs(target)
 	var types []string
 	hasCertAuthority := false
 	for _, rawLine := range strings.Split(stdout, "\n") {
@@ -1425,8 +1552,12 @@ func bastionKnownHostKeyTypes(ctx context.Context, link *poolLink, target resolv
 		}
 		if strings.HasPrefix(line, "@") {
 			fields := strings.Fields(line)
-			if len(fields) >= 4 && strings.EqualFold(fields[0], knownHostCertAuthorityMarker) {
-				hasCertAuthority = true
+			if len(fields) >= 4 && strings.EqualFold(fields[0], knownHostCertAuthorityMarker) && knownHostLineMatchesCandidates(fields[1], specs) {
+				if keyBytes, decErr := base64.StdEncoding.DecodeString(fields[3]); decErr == nil {
+					if _, parseErr := ssh.ParsePublicKey(keyBytes); parseErr == nil {
+						hasCertAuthority = true
+					}
+				}
 			}
 			continue
 		}
@@ -1513,6 +1644,10 @@ func buildBastionReplaceKnownHostScript(origHash string) string {
 }
 
 func buildBastionReplaceKnownHostScriptForTarget(target resolvedHopTarget, origHash string) string {
+	return buildBastionReplaceKnownHostScriptForTargetWithPrimary(target, "", origHash)
+}
+
+func buildBastionReplaceKnownHostScriptForTargetWithPrimary(target resolvedHopTarget, primaryPath, origHash string) string {
 	var casCheck string
 	if origHash == bastionKnownHostsMissingSentinel {
 		casCheck = `if [ -e "$f" ]; then exit 42; fi
@@ -1520,15 +1655,24 @@ func buildBastionReplaceKnownHostScriptForTarget(target resolvedHopTarget, origH
 	} else {
 		casCheck = shellVerifySHA256Script("$f", origHash) + "\n"
 	}
+	sameFileEarlyCheck := ""
+	sameFileLockedCheck := ""
+	if primaryPath != "" {
+		sameFileEarlyCheck = `pf=` + bastionKnownHostsPathExprFor(primaryPath) + `
+if [ "$f" -ef "$pf" ] 2>/dev/null; then exit 0; fi
+`
+		sameFileLockedCheck = `if [ "$f" -ef "$pf" ] 2>/dev/null; then exit 0; fi
+`
+	}
 	return `set -e
 umask 077
 f=` + bastionKnownHostsPathExpr(target) + `
-d=$(dirname -- "$f")
+` + sameFileEarlyCheck + `d=$(dirname -- "$f")
 mkdir -p "$d"
 tmp=$(mktemp "$d/.known_hosts.XXXXXX")
 ` + bastionKnownHostsTrapScript(bastionKnownHostsLockExpr(target)) + `cat > "$tmp"
 chmod 600 "$tmp"
-` + bastionKnownHostsAcquireLockScript() + casCheck + `mv -f -- "$tmp" "$f"
+` + bastionKnownHostsAcquireLockScript() + sameFileLockedCheck + casCheck + `mv -f -- "$tmp" "$f"
 `
 }
 
@@ -1561,24 +1705,31 @@ func replaceBastionKnownHost(ctx context.Context, link *poolLink, target resolve
 	literalSpecs := target.hostKeyAlias != ""
 	// Update the primary file FIRST so a failure (e.g. read-only primary file)
 	// never leaves secondary UserKnownHostsFile entries stripped.
-	if err := replaceBastionKnownHostFile(ctx, link, files[0], specs, serverKey, true, literalSpecs); err != nil {
+	if err := replaceBastionKnownHostFile(ctx, link, files[0], "", specs, serverKey, true, literalSpecs); err != nil {
 		return err
 	}
 	for _, secFile := range files[1:] {
-		if err := replaceBastionKnownHostFile(ctx, link, secFile, specs, serverKey, false, literalSpecs); err != nil {
+		if err := replaceBastionKnownHostFile(ctx, link, secFile, files[0], specs, serverKey, false, literalSpecs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func replaceBastionKnownHostFile(ctx context.Context, link *poolLink, filePath string, specs []string, serverKey ssh.PublicKey, appendNew bool, literalSpecs bool) error {
+func replaceBastionKnownHostFile(ctx context.Context, link *poolLink, filePath, primaryPath string, specs []string, serverKey ssh.PublicKey, appendNew bool, literalSpecs bool) error {
 	fileTarget := resolvedHopTarget{knownHostsFile: filePath}
-	readCmd := `f=` + bastionKnownHostsPathExpr(fileTarget) + `; if [ ! -e "$f" ]; then exit 3; fi; cat -- "$f"`
+	readCmd := `f=` + bastionKnownHostsPathExpr(fileTarget) + `; `
+	if primaryPath != "" {
+		readCmd += `pf=` + bastionKnownHostsPathExprFor(primaryPath) + `; if [ "$f" -ef "$pf" ] 2>/dev/null; then exit 4; fi; `
+	}
+	readCmd += `if [ ! -e "$f" ]; then exit 3; fi; cat -- "$f"`
 	for attempt := 0; attempt < maxBastionKnownHostsRetries; attempt++ {
 		existing, stderr, code, err := runOnBastionLink(ctx, link, readCmd, "", 10*time.Second)
 		if err != nil {
 			return err
+		}
+		if code == 4 && primaryPath != "" {
+			return nil
 		}
 		origHash := bastionKnownHostsMissingSentinel
 		if code == 3 {
@@ -1608,7 +1759,7 @@ func replaceBastionKnownHostFile(ctx context.Context, link *poolLink, filePath s
 				return nil
 			}
 		}
-		writeScript := buildBastionReplaceKnownHostScriptForTarget(fileTarget, origHash)
+		writeScript := buildBastionReplaceKnownHostScriptForTargetWithPrimary(fileTarget, primaryPath, origHash)
 		_, stderr, code, err = runOnBastionLink(ctx, link, "sh -c "+shellQuote(writeScript), updated, 10*time.Second)
 		if err != nil {
 			return err
@@ -1957,9 +2108,9 @@ func filterKeysByAllowedAlgos(keys []ssh.PublicKey, allowedAlgos []string) []ssh
 // trustedKeyTypes already in known_hosts to the front so multi-key hosts do
 // not trigger false mismatches while preserving host certificate and fallback
 // algorithms for real key-type rotation.
-func prioritizeHostKeyAlgos(trustedKeyTypes []string, configuredAlgos []string) []string {
+func prioritizeHostKeyAlgos(trustedKeyTypes []string, configuredAlgos []string) ([]string, error) {
 	if len(trustedKeyTypes) == 0 && len(configuredAlgos) == 0 {
-		return nil
+		return nil, nil
 	}
 	var base []string
 	if len(configuredAlgos) > 0 {
@@ -1968,12 +2119,14 @@ func prioritizeHostKeyAlgos(trustedKeyTypes []string, configuredAlgos []string) 
 				base = append(base, a)
 			}
 		}
-	}
-	if len(base) == 0 {
+		if len(base) == 0 {
+			return nil, fmt.Errorf("跳板机 HostKeyAlgorithms (%s) 与 Go SSH 支持的主机密钥算法无交集", strings.Join(configuredAlgos, ","))
+		}
+	} else {
 		base = append([]string(nil), defaultGoHostKeyAlgos...)
 	}
 	if len(trustedKeyTypes) == 0 {
-		return base
+		return base, nil
 	}
 	var preferred []string
 	for _, kt := range trustedKeyTypes {
@@ -1984,7 +2137,7 @@ func prioritizeHostKeyAlgos(trustedKeyTypes []string, configuredAlgos []string) 
 		}
 	}
 	if len(preferred) == 0 {
-		return base
+		return base, nil
 	}
 	out := make([]string, 0, len(base))
 	out = append(out, preferred...)
@@ -1993,7 +2146,7 @@ func prioritizeHostKeyAlgos(trustedKeyTypes []string, configuredAlgos []string) 
 			out = append(out, a)
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (b *desktopBackend) SetupSSHKeys(
@@ -2273,7 +2426,11 @@ func (b *desktopBackend) provisionOneTarget(
 		buildVerify := func(onPrompt func(waiting bool)) ssh.HostKeyCallback {
 			return localKH.callback(ctx, label, onPrompt)
 		}
-		hostKeyAlgos := prioritizeHostKeyAlgos(localKH.knownKeyTypes(endpoint), nil)
+		hostKeyAlgos, algoErr := prioritizeHostKeyAlgos(localKH.knownKeyTypes(endpoint), nil)
+		if algoErr != nil {
+			res.Error = algoErr.Error()
+			return res
+		}
 
 		// If no password supplied, try verifying whether local key already works.
 		if password == "" {
@@ -2302,7 +2459,11 @@ func (b *desktopBackend) provisionOneTarget(
 			return res
 		}
 		// Verify key-only login works.
-		verifyAlgos := prioritizeHostKeyAlgos(localKH.knownKeyTypes(endpoint), nil)
+		verifyAlgos, algoErr := prioritizeHostKeyAlgos(localKH.knownKeyTypes(endpoint), nil)
+		if algoErr != nil {
+			res.Error = algoErr.Error()
+			return res
+		}
 		if _, err := dialAndRunSSH(ctx, dial, endpoint, user, []ssh.AuthMethod{ssh.PublicKeys(localSigner)}, buildVerify, verifyAlgos, "true", "", sshProvisionTimeout); err != nil {
 			res.Error = fmt.Sprintf("公钥已写入(%s)，但本机私钥回连验证失败: %v", state, err)
 			return res
@@ -2386,7 +2547,11 @@ func (b *desktopBackend) provisionOneTarget(
 		dialViaBastion := func(dialCtx context.Context, addr string) (net.Conn, error) {
 			return bastionLink.client.DialContext(dialCtx, "tcp", addr)
 		}
-		bastionHostKeyAlgos := prioritizeHostKeyAlgos(bastionKnownHostKeyTypes(ctx, bastionLink, resolved), resolved.hostKeyAlgos)
+		bastionHostKeyAlgos, algoErr := prioritizeHostKeyAlgos(bastionKnownHostKeyTypes(ctx, bastionLink, resolved), resolved.hostKeyAlgos)
+		if algoErr != nil {
+			res.Error = algoErr.Error()
+			return res
+		}
 		tunnelOut, tunnelErr := dialAndRunSSH(ctx, dialViaBastion, endpoint, loginUser, oneShotPasswordAuth(password), buildVerifyBastion, bastionHostKeyAlgos, "sh -s", authorizedKeyScript(bastionPubKey), sshProvisionTimeout)
 		if tunnelErr == nil {
 			fields := strings.Fields(tunnelOut)

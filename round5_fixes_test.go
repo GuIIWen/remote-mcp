@@ -39,16 +39,11 @@ func makeStubScript(t *testing.T, dir, name, body string) {
 	}
 }
 
-// buildMinimalNoSHA256BinDir creates a directory containing thin sh wrappers for
-// all utilities needed by hop/bastion write scripts EXCEPT sha256sum, shasum, and openssl.
-func buildMinimalNoSHA256BinDir(t *testing.T, shPath string) string {
+// buildMinimalBinDir creates a directory containing thin sh wrappers for
+// the requested utilities so tests can control PATH deterministically.
+func buildMinimalBinDir(t *testing.T, shPath string, tools []string) string {
 	t.Helper()
 	binDir := t.TempDir()
-	tools := []string{
-		"dirname", "basename", "mktemp", "rm", "base64", "chmod", "mv",
-		"stat", "mkdir", "rmdir", "tr", "cat", "date", "find", "grep",
-		"sleep", "cut", "cksum", "awk", "touch", "tail", "readlink",
-	}
 	resolveCmd := `for c in ` + strings.Join(tools, " ") + `; do p=$(command -v "$c" 2>/dev/null || true); if [ -n "$p" ]; then printf '%s=%s\n' "$c" "$p"; fi; done`
 	stdout, stderr, code := runShellScript(shPath, resolveCmd, "", nil)
 	if code != 0 {
@@ -62,6 +57,54 @@ func buildMinimalNoSHA256BinDir(t *testing.T, shPath string) string {
 		makeStubScript(t, binDir, name, `exec `+shellQuote(target)+` "$@"`)
 	}
 	return binDir
+}
+
+// buildMinimalNoSHA256BinDir creates a directory containing thin sh wrappers for
+// all utilities needed by hop/bastion write scripts EXCEPT sha256sum, shasum, and openssl.
+func buildMinimalNoSHA256BinDir(t *testing.T, shPath string) string {
+	t.Helper()
+	return buildMinimalBinDir(t, shPath, []string{
+		"dirname", "basename", "mktemp", "rm", "base64", "chmod", "mv",
+		"stat", "mkdir", "rmdir", "tr", "cat", "date", "find", "grep",
+		"sleep", "cut", "cksum", "awk", "touch", "tail", "readlink", "ps",
+	})
+}
+
+// buildNoFlockPathPrefix returns a POSIX sh PATH assignment prefix that
+// guarantees `command -v flock` fails (forcing the mkdir fallback path even on
+// Linux hosts with flock installed), using symlinks when possible to avoid
+// per-invocation shell wrapper overhead.
+func buildNoFlockPathPrefix(t *testing.T, shPath string) string {
+	t.Helper()
+	if _, _, code := runShellScript(shPath, `command -v flock >/dev/null 2>&1`, "", nil); code != 0 {
+		return ""
+	}
+	tools := []string{
+		"dirname", "basename", "mktemp", "rm", "base64", "chmod", "mv",
+		"stat", "mkdir", "rmdir", "tr", "cat", "date", "find", "grep",
+		"sleep", "cut", "cksum", "awk", "touch", "tail", "readlink", "ps",
+		"sha256sum", "shasum", "openssl",
+	}
+	binDir := t.TempDir()
+	resolveCmd := `for c in ` + strings.Join(tools, " ") + `; do p=$(command -v "$c" 2>/dev/null || true); if [ -n "$p" ]; then printf '%s=%s\n' "$c" "$p"; fi; done`
+	stdout, stderr, code := runShellScript(shPath, resolveCmd, "", nil)
+	if code != 0 {
+		t.Fatalf("failed to resolve coreutils for no-flock PATH test (code=%d): %s", code, stderr)
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		name, target, ok := strings.Cut(strings.TrimSpace(line), "=")
+		if !ok || name == "" || target == "" {
+			continue
+		}
+		if err := os.Symlink(target, filepath.Join(binDir, name)); err != nil {
+			makeStubScript(t, binDir, name, `exec `+shellQuote(target)+` "$@"`)
+		}
+	}
+	prefix := `PATH=` + shellQuote(toPOSIXShellPath(binDir)) + `; export PATH; `
+	if _, _, checkCode := runShellScript(shPath, prefix+`command -v flock >/dev/null 2>&1`, "", nil); checkCode == 0 {
+		t.Fatal("expected no-flock PATH prefix to hide flock")
+	}
+	return prefix
 }
 
 func TestSHA256CASFailClosedHopAndBastion(t *testing.T) {
@@ -209,6 +252,7 @@ func TestSHA256CASFailClosedHopAndBastion(t *testing.T) {
 
 func TestStaleMkdirLockdirRecovery(t *testing.T) {
 	shPath := findPOSIXShell(t)
+	noFlockPrefix := buildNoFlockPathPrefix(t, shPath)
 	staleTime := time.Now().Add(-5 * time.Minute)
 
 	t.Run("hop-write-reclaims-stale-lockdir", func(t *testing.T) {
@@ -233,7 +277,7 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 
 		mode := 0o644
 		beforeSum := sha256.Sum256([]byte("before\n"))
-		script := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+		script := noFlockPrefix + buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
 		_, stderr, code := runShellScript(shPath, script, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
 		if code != 0 {
 			t.Fatalf("expected hop write to reclaim stale lockdir, got code=%d stderr=%q", code, stderr)
@@ -267,7 +311,7 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		env := []string{"HOME=" + filepath.ToSlash(fakeHome)}
-		script := buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel)
+		script := noFlockPrefix + buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel)
 		_, stderr, code := runShellScript(shPath, script, "host-new ssh-ed25519 AAAA\n", env)
 		if code != 0 {
 			t.Fatalf("expected bastion known_hosts write to reclaim stale lockdir, got code=%d stderr=%q", code, stderr)
@@ -306,6 +350,7 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 		writeCmd := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
 		staleTouchStamp := staleTime.Format("200601021504.05")
 		wrapper := fmt.Sprintf(`
+%s
 __holder_pid="$$"
 printf '%%s\n' "$__holder_pid" > %s/pid
 touch -t %s -- %s
@@ -313,7 +358,7 @@ touch -t %s -- %s
   sleep() { :; }
   %s
 )
-`, shellQuote(shLockDir), staleTouchStamp, shellQuote(shLockDir), writeCmd)
+`, noFlockPrefix, shellQuote(shLockDir), staleTouchStamp, shellQuote(shLockDir), writeCmd)
 
 		_, stderr, code := runShellScript(shPath, wrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
 		if code == 0 {
@@ -325,6 +370,75 @@ touch -t %s -- %s
 		}
 		if _, err := os.Stat(staleLockDir); err != nil {
 			t.Fatalf("expected live writer lockdir to remain intact, stat err=%v", err)
+		}
+	})
+
+	t.Run("stale-mtime-lockdir-with-eperm-pid-is-not-stolen", func(t *testing.T) {
+		dir := t.TempDir()
+		shDir := toPOSIXShellPath(dir)
+		target := filepath.Join(dir, "target.txt")
+		if err := os.WriteFile(target, []byte("before\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		nameSum := sha256.Sum256([]byte("target.txt"))
+		staleLockDir := filepath.Join(dir, ".mcp-lock-"+hex.EncodeToString(nameSum[:])+".d")
+		if err := os.Mkdir(staleLockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Non-existent PID ensures /proc/$pid does not exist; stub ps to fail
+		// (simulating hidepid/restricted ps) and stub kill to return EPERM.
+		if err := os.WriteFile(filepath.Join(staleLockDir, "pid"), []byte("999999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(staleLockDir, staleTime, staleTime); err != nil {
+			t.Fatal(err)
+		}
+
+		mode := 0o644
+		beforeSum := sha256.Sum256([]byte("before\n"))
+		writeCmd := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+		epermWrapper := fmt.Sprintf(`
+%s
+ps() { return 1; }
+kill() {
+  echo "kill: ($2) - Operation not permitted" >&2
+  return 1
+}
+sleep() { :; }
+%s
+`, noFlockPrefix, writeCmd)
+
+		_, stderr, code := runShellScript(shPath, epermWrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+		if code == 0 {
+			t.Fatalf("expected hop write to treat EPERM from kill -0 as ALIVE and refuse stealing lock, got code=0 stderr=%q", stderr)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "before\n" {
+			t.Fatalf("expected target file untouched when kill -0 returns EPERM: got=%q err=%v", string(got), err)
+		}
+		if _, err := os.Stat(staleLockDir); err != nil {
+			t.Fatalf("expected lockdir held by another user (EPERM) to remain intact, stat err=%v", err)
+		}
+
+		// Control check: when kill -0 instead reports ESRCH ("No such process")
+		// with no /proc/$pid and failing ps, the stale lockdir IS reclaimed.
+		esrchWrapper := fmt.Sprintf(`
+%s
+ps() { return 1; }
+kill() {
+  echo "kill: ($2) - No such process" >&2
+  return 1
+}
+sleep() { :; }
+%s
+`, noFlockPrefix, writeCmd)
+		_, stderr, code = runShellScript(shPath, esrchWrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+		if code != 0 {
+			t.Fatalf("expected ESRCH control check to reclaim stale lockdir, got code=%d stderr=%q", code, stderr)
+		}
+		got, err = os.ReadFile(target)
+		if err != nil || string(got) != "after\n" {
+			t.Fatalf("expected target file updated after ESRCH stale reclaim: got=%q err=%v", string(got), err)
 		}
 	})
 
@@ -349,7 +463,7 @@ touch -t %s -- %s
 
 		mode := 0o644
 		beforeSum := sha256.Sum256([]byte("before\n"))
-		script := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+		script := noFlockPrefix + buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
 		start := time.Now()
 		_, stderr, code := runShellScript(shPath, script, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
 		elapsed := time.Since(start)
@@ -385,7 +499,7 @@ touch -t %s -- %s
 			}
 		}
 		env := []string{"HOME=" + filepath.ToSlash(fakeHome)}
-		script := buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel)
+		script := noFlockPrefix + buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel)
 		start := time.Now()
 		_, stderr, code := runShellScript(shPath, script, "host-new ssh-ed25519 AAAA\n", env)
 		elapsed := time.Since(start)

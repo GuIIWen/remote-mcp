@@ -469,6 +469,11 @@ func shellMkdirLockLoopScript() string {
 		`rmdir -- "$__lk_reclaim" 2>/dev/null || true; ` +
 		`__lk_reclaim=""; ` +
 		`if [ -n "$__lkd" ]; then break; fi; ` +
+		`elif __lk_is_stale "$__lk_reclaim_path"; then ` +
+		`if mv -- "$__lk_reclaim_path" "$__lk_reclaim_path.stale.$$.$__n" 2>/dev/null; then ` +
+		`rmdir -- "$__lk_reclaim_path.stale.$$.$__n" 2>/dev/null || true; ` +
+		`continue; ` +
+		`fi; ` +
 		`fi; ` +
 		`fi; ` +
 		`sleep 0.05 2>/dev/null || sleep 1; ` +

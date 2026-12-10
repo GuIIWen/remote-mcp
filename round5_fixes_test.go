@@ -281,6 +281,84 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("hop-write-reclaims-stale-lockdir-and-stale-reclaim", func(t *testing.T) {
+		dir := t.TempDir()
+		shDir := toPOSIXShellPath(dir)
+		target := filepath.Join(dir, "target.txt")
+		if err := os.WriteFile(target, []byte("before\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		nameSum := sha256.Sum256([]byte("target.txt"))
+		staleLockDir := filepath.Join(dir, ".mcp-lock-"+hex.EncodeToString(nameSum[:])+".d")
+		staleReclaimDir := staleLockDir + ".reclaim"
+		for _, p := range []string{staleLockDir, staleReclaimDir} {
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(p, staleTime, staleTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		mode := 0o644
+		beforeSum := sha256.Sum256([]byte("before\n"))
+		script := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+		_, stderr, code := runShellScript(shPath, script, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+		if code != 0 {
+			t.Fatalf("expected hop write to reclaim stale lockdir and stale reclaim dir, got code=%d stderr=%q", code, stderr)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "after\n" {
+			t.Fatalf("unexpected target content after stale reclaim recovery: got=%q err=%v", string(got), err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".mcp-") {
+				t.Fatalf("left behind stale/lock/reclaim artifact %q", e.Name())
+			}
+		}
+	})
+
+	t.Run("bastion-known-hosts-reclaims-stale-lockdir-and-stale-reclaim", func(t *testing.T) {
+		fakeHome := t.TempDir()
+		sshDir := filepath.Join(fakeHome, ".ssh")
+		if err := os.MkdirAll(sshDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		staleLockDir := filepath.Join(sshDir, ".known_hosts.remote-mcp.lock.d")
+		staleReclaimDir := staleLockDir + ".reclaim"
+		for _, p := range []string{staleLockDir, staleReclaimDir} {
+			if err := os.Mkdir(p, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(p, staleTime, staleTime); err != nil {
+				t.Fatal(err)
+			}
+		}
+		env := []string{"HOME=" + filepath.ToSlash(fakeHome)}
+		script := buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel)
+		_, stderr, code := runShellScript(shPath, script, "host-new ssh-ed25519 AAAA\n", env)
+		if code != 0 {
+			t.Fatalf("expected bastion known_hosts write to reclaim stale lockdir and stale reclaim dir, got code=%d stderr=%q", code, stderr)
+		}
+		got, err := os.ReadFile(filepath.Join(sshDir, "known_hosts"))
+		if err != nil || string(got) != "host-new ssh-ed25519 AAAA\n" {
+			t.Fatalf("unexpected known_hosts content: got=%q err=%v", string(got), err)
+		}
+		entries, err := os.ReadDir(sshDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if e.Name() != "known_hosts" {
+				t.Fatalf("left behind artifact in .ssh: %q", e.Name())
+			}
+		}
+	})
 }
 
 func TestStaleMkdirLockdirConcurrentReclaimPreservesMutualExclusion(t *testing.T) {

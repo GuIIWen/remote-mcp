@@ -455,6 +455,7 @@ func shellMkdirLockLoopScript() string {
 		`else ` +
 		`find "$1" -maxdepth 0 -mmin +2 2>/dev/null | grep -q . || return 1; ` +
 		`fi; ` +
+		`if [ -e "$1/pid" ] && [ ! -r "$1/pid" ]; then return 1; fi; ` +
 		`__pid=""; [ -r "$1/pid" ] && read -r __pid < "$1/pid" 2>/dev/null || true; ` +
 		`case "$__pid" in ''|*[!0-9]*|0) ;; *) ` +
 		`if [ -d "/proc/$__pid" ] 2>/dev/null; then return 1; fi; ` +

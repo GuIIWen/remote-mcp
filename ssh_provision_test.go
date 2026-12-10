@@ -2384,9 +2384,10 @@ func TestBastionCustomUserKnownHostsFileAndHostKeyAlias(t *testing.T) {
 
 func TestParseSSHUserKnownHostsFiles(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  string
-		want []string
+		name    string
+		raw     string
+		want    []string
+		wantErr bool
 	}{
 		{
 			name: "default dual paths",
@@ -2394,19 +2395,19 @@ func TestParseSSHUserKnownHostsFiles(t *testing.T) {
 			want: []string{"~/.ssh/known_hosts", "~/.ssh/known_hosts2"},
 		},
 		{
-			name: "single path with spaces",
-			raw:  "/tmp/my dir/known hosts",
-			want: []string{"/tmp/my dir/known hosts"},
+			name:    "unquoted rooted path with trailing non-rooted token is ambiguous",
+			raw:     "/tmp/my dir/known hosts",
+			wantErr: true,
 		},
 		{
-			name: "multiple paths with spaces",
-			raw:  "~/my dir/kh1 ~/.ssh/kh2",
-			want: []string{"~/my dir/kh1", "~/.ssh/kh2"},
+			name:    "unquoted dot-relative path with space is ambiguous",
+			raw:     "./a b",
+			wantErr: true,
 		},
 		{
-			name: "none and space path",
-			raw:  "none /tmp/space dir/kh",
-			want: []string{"/tmp/space dir/kh"},
+			name:    "unquoted home path with space is ambiguous",
+			raw:     "~/my dir/kh1 ~/.ssh/kh2",
+			wantErr: true,
 		},
 		{
 			name: "dev null filtered",
@@ -2414,26 +2415,40 @@ func TestParseSSHUserKnownHostsFiles(t *testing.T) {
 			want: []string{"~/.ssh/kh2"},
 		},
 		{
-			name: "quoted paths",
+			name: "quoted paths with spaces",
 			raw:  `"/tmp/my dir/kh1" '~/.ssh/kh 2'`,
 			want: []string{"/tmp/my dir/kh1", "~/.ssh/kh 2"},
 		},
 		{
-			name: "relative and percent token paths",
-			raw:  "./my dir/kh1 %d/.ssh/known_hosts",
-			want: []string{"./my dir/kh1", "%d/.ssh/known_hosts"},
+			name: "multiple rooted and percent token paths",
+			raw:  "./kh1 %d/.ssh/known_hosts",
+			want: []string{"./kh1", "%d/.ssh/known_hosts"},
 		},
 		{
 			name: "only none",
 			raw:  "none",
 			want: nil,
 		},
+		{
+			name: "preserves parent traversal across potential symlinks",
+			raw:  "~/kh ~/link/../kh",
+			want: []string{"~/kh", "~/link/../kh"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parseSSHUserKnownHostsFiles(tc.raw)
+			got, err := resolveBastionKnownHostsFiles(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("resolveBastionKnownHostsFiles(%q) expected ambiguity error, got %#v", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("resolveBastionKnownHostsFiles(%q) unexpected error: %v", tc.raw, err)
+			}
 			if !slices.Equal(got, tc.want) {
-				t.Fatalf("parseSSHUserKnownHostsFiles(%q) = %#v, want %#v", tc.raw, got, tc.want)
+				t.Fatalf("resolveBastionKnownHostsFiles(%q) = %#v, want %#v", tc.raw, got, tc.want)
 			}
 		})
 	}
@@ -2723,8 +2738,8 @@ func TestBastionAmbiguousBareRelativeUserKnownHostsFile(t *testing.T) {
 			{raw: "custom_kh", want: []string{"custom_kh"}},
 			{raw: "~/.ssh/known_hosts ~/.ssh/known_hosts2", want: []string{"~/.ssh/known_hosts", "~/.ssh/known_hosts2"}},
 			{raw: "/tmp/kh1 /tmp/kh2", want: []string{"/tmp/kh1", "/tmp/kh2"}},
-			{raw: "~/my dir/known hosts", want: []string{"~/my dir/known hosts"}},
-			{raw: "/tmp/my dir/kh", want: []string{"/tmp/my dir/kh"}},
+			{raw: `"~/my dir/known hosts"`, want: []string{"~/my dir/known hosts"}},
+			{raw: `"/tmp/my dir/kh"`, want: []string{"/tmp/my dir/kh"}},
 			{raw: `"primary secondary"`, want: []string{"primary secondary"}},
 		}
 		for _, tc := range cases {
@@ -2734,6 +2749,14 @@ func TestBastionAmbiguousBareRelativeUserKnownHostsFile(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("resolveBastionKnownHostsFiles(%q) = %#v, want %#v", tc.raw, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("unquoted-rooted-ambiguous-spaces-fail-closed", func(t *testing.T) {
+		for _, raw := range []string{"/tmp/a b", "./a b", "~/my dir/kh"} {
+			if got, err := resolveBastionKnownHostsFiles(raw); err == nil {
+				t.Fatalf("resolveBastionKnownHostsFiles(%q) expected ambiguity error, got %#v", raw, got)
 			}
 		}
 	})
@@ -3544,6 +3567,38 @@ func TestBastionTunnelHostCertificateVerification(t *testing.T) {
 		}
 		if matched, _, err := checkBastionKnownHost(context.Background(), link, target, hostSigner.PublicKey()); err == nil || matched {
 			t.Fatalf("expected revoked plain host key to be rejected, got matched=%v err=%v", matched, err)
+		}
+	})
+
+	t.Run("alias-only-cert-principal-and-ca-rejected-when-hostname-differs", func(t *testing.T) {
+		aliasOnlyCert := &ssh.Certificate{
+			Key:             hostSigner.PublicKey(),
+			Serial:          8,
+			CertType:        ssh.HostCert,
+			KeyId:           "alias-only-cert",
+			ValidPrincipals: []string{"alias-only-node"},
+			ValidAfter:      0,
+			ValidBefore:     ssh.CertTimeInfinity,
+		}
+		if err := aliasOnlyCert.SignCert(rand.Reader, caSigner); err != nil {
+			t.Fatalf("SignCert failed: %v", err)
+		}
+		aliasSpec := bastionKnownHostSpec("alias-only-node", port)
+		aliasCALine := "@cert-authority " + aliasSpec + " " + strings.TrimSpace(string(ssh.MarshalAuthorizedKey(caSigner.PublicKey())))
+		link := startMockBastionExecServer(t, func(cmd, _ string) (string, string, uint32) {
+			if strings.Contains(cmd, "ssh-keygen -F ") {
+				return aliasCALine + "\n", "", 0
+			}
+			return "", "", 0
+		})
+		target := resolvedHopTarget{sshTarget: "alias-only-node", hostname: host, port: port}
+		// Must not match @cert-authority or certificate principal using sshTarget alias
+		// when HostKeyAlias is unset (OpenSSH matches resolved HostName only).
+		if types := bastionKnownHostKeyTypes(context.Background(), link, target); slices.Contains(types, knownHostCertAuthorityMarker) {
+			t.Fatalf("expected bastionKnownHostKeyTypes not to prioritize cert from alias-only CA, got %v", types)
+		}
+		if matched, _, err := checkBastionKnownHost(context.Background(), link, target, aliasOnlyCert); err == nil || matched {
+			t.Fatalf("expected alias-only host cert to be rejected when HostName differs and HostKeyAlias unset, got matched=%v err=%v", matched, err)
 		}
 	})
 }

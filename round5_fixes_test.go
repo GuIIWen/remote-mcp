@@ -442,6 +442,70 @@ sleep() { :; }
 		}
 	})
 
+	t.Run("stale-mtime-lockdir-with-unreadable-pid-is-not-stolen", func(t *testing.T) {
+		dir := t.TempDir()
+		shDir := toPOSIXShellPath(dir)
+		target := filepath.Join(dir, "target.txt")
+		if err := os.WriteFile(target, []byte("before\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		nameSum := sha256.Sum256([]byte("target.txt"))
+		staleLockDir := filepath.Join(dir, ".mcp-lock-"+hex.EncodeToString(nameSum[:])+".d")
+		if err := os.Mkdir(staleLockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(staleLockDir, "pid"), []byte("999999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(staleLockDir, staleTime, staleTime); err != nil {
+			t.Fatal(err)
+		}
+
+		mode := 0o644
+		beforeSum := sha256.Sum256([]byte("before\n"))
+		writeCmd := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+		// Simulate another user's 0600 pid file ([ -e "$1/pid" ] is true while [ -r "$1/pid" ] is false).
+		// Use builtin [ inside the wrapper to avoid recursive calls and assert empty stderr so
+		// no shell error can cause a false pass.
+		unreadableWrapper := fmt.Sprintf(`
+%s
+[() {
+  if builtin [ "$1" = "!" ] && builtin [ "$2" = "-r" ]; then
+    case "$3" in */pid) return 0;; esac
+  fi
+  if builtin [ "$1" = "-r" ]; then
+    case "$2" in */pid) return 1;; esac
+  fi
+  builtin [ "$@"
+}
+sleep() { :; }
+%s
+`, noFlockPrefix, writeCmd)
+
+		_, stderr, code := runShellScript(shPath, unreadableWrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+		if code == 0 || strings.TrimSpace(stderr) != "" {
+			t.Fatalf("expected hop write to cleanly refuse stealing lock when pid file is unreadable (code!=0, empty stderr), got code=%d stderr=%q", code, stderr)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "before\n" {
+			t.Fatalf("expected target file untouched when pid file is unreadable: got=%q err=%v", string(got), err)
+		}
+		if _, err := os.Stat(staleLockDir); err != nil {
+			t.Fatalf("expected lockdir with unreadable pid file to remain intact, stat err=%v", err)
+		}
+
+		// Control check: without the unreadable-pid override, the exact same lockdir (dead PID 999999) IS reclaimed.
+		readableWrapper := fmt.Sprintf("%s\nsleep() { :; }\n%s\n", noFlockPrefix, writeCmd)
+		_, stderr, code = runShellScript(shPath, readableWrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+		if code != 0 {
+			t.Fatalf("expected readable dead-PID control check to reclaim stale lockdir, got code=%d stderr=%q", code, stderr)
+		}
+		got, err = os.ReadFile(target)
+		if err != nil || string(got) != "after\n" {
+			t.Fatalf("expected target file updated after readable dead-PID control check: got=%q err=%v", string(got), err)
+		}
+	})
+
 	t.Run("hop-write-fails-closed-on-stale-reclaim", func(t *testing.T) {
 		dir := t.TempDir()
 		shDir := toPOSIXShellPath(dir)

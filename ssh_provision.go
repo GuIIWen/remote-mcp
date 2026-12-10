@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -1089,9 +1088,9 @@ func isNewUserKnownHostsPathStart(tok string) bool {
 }
 
 type parsedKnownHostsEntry struct {
-	text      string
-	bareMerge bool
-	split     []string
+	text           string
+	ambiguousMerge bool
+	split          []string
 }
 
 func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
@@ -1138,14 +1137,14 @@ func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
 		return nil
 	}
 	var rawEntries []parsedKnownHostsEntry
-	flush := func(text, firstText string, quoted bool, tokens []string) {
+	flush := func(text string, quoted bool, tokens []string) {
 		text = strings.TrimSpace(text)
 		if text == "" || strings.EqualFold(text, "none") || text == "/dev/null" {
 			return
 		}
 		var split []string
-		bareMerge := !quoted && !isNewUserKnownHostsPathStart(firstText) && len(tokens) > 1
-		if bareMerge {
+		ambiguousMerge := !quoted && len(tokens) > 1
+		if ambiguousMerge {
 			for _, tok := range tokens {
 				tok = strings.TrimSpace(tok)
 				if tok == "" || strings.EqualFold(tok, "none") || tok == "/dev/null" {
@@ -1154,26 +1153,24 @@ func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
 				split = append(split, tok)
 			}
 			if len(split) < 2 {
-				bareMerge = false
+				ambiguousMerge = false
 				split = nil
 			}
 		}
 		rawEntries = append(rawEntries, parsedKnownHostsEntry{
-			text:      text,
-			bareMerge: bareMerge,
-			split:     split,
+			text:           text,
+			ambiguousMerge: ambiguousMerge,
+			split:          split,
 		})
 	}
 	cur := spans[0].text
-	curFirst := spans[0].text
 	curQuoted := spans[0].quoted
 	curTokens := []string{spans[0].text}
 	for idx := 1; idx < len(spans); idx++ {
 		sp := spans[idx]
 		if curQuoted || sp.quoted || strings.EqualFold(cur, "none") || isNewUserKnownHostsPathStart(sp.text) {
-			flush(cur, curFirst, curQuoted, curTokens)
+			flush(cur, curQuoted, curTokens)
 			cur = sp.text
-			curFirst = sp.text
 			curQuoted = sp.quoted
 			curTokens = []string{sp.text}
 			continue
@@ -1181,43 +1178,47 @@ func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
 		cur += s[spans[idx-1].end:sp.start] + sp.text
 		curTokens = append(curTokens, sp.text)
 	}
-	flush(cur, curFirst, curQuoted, curTokens)
+	flush(cur, curQuoted, curTokens)
 	return rawEntries
 }
 
+// normalizeBastionKnownHostsPath removes only redundant '/' and '.' segments
+// without collapsing '..' (which can change resolution across symlinked dirs).
 func normalizeBastionKnownHostsPath(p string) string {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return ""
 	}
-	if p == "~" || p == "~/" {
+	prefix := ""
+	rest := p
+	switch {
+	case p == "~" || p == "~/":
 		return "~"
+	case strings.HasPrefix(p, "~/"):
+		prefix = "~/"
+		rest = strings.TrimPrefix(p, "~/")
+	case strings.HasPrefix(p, "/"):
+		prefix = "/"
+		rest = strings.TrimLeft(p, "/")
 	}
-	if strings.HasPrefix(p, "~/") {
-		cleaned := path.Clean(strings.TrimPrefix(p, "~/"))
-		if cleaned == "." {
+	var parts []string
+	for _, seg := range strings.Split(rest, "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		parts = append(parts, seg)
+	}
+	if len(parts) == 0 {
+		switch prefix {
+		case "~/":
 			return "~"
-		}
-		return "~/" + cleaned
-	}
-	return path.Clean(p)
-}
-
-// parseSSHUserKnownHostsFiles parses the value of OpenSSH `ssh -G`
-// `userknownhostsfile` output while preserving spaces inside path names
-// (because `ssh -G` strips quotes) and keeping multiple configured files.
-func parseSSHUserKnownHostsFiles(rawValue string) []string {
-	entries := parseSSHUserKnownHostsEntries(rawValue)
-	var out []string
-	var seen []string
-	for _, e := range entries {
-		norm := normalizeBastionKnownHostsPath(e.text)
-		if !slices.Contains(seen, norm) {
-			seen = append(seen, norm)
-			out = append(out, e.text)
+		case "/":
+			return "/"
+		default:
+			return "."
 		}
 	}
-	return out
+	return prefix + strings.Join(parts, "/")
 }
 
 func resolveBastionKnownHostsFiles(rawValue string) ([]string, error) {
@@ -1228,9 +1229,9 @@ func resolveBastionKnownHostsFiles(rawValue string) ([]string, error) {
 	var out []string
 	var seen []string
 	for _, e := range entries {
-		if e.bareMerge {
+		if e.ambiguousMerge {
 			return nil, fmt.Errorf(
-				"跳板机 ssh -G 返回的 UserKnownHostsFile (%q) 存在歧义：无法区分包含空格的单个相对路径 %q 与多个相对路径 %v，请在跳板机 SSH 配置中改为显式路径（如 ~/... 或 /...）",
+				"跳板机 ssh -G 返回的 UserKnownHostsFile (%q) 存在歧义：无法区分包含空格的单个路径 %q 与多个路径 %v，请在跳板机 SSH 配置中避免在 UserKnownHostsFile 路径里使用空格并改用显式路径（如 ~/... 或 /...）",
 				rawValue, e.text, e.split,
 			)
 		}
@@ -1357,6 +1358,16 @@ func checkBastionKnownHost(ctx context.Context, link *poolLink, target resolvedH
 	return checkBastionKnownHostKeys(ctx, link, target, []ssh.PublicKey{serverKey})
 }
 
+func bastionHostCertSpecs(target resolvedHopTarget) []string {
+	if target.hostKeyAlias != "" {
+		return []string{target.hostKeyAlias}
+	}
+	if target.hostname != "" {
+		return []string{bastionKnownHostSpec(target.hostname, target.port)}
+	}
+	return nil
+}
+
 func bastionHostCertPrincipalAddrs(target resolvedHopTarget) []string {
 	port := target.port
 	if port <= 0 {
@@ -1366,14 +1377,10 @@ func bastionHostCertPrincipalAddrs(target resolvedHopTarget) []string {
 	if target.hostKeyAlias != "" {
 		return []string{net.JoinHostPort(target.hostKeyAlias, portStr)}
 	}
-	var addrs []string
 	if target.hostname != "" {
-		addrs = append(addrs, net.JoinHostPort(target.hostname, portStr))
+		return []string{net.JoinHostPort(target.hostname, portStr)}
 	}
-	if target.sshTarget != "" && target.sshTarget != target.hostname {
-		addrs = append(addrs, net.JoinHostPort(target.sshTarget, portStr))
-	}
-	return addrs
+	return nil
 }
 
 func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKeys []ssh.PublicKey) (bool, string, error) {
@@ -1385,6 +1392,7 @@ func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resol
 		return false, "", err
 	}
 	specs := bastionKnownHostSpecs(target)
+	certSpecs := bastionHostCertSpecs(target)
 	var (
 		plainKeys   []ssh.PublicKey
 		caKeys      []ssh.PublicKey
@@ -1401,10 +1409,16 @@ func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resol
 				continue
 			}
 			marker := fields[0]
-			if !strings.EqualFold(marker, knownHostCertAuthorityMarker) && !strings.EqualFold(marker, knownHostRevokedMarker) {
+			isCA := strings.EqualFold(marker, knownHostCertAuthorityMarker)
+			isRev := strings.EqualFold(marker, knownHostRevokedMarker)
+			if !isCA && !isRev {
 				continue
 			}
-			if !knownHostLineMatchesCandidates(fields[1], specs) {
+			if isCA {
+				if !knownHostLineMatchesCandidates(fields[1], certSpecs) {
+					continue
+				}
+			} else if !knownHostLineMatchesCandidates(fields[1], specs) {
 				continue
 			}
 			keyBytes, decErr := base64.StdEncoding.DecodeString(fields[3])
@@ -1415,7 +1429,7 @@ func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resol
 			if parseErr != nil {
 				continue
 			}
-			if strings.EqualFold(marker, knownHostCertAuthorityMarker) {
+			if isCA {
 				caKeys = append(caKeys, pk)
 			} else {
 				revokedKeys = append(revokedKeys, pk.Marshal())
@@ -1542,7 +1556,7 @@ func bastionKnownHostKeyTypes(ctx context.Context, link *poolLink, target resolv
 	if err != nil {
 		return nil
 	}
-	specs := bastionKnownHostSpecs(target)
+	certSpecs := bastionHostCertSpecs(target)
 	var types []string
 	hasCertAuthority := false
 	for _, rawLine := range strings.Split(stdout, "\n") {
@@ -1552,7 +1566,7 @@ func bastionKnownHostKeyTypes(ctx context.Context, link *poolLink, target resolv
 		}
 		if strings.HasPrefix(line, "@") {
 			fields := strings.Fields(line)
-			if len(fields) >= 4 && strings.EqualFold(fields[0], knownHostCertAuthorityMarker) && knownHostLineMatchesCandidates(fields[1], specs) {
+			if len(fields) >= 4 && strings.EqualFold(fields[0], knownHostCertAuthorityMarker) && knownHostLineMatchesCandidates(fields[1], certSpecs) {
 				if keyBytes, decErr := base64.StdEncoding.DecodeString(fields[3]); decErr == nil {
 					if _, parseErr := ssh.ParsePublicKey(keyBytes); parseErr == nil {
 						hasCertAuthority = true

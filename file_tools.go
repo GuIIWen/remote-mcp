@@ -440,40 +440,46 @@ func shellVerifySHA256Script(varRef, expectedHex string) string {
 
 // shellMkdirLockLoopScript returns a POSIX sh mkdir-based lock acquisition loop
 // for hosts without flock, including race-free recovery of stale lock directories
-// older than 120 seconds serialized via an exclusive .reclaim guard directory.
+// (older than 120 seconds with a dead/missing owner PID) serialized via an
+// exclusive .reclaim guard directory.
 func shellMkdirLockLoopScript() string {
 	return `__lk_path="$__lkf.d"; __lk_reclaim_path="$__lk_path.reclaim"; __n=0; ` +
 		`__lk_is_stale() { ` +
+		`[ -d "$1" ] || return 1; ` +
 		`__now=$(date +%s 2>/dev/null || true); ` +
 		`__mt=$(stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null || true); ` +
 		`case "$__now" in ''|*[!0-9]*) __now="";; esac; ` +
 		`case "$__mt" in ''|*[!0-9]*) __mt="";; esac; ` +
 		`if [ -n "$__now" ] && [ -n "$__mt" ]; then ` +
-		`[ $((__now - __mt)) -ge 120 ]; ` +
+		`[ $((__now - __mt)) -ge 120 ] || return 1; ` +
 		`else ` +
-		`find "$1" -maxdepth 0 -mmin +2 2>/dev/null | grep -q .; ` +
+		`find "$1" -maxdepth 0 -mmin +2 2>/dev/null | grep -q . || return 1; ` +
 		`fi; ` +
+		`__pid=""; [ -r "$1/pid" ] && read -r __pid < "$1/pid" 2>/dev/null || true; ` +
+		`case "$__pid" in ''|*[!0-9]*|0) ;; *) if kill -0 "$__pid" 2>/dev/null; then return 1; fi ;; esac; ` +
+		`return 0; ` +
 		`}; ` +
 		`while true; do ` +
-		`if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; break; fi; ` +
+		`if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; printf '%s\n' "$$" > "$__lkd/pid" 2>/dev/null || true; break; fi; ` +
 		`__n=$((__n + 1)); [ "$__n" -lt 200 ] || exit 1; ` +
 		`if __lk_is_stale "$__lk_path"; then ` +
 		`if mkdir -- "$__lk_reclaim_path" 2>/dev/null; then ` +
 		`__lk_reclaim="$__lk_reclaim_path"; ` +
+		`printf '%s\n' "$$" > "$__lk_reclaim/pid" 2>/dev/null || true; ` +
 		`if __lk_is_stale "$__lk_path"; then ` +
 		`if mv -- "$__lk_path" "$__lk_path.stale.$$.$__n" 2>/dev/null; then ` +
+		`rm -f -- "$__lk_path.stale.$$.$__n/pid" 2>/dev/null || true; ` +
 		`rmdir -- "$__lk_path.stale.$$.$__n" 2>/dev/null || true; ` +
-		`if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; fi; ` +
+		`if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; printf '%s\n' "$$" > "$__lkd/pid" 2>/dev/null || true; fi; ` +
 		`fi; ` +
 		`fi; ` +
+		`rm -f -- "$__lk_reclaim/pid" 2>/dev/null || true; ` +
 		`rmdir -- "$__lk_reclaim" 2>/dev/null || true; ` +
 		`__lk_reclaim=""; ` +
 		`if [ -n "$__lkd" ]; then break; fi; ` +
 		`elif __lk_is_stale "$__lk_reclaim_path"; then ` +
-		`if mv -- "$__lk_reclaim_path" "$__lk_reclaim_path.stale.$$.$__n" 2>/dev/null; then ` +
-		`rmdir -- "$__lk_reclaim_path.stale.$$.$__n" 2>/dev/null || true; ` +
-		`continue; ` +
-		`fi; ` +
+		`printf 'stale lock reclaim directory %s; remove manually after confirming no writer is active\n' "$__lk_reclaim_path" >&2; ` +
+		`exit 1; ` +
 		`fi; ` +
 		`fi; ` +
 		`sleep 0.05 2>/dev/null || sleep 1; ` +
@@ -496,7 +502,7 @@ func buildHopWriteCommand(cwd, filename string, mode *int, expectedSHA256 string
 		`d=$(dirname -- "$t") || exit 1; b=$(basename -- "$t") || exit 1; ` +
 		`tmp=$(mktemp -- "$d/.mcp-XXXXXX") || exit 1; ` +
 		`__lkf=""; __lkd=""; __lk_reclaim=""; __lk_held=0; ` +
-		`__cleanup() { rm -f -- "$tmp"; if [ "$__lk_held" = 1 ]; then rm -f -- "$__lkf"; exec 9>&- 2>/dev/null || true; __lk_held=0; fi; if [ -n "$__lkd" ]; then rmdir -- "$__lkd" 2>/dev/null || true; __lkd=""; fi; if [ -n "$__lk_reclaim" ]; then rmdir -- "$__lk_reclaim" 2>/dev/null || true; __lk_reclaim=""; fi; }; ` +
+		`__cleanup() { rm -f -- "$tmp"; if [ "$__lk_held" = 1 ]; then rm -f -- "$__lkf"; exec 9>&- 2>/dev/null || true; __lk_held=0; fi; if [ -n "$__lkd" ]; then rm -f -- "$__lkd/pid" 2>/dev/null || true; rmdir -- "$__lkd" 2>/dev/null || true; __lkd=""; fi; if [ -n "$__lk_reclaim" ]; then rm -f -- "$__lk_reclaim/pid" 2>/dev/null || true; rmdir -- "$__lk_reclaim" 2>/dev/null || true; __lk_reclaim=""; fi; }; ` +
 		`trap '__cleanup' EXIT; trap '__cleanup; exit 130' INT; trap '__cleanup; exit 143' TERM; ` +
 		`base64 -d > "$tmp" || exit 1; ` +
 		`__lk=""; ` +

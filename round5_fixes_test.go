@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -222,6 +223,10 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 		if err := os.Mkdir(staleLockDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		// Include a dead/non-existent PID file to prove dead owner PIDs are cleaned up.
+		if err := os.WriteFile(filepath.Join(staleLockDir, "pid"), []byte("999999\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.Chtimes(staleLockDir, staleTime, staleTime); err != nil {
 			t.Fatal(err)
 		}
@@ -282,7 +287,48 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 		}
 	})
 
-	t.Run("hop-write-reclaims-stale-lockdir-and-stale-reclaim", func(t *testing.T) {
+	t.Run("stale-mtime-lockdir-with-live-pid-is-not-stolen", func(t *testing.T) {
+		dir := t.TempDir()
+		shDir := toPOSIXShellPath(dir)
+		target := filepath.Join(dir, "target.txt")
+		if err := os.WriteFile(target, []byte("before\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		nameSum := sha256.Sum256([]byte("target.txt"))
+		staleLockDir := filepath.Join(dir, ".mcp-lock-"+hex.EncodeToString(nameSum[:])+".d")
+		shLockDir := toPOSIXShellPath(staleLockDir)
+		if err := os.Mkdir(staleLockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		mode := 0o644
+		beforeSum := sha256.Sum256([]byte("before\n"))
+		writeCmd := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+		staleTouchStamp := staleTime.Format("200601021504.05")
+		wrapper := fmt.Sprintf(`
+__holder_pid="$$"
+printf '%%s\n' "$__holder_pid" > %s/pid
+touch -t %s -- %s
+(
+  sleep() { :; }
+  %s
+)
+`, shellQuote(shLockDir), staleTouchStamp, shellQuote(shLockDir), writeCmd)
+
+		_, stderr, code := runShellScript(shPath, wrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+		if code == 0 {
+			t.Fatalf("expected hop write to refuse stealing stale-mtime lock held by live PID, got code=0 stderr=%q", stderr)
+		}
+		got, err := os.ReadFile(target)
+		if err != nil || string(got) != "before\n" {
+			t.Fatalf("expected target file to remain untouched when live PID holds lock: got=%q err=%v", string(got), err)
+		}
+		if _, err := os.Stat(staleLockDir); err != nil {
+			t.Fatalf("expected live writer lockdir to remain intact, stat err=%v", err)
+		}
+	})
+
+	t.Run("hop-write-fails-closed-on-stale-reclaim", func(t *testing.T) {
 		dir := t.TempDir()
 		shDir := toPOSIXShellPath(dir)
 		target := filepath.Join(dir, "target.txt")
@@ -304,26 +350,25 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 		mode := 0o644
 		beforeSum := sha256.Sum256([]byte("before\n"))
 		script := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+		start := time.Now()
 		_, stderr, code := runShellScript(shPath, script, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
-		if code != 0 {
-			t.Fatalf("expected hop write to reclaim stale lockdir and stale reclaim dir, got code=%d stderr=%q", code, stderr)
+		elapsed := time.Since(start)
+		if code == 0 {
+			t.Fatalf("expected hop write to fail closed on stale .reclaim dir, got code=0 stderr=%q", stderr)
+		}
+		if !strings.Contains(stderr, ".reclaim") {
+			t.Fatalf("expected stderr to mention stale .reclaim directory, got %q", stderr)
+		}
+		if elapsed > 5*time.Second {
+			t.Fatalf("expected immediate fail-closed on stale .reclaim without spinning 200 retries, took %v", elapsed)
 		}
 		got, err := os.ReadFile(target)
-		if err != nil || string(got) != "after\n" {
-			t.Fatalf("unexpected target content after stale reclaim recovery: got=%q err=%v", string(got), err)
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), ".mcp-") {
-				t.Fatalf("left behind stale/lock/reclaim artifact %q", e.Name())
-			}
+		if err != nil || string(got) != "before\n" {
+			t.Fatalf("expected target file untouched on stale .reclaim fail-closed: got=%q err=%v", string(got), err)
 		}
 	})
 
-	t.Run("bastion-known-hosts-reclaims-stale-lockdir-and-stale-reclaim", func(t *testing.T) {
+	t.Run("bastion-known-hosts-fails-closed-on-stale-reclaim", func(t *testing.T) {
 		fakeHome := t.TempDir()
 		sshDir := filepath.Join(fakeHome, ".ssh")
 		if err := os.MkdirAll(sshDir, 0o700); err != nil {
@@ -341,22 +386,20 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 		}
 		env := []string{"HOME=" + filepath.ToSlash(fakeHome)}
 		script := buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel)
+		start := time.Now()
 		_, stderr, code := runShellScript(shPath, script, "host-new ssh-ed25519 AAAA\n", env)
-		if code != 0 {
-			t.Fatalf("expected bastion known_hosts write to reclaim stale lockdir and stale reclaim dir, got code=%d stderr=%q", code, stderr)
+		elapsed := time.Since(start)
+		if code == 0 {
+			t.Fatalf("expected bastion known_hosts write to fail closed on stale .reclaim dir, got code=0 stderr=%q", stderr)
 		}
-		got, err := os.ReadFile(filepath.Join(sshDir, "known_hosts"))
-		if err != nil || string(got) != "host-new ssh-ed25519 AAAA\n" {
-			t.Fatalf("unexpected known_hosts content: got=%q err=%v", string(got), err)
+		if !strings.Contains(stderr, ".reclaim") {
+			t.Fatalf("expected stderr to mention stale .reclaim directory, got %q", stderr)
 		}
-		entries, err := os.ReadDir(sshDir)
-		if err != nil {
-			t.Fatal(err)
+		if elapsed > 5*time.Second {
+			t.Fatalf("expected immediate fail-closed on stale .reclaim without spinning 200 retries, took %v", elapsed)
 		}
-		for _, e := range entries {
-			if e.Name() != "known_hosts" {
-				t.Fatalf("left behind artifact in .ssh: %q", e.Name())
-			}
+		if _, err := os.Stat(filepath.Join(sshDir, "known_hosts")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected known_hosts not to be created on stale .reclaim fail-closed, stat err=%v", err)
 		}
 	})
 }
@@ -381,8 +424,8 @@ __lkf=%s
 __lkd=""
 __lk_reclaim=""
 __cleanup() {
-  if [ -n "$__lkd" ]; then rmdir -- "$__lkd" 2>/dev/null || true; __lkd=""; fi
-  if [ -n "$__lk_reclaim" ]; then rmdir -- "$__lk_reclaim" 2>/dev/null || true; __lk_reclaim=""; fi
+  if [ -n "$__lkd" ]; then rm -f -- "$__lkd/pid" 2>/dev/null || true; rmdir -- "$__lkd" 2>/dev/null || true; __lkd=""; fi
+  if [ -n "$__lk_reclaim" ]; then rm -f -- "$__lk_reclaim/pid" 2>/dev/null || true; rmdir -- "$__lk_reclaim" 2>/dev/null || true; __lk_reclaim=""; fi
 }
 trap '__cleanup' EXIT
 trap '__cleanup; exit 130' INT

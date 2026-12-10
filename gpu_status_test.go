@@ -231,11 +231,20 @@ func TestPollGPUAutoConnectDirectReuseHostAndSkipOfflineBastion(t *testing.T) {
 	if g := byAlias["nmz28"].GPU; !g.Known || g.Vendor != gpuVendorHygon || g.Available != 2 || g.Total != 3 || g.FromHost != "" {
 		t.Fatalf("nmz28 GPU = %+v, want hygon 2/3", g)
 	}
+	if byAlias["nmz28"].Probe.at.IsZero() {
+		t.Fatal("nmz28 should record probe pass after successful direct GPU probe")
+	}
 	if g := byAlias["nmz28-ctr"].GPU; !g.Known || g.Vendor != gpuVendorHygon || g.Available != 2 || g.Total != 3 || g.FromHost != "nmz28" {
 		t.Fatalf("nmz28-ctr GPU = %+v, want inherited hygon 2/3 from nmz28", g)
 	}
+	if !byAlias["nmz28-ctr"].Probe.at.IsZero() {
+		t.Fatal("nmz28-ctr inherited GPU status without running inside container, so Probe.at should remain zero")
+	}
 	if g := byAlias["solo-ctr"].GPU; !g.Known || g.Vendor != gpuVendorNV || g.Available != 1 || g.Total != 2 || g.FromHost != "" {
 		t.Fatalf("solo-ctr GPU = %+v, want nv 1/2 from container", g)
+	}
+	if byAlias["solo-ctr"].Probe.at.IsZero() {
+		t.Fatal("solo-ctr should record probe pass after successful direct GPU probe")
 	}
 	if g := byAlias["off-node"].GPU; g.Known || g.Total != 0 {
 		t.Fatalf("off-node GPU should be empty, got %+v", g)

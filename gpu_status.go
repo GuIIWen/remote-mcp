@@ -459,11 +459,15 @@ func (p *Pool) hasCachedPassword(authKey string) bool {
 	return p.passwords[authKey] != ""
 }
 
-func (p *Pool) setGPUStatus(alias string, status GPUStatus, children []string) {
+func (p *Pool) setGPUStatus(alias string, status GPUStatus, children []string, probeElapsed time.Duration) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, ok := p.cfg.Nodes[alias]; ok {
 		p.gpuStatus[alias] = status
+		if status.Known {
+			p.probes[alias] = probeSuccess{at: status.UpdatedAt, elapsed: probeElapsed}
+			delete(p.errors, alias)
+		}
 	}
 	for _, child := range children {
 		if _, ok := p.cfg.Nodes[child]; ok {
@@ -561,10 +565,12 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 
 			probeCtx, cancel := context.WithTimeout(withNoPrompt(ctx), gpuProbeTimeout)
 			defer cancel()
+			started := time.Now()
 			res, err := p.Run(probeCtx, alias, gpuProbeScript, "", gpuProbeTimeout, false)
 			now := time.Now()
+			elapsed := now.Sub(started)
 			if err != nil {
-				p.setGPUStatus(alias, GPUStatus{Known: false, UpdatedAt: now, Error: err.Error()}, hostChildren[alias])
+				p.setGPUStatus(alias, GPUStatus{Known: false, UpdatedAt: now, Error: err.Error()}, hostChildren[alias], 0)
 				mu.Lock()
 				summary.Failed++
 				mu.Unlock()
@@ -572,7 +578,7 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 			}
 			avail, tot, vendor, parseErr := parseGPUOutput(res.Stdout, res.Code, res.Stderr)
 			if parseErr != nil {
-				p.setGPUStatus(alias, GPUStatus{Known: false, UpdatedAt: now, Error: parseErr.Error()}, hostChildren[alias])
+				p.setGPUStatus(alias, GPUStatus{Known: false, UpdatedAt: now, Error: parseErr.Error()}, hostChildren[alias], 0)
 				mu.Lock()
 				summary.Failed++
 				mu.Unlock()
@@ -584,7 +590,7 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 				Available: avail,
 				Total:     tot,
 				UpdatedAt: now,
-			}, hostChildren[alias])
+			}, hostChildren[alias], elapsed)
 			mu.Lock()
 			if tot > 0 {
 				summary.WithCards++

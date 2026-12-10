@@ -145,6 +145,12 @@ func TestGPUDisplayAndIntervalHelpers(t *testing.T) {
 	if got := gpuText(Node{Connection: "connected", Access: "full", GPUKnown: true, GPUAvailable: 0, GPUTotal: 0}); got != "—" {
 		t.Fatalf("gpuText cpu-only = %q, want —", got)
 	}
+	if got := connectionText(Node{Connection: "via-bastion", Access: "full", GPUKnown: true}); got != "探测通过" {
+		t.Fatalf("connectionText direct GPU probed via-bastion = %q, want 探测通过", got)
+	}
+	if got := connectionText(Node{Connection: "via-bastion", Access: "full", GPUKnown: true, GPUFromHost: "nmz28"}); got != "节点待验证" {
+		t.Fatalf("connectionText inherited container GPU without own probe = %q, want 节点待验证", got)
+	}
 
 	if got := formatGPUIntervalButton(300); got != "每 5 分钟" {
 		t.Fatalf("formatGPUIntervalButton(300) = %q", got)

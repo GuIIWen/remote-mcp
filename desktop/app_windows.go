@@ -627,7 +627,7 @@ func (a *application) styleConnection(style *walk.CellStyle) {
 func gpuVendorLabel(vendor string) string {
 	switch vendor {
 	case "hygon":
-		return "海光"
+		return "DCU"
 	case "nv":
 		return "NV"
 	default:
@@ -638,7 +638,7 @@ func gpuVendorLabel(vendor string) string {
 func gpuDetailPrefix(vendor string) string {
 	switch vendor {
 	case "hygon":
-		return "海光卡"
+		return "DCU 卡"
 	case "nv":
 		return "NV 卡"
 	default:

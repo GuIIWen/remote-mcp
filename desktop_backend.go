@@ -200,7 +200,7 @@ func formatGPUPollInterval(seconds int) string {
 func formatGPUPollSummary(summary GPUPollSummary) string {
 	var parts []string
 	if summary.HygonNodes > 0 {
-		parts = append(parts, fmt.Sprintf("海光 %d/%d（%d 节点）", summary.HygonAvail, summary.HygonTotal, summary.HygonNodes))
+		parts = append(parts, fmt.Sprintf("DCU %d/%d（%d 节点）", summary.HygonAvail, summary.HygonTotal, summary.HygonNodes))
 	}
 	if summary.NVNodes > 0 {
 		parts = append(parts, fmt.Sprintf("NV %d/%d（%d 节点）", summary.NVAvail, summary.NVTotal, summary.NVNodes))

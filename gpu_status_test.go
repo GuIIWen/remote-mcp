@@ -211,7 +211,7 @@ func TestPollGPUAutoConnectDirectReuseHostAndSkipOfflineBastion(t *testing.T) {
 		summary.NVNodes != 2 || summary.NVAvail != 3 || summary.NVTotal != 6 {
 		t.Fatalf("unexpected summary: %+v", summary)
 	}
-	if got := formatGPUPollSummary(summary); got != "海光 2/3（1 节点） · NV 3/6（2 节点） · 跳过 2" {
+	if got := formatGPUPollSummary(summary); got != "DCU 2/3（1 节点） · NV 3/6（2 节点） · 跳过 2" {
 		t.Fatalf("formatGPUPollSummary = %q", got)
 	}
 
@@ -313,13 +313,13 @@ func TestFormatGPUPollSummary(t *testing.T) {
 		HygonNodes: 8, HygonAvail: 60, HygonTotal: 64,
 		NVNodes: 1, NVAvail: 7, NVTotal: 8,
 		Failed: 4, Skipped: 6,
-	}); got != "海光 60/64（8 节点） · NV 7/8（1 节点） · 失败 4 · 跳过 6" {
+	}); got != "DCU 60/64（8 节点） · NV 7/8（1 节点） · 失败 4 · 跳过 6" {
 		t.Fatalf("mixed summary = %q", got)
 	}
 	if got := formatGPUPollSummary(GPUPollSummary{
 		WithCards: 2, TotalAvail: 14, TotalCards: 16,
 		HygonNodes: 2, HygonAvail: 14, HygonTotal: 16,
-	}); got != "海光 14/16（2 节点）" {
+	}); got != "DCU 14/16（2 节点）" {
 		t.Fatalf("hygon-only summary = %q", got)
 	}
 	if got := formatGPUPollSummary(GPUPollSummary{

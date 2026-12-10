@@ -124,16 +124,16 @@ func TestGPUDisplayAndIntervalHelpers(t *testing.T) {
 	if got := gpuText(Node{Connection: "connected", Access: "full", GPUKnown: true, GPUAvailable: 6, GPUTotal: 8}); got != "6/8" {
 		t.Fatalf("gpuText active = %q, want 6/8", got)
 	}
-	if got := gpuText(Node{Connection: "connected", Access: "full", GPUKnown: true, GPUVendor: "hygon", GPUAvailable: 6, GPUTotal: 8}); got != "海光 6/8" {
-		t.Fatalf("gpuText hygon = %q, want 海光 6/8", got)
+	if got := gpuText(Node{Connection: "connected", Access: "full", GPUKnown: true, GPUVendor: "hygon", GPUAvailable: 6, GPUTotal: 8}); got != "DCU 6/8" {
+		t.Fatalf("gpuText hygon = %q, want DCU 6/8", got)
 	}
 	if got := gpuText(Node{Connection: "connected", Access: "full", GPUKnown: true, GPUVendor: "nv", GPUAvailable: 1, GPUTotal: 1}); got != "NV 1/1" {
 		t.Fatalf("gpuText nv = %q, want NV 1/1", got)
 	}
-	if !gpuTextHasZeroAvail("0/8") || !gpuTextHasZeroAvail("海光 0/8") || !gpuTextHasZeroAvail("NV 0/1") {
+	if !gpuTextHasZeroAvail("0/8") || !gpuTextHasZeroAvail("DCU 0/8") || !gpuTextHasZeroAvail("NV 0/1") {
 		t.Fatal("expected zero availability text to be detected")
 	}
-	if gpuTextHasZeroAvail("海光 6/8") || gpuTextHasZeroAvail("NV 1/1") || gpuTextHasZeroAvail("—") {
+	if gpuTextHasZeroAvail("DCU 6/8") || gpuTextHasZeroAvail("NV 1/1") || gpuTextHasZeroAvail("—") {
 		t.Fatal("expected non-zero availability text not to be flagged as zero")
 	}
 	if got := gpuText(Node{Connection: "offline", Access: "full", GPUKnown: true, GPUAvailable: 6, GPUTotal: 8}); got != "—" {

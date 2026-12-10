@@ -439,27 +439,36 @@ func shellVerifySHA256Script(varRef, expectedHex string) string {
 }
 
 // shellMkdirLockLoopScript returns a POSIX sh mkdir-based lock acquisition loop
-// for hosts without flock, including atomic recovery of stale lock directories
-// older than 60 seconds.
+// for hosts without flock, including race-free recovery of stale lock directories
+// older than 120 seconds serialized via an exclusive .reclaim guard directory.
 func shellMkdirLockLoopScript() string {
-	return `__lk_path="$__lkf.d"; __n=0; ` +
-		`while true; do ` +
-		`if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; break; fi; ` +
-		`__n=$((__n + 1)); [ "$__n" -lt 200 ] || exit 1; ` +
-		`__stale=0; ` +
+	return `__lk_path="$__lkf.d"; __lk_reclaim_path="$__lk_path.reclaim"; __n=0; ` +
+		`__lk_is_stale() { ` +
 		`__now=$(date +%s 2>/dev/null || true); ` +
-		`__mt=$(stat -c %Y -- "$__lk_path" 2>/dev/null || stat -f %m -- "$__lk_path" 2>/dev/null || true); ` +
+		`__mt=$(stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null || true); ` +
 		`case "$__now" in ''|*[!0-9]*) __now="";; esac; ` +
 		`case "$__mt" in ''|*[!0-9]*) __mt="";; esac; ` +
 		`if [ -n "$__now" ] && [ -n "$__mt" ]; then ` +
-		`if [ $((__now - __mt)) -ge 60 ]; then __stale=1; fi; ` +
-		`elif find "$__lk_path" -maxdepth 0 -mmin +1 2>/dev/null | grep -q .; then ` +
-		`__stale=1; ` +
+		`[ $((__now - __mt)) -ge 120 ]; ` +
+		`else ` +
+		`find "$1" -maxdepth 0 -mmin +2 2>/dev/null | grep -q .; ` +
 		`fi; ` +
-		`if [ "$__stale" = 1 ]; then ` +
+		`}; ` +
+		`while true; do ` +
+		`if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; break; fi; ` +
+		`__n=$((__n + 1)); [ "$__n" -lt 200 ] || exit 1; ` +
+		`if __lk_is_stale "$__lk_path"; then ` +
+		`if mkdir -- "$__lk_reclaim_path" 2>/dev/null; then ` +
+		`__lk_reclaim="$__lk_reclaim_path"; ` +
+		`if __lk_is_stale "$__lk_path"; then ` +
 		`if mv -- "$__lk_path" "$__lk_path.stale.$$.$__n" 2>/dev/null; then ` +
 		`rmdir -- "$__lk_path.stale.$$.$__n" 2>/dev/null || true; ` +
-		`continue; ` +
+		`if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; fi; ` +
+		`fi; ` +
+		`fi; ` +
+		`rmdir -- "$__lk_reclaim" 2>/dev/null || true; ` +
+		`__lk_reclaim=""; ` +
+		`if [ -n "$__lkd" ]; then break; fi; ` +
 		`fi; ` +
 		`fi; ` +
 		`sleep 0.05 2>/dev/null || sleep 1; ` +
@@ -481,8 +490,8 @@ func buildHopWriteCommand(cwd, filename string, mode *int, expectedSHA256 string
 	return hopTarget(cwd, filename) +
 		`d=$(dirname -- "$t") || exit 1; b=$(basename -- "$t") || exit 1; ` +
 		`tmp=$(mktemp -- "$d/.mcp-XXXXXX") || exit 1; ` +
-		`__lkf=""; __lkd=""; __lk_held=0; ` +
-		`__cleanup() { rm -f -- "$tmp"; if [ "$__lk_held" = 1 ]; then rm -f -- "$__lkf"; exec 9>&- 2>/dev/null || true; __lk_held=0; fi; if [ -n "$__lkd" ]; then rmdir -- "$__lkd" 2>/dev/null || true; __lkd=""; fi; }; ` +
+		`__lkf=""; __lkd=""; __lk_reclaim=""; __lk_held=0; ` +
+		`__cleanup() { rm -f -- "$tmp"; if [ "$__lk_held" = 1 ]; then rm -f -- "$__lkf"; exec 9>&- 2>/dev/null || true; __lk_held=0; fi; if [ -n "$__lkd" ]; then rmdir -- "$__lkd" 2>/dev/null || true; __lkd=""; fi; if [ -n "$__lk_reclaim" ]; then rmdir -- "$__lk_reclaim" 2>/dev/null || true; __lk_reclaim=""; fi; }; ` +
 		`trap '__cleanup' EXIT; trap '__cleanup; exit 130' INT; trap '__cleanup; exit 143' TERM; ` +
 		`base64 -d > "$tmp" || exit 1; ` +
 		`__lk=""; ` +

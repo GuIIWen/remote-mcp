@@ -79,6 +79,7 @@ func TestUpdateConfigPortPreservesCommentsAndCreatesBackup(t *testing.T) {
 }
 
 func TestInstallMCPClientsFreshAndInPlacePreservesExisting(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
 	home := t.TempDir()
 
 	// Pre-populate existing configs with other servers, keys, and comments.
@@ -345,6 +346,7 @@ func TestUpdateConfigPortWithTrailingHeaderComments(t *testing.T) {
 }
 
 func TestInstallCodexPreservesMultilineStringsContainingFakeSection(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
 	const devInstructions = "\n[mcp_servers.remote-linux]\nurl = \"http://example/mcp\"\n"
 	const litInstructions = "\n[mcp_servers.remote-linux]\nurl = \"http://literal-example/mcp\"\n"
 
@@ -682,6 +684,10 @@ func TestInstallCodexRejectsConflictingStdioEntry(t *testing.T) {
 			name: "subtable-env",
 			raw:  "[mcp_servers.remote-linux.env]\nFOO = \"bar\"\n",
 		},
+		{
+			name: "table-env-vars",
+			raw:  "[mcp_servers.remote-linux]\nenv_vars = [\"API_KEY\"]\n",
+		},
 	}
 
 	for _, tc := range cases {
@@ -744,4 +750,81 @@ func TestUpdateConfigPortIgnoresBracketedArrayElementLookingLikeHeader(t *testin
 	if !strings.Contains(got, "matrix = [\n  [\"daemon\"],\n  [\"other\"]\n]") {
 		t.Fatalf("matrix array was unexpectedly modified:\n%s", got)
 	}
+}
+
+func TestInstallMCPClientCodexRespectsCODEXHOME(t *testing.T) {
+	const mcpURL = "http://127.0.0.1:9777/mcp"
+
+	t.Run("target-codex-absolute-CODEX_HOME", func(t *testing.T) {
+		home := t.TempDir()
+		customDir := filepath.Join(t.TempDir(), "custom-codex")
+		t.Setenv("CODEX_HOME", customDir)
+
+		summary, err := installMCPClient(home, "codex", mcpURL)
+		if err != nil {
+			t.Fatalf("installMCPClient codex failed: %v", err)
+		}
+		customCfg := filepath.Join(customDir, "config.toml")
+		if !strings.Contains(summary, customCfg) {
+			t.Fatalf("summary did not mention %s: %s", customCfg, summary)
+		}
+		raw, err := os.ReadFile(customCfg)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", customCfg, err)
+		}
+		var doc map[string]any
+		if err := toml.Unmarshal(raw, &doc); err != nil {
+			t.Fatalf("invalid TOML: %v\n%s", err, string(raw))
+		}
+		if doc["mcp_servers"].(map[string]any)["remote-linux"].(map[string]any)["url"] != mcpURL {
+			t.Fatalf("unexpected codex url: %#v", doc["mcp_servers"])
+		}
+		defaultCfg := filepath.Join(home, ".codex", "config.toml")
+		if _, err := os.Stat(defaultCfg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("default %s should not be created when CODEX_HOME is set, stat err=%v", defaultCfg, err)
+		}
+	})
+
+	t.Run("target-all-absolute-CODEX_HOME", func(t *testing.T) {
+		home := t.TempDir()
+		customDir := filepath.Join(t.TempDir(), "custom-codex-all")
+		t.Setenv("CODEX_HOME", customDir)
+
+		if _, err := installMCPClient(home, "all", mcpURL); err != nil {
+			t.Fatalf("installMCPClient all failed: %v", err)
+		}
+		customCfg := filepath.Join(customDir, "config.toml")
+		if _, err := os.Stat(customCfg); err != nil {
+			t.Fatalf("expected %s to exist: %v", customCfg, err)
+		}
+		defaultCfg := filepath.Join(home, ".codex", "config.toml")
+		if _, err := os.Stat(defaultCfg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("default %s should not be created when CODEX_HOME is set, stat err=%v", defaultCfg, err)
+		}
+		for _, p := range []string{
+			filepath.Join(home, ".claude.json"),
+			filepath.Join(home, ".gemini", "config", "mcp_config.json"),
+		} {
+			if _, err := os.Stat(p); err != nil {
+				t.Fatalf("expected sibling client file %s: %v", p, err)
+			}
+		}
+	})
+
+	t.Run("target-codex-tilde-CODEX_HOME", func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("CODEX_HOME", "~/my-codex")
+
+		if _, err := installMCPClient(home, "codex", mcpURL); err != nil {
+			t.Fatalf("installMCPClient codex with ~/ CODEX_HOME failed: %v", err)
+		}
+		expectedCfg := filepath.Join(home, "my-codex", "config.toml")
+		if _, err := os.Stat(expectedCfg); err != nil {
+			t.Fatalf("expected %s to exist: %v", expectedCfg, err)
+		}
+		defaultCfg := filepath.Join(home, ".codex", "config.toml")
+		if _, err := os.Stat(defaultCfg); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("default %s should not be created when CODEX_HOME is set, stat err=%v", defaultCfg, err)
+		}
+	})
 }

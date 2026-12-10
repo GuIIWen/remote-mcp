@@ -233,7 +233,7 @@ func shellQuote(text string) string {
 func commandTimeout(command string, timeout time.Duration) string {
 	seconds := strconv.FormatFloat(timeout.Seconds(), 'f', -1, 64)
 	inner := shellQuote(command)
-	return "if command -v timeout >/dev/null 2>&1; then timeout -k 5 " + seconds + " bash -c " + inner + "; else bash -c " + inner + "; fi"
+	return "__mcp_cmd=" + inner + "; if command -v timeout >/dev/null 2>&1; then timeout -k 5 " + seconds + ` bash -c "$__mcp_cmd"; else bash -c "$__mcp_cmd"; fi`
 }
 
 func hopCommand(alias string, n node, command string, timeout time.Duration, fresh bool) string {

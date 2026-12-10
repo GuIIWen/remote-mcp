@@ -1080,6 +1080,19 @@ func resolveMCPURL(configFile, listen string) string {
 	return fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
 }
 
+func codexConfigPath(homeDir string) string {
+	if codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME")); codexHome != "" {
+		switch {
+		case codexHome == "~":
+			codexHome = homeDir
+		case strings.HasPrefix(codexHome, "~/") || strings.HasPrefix(codexHome, `~\`):
+			codexHome = filepath.Join(homeDir, codexHome[2:])
+		}
+		return filepath.Join(codexHome, "config.toml")
+	}
+	return filepath.Join(homeDir, ".codex", "config.toml")
+}
+
 func installMCPClient(homeDir, target, mcpURL string) (string, error) {
 	if strings.TrimSpace(mcpURL) == "" {
 		return "", errors.New("MCP 地址为空，请先检查端口配置")
@@ -1099,7 +1112,7 @@ func installMCPClient(homeDir, target, mcpURL string) (string, error) {
 		}
 		return fmt.Sprintf("已安装到 Claude Code\n配置路径：%s\nMCP 地址：%s", path, mcpURL), nil
 	case "codex":
-		path, err := installCodexMCPClient(filepath.Join(homeDir, ".codex", "config.toml"), mcpURL)
+		path, err := installCodexMCPClient(codexConfigPath(homeDir), mcpURL)
 		if err != nil {
 			return "", fmt.Errorf("安装到 Codex 失败: %w", err)
 		}
@@ -1128,7 +1141,7 @@ func installMCPClient(homeDir, target, mcpURL string) (string, error) {
 			case "claude":
 				path, err = installJSONMCPClient(filepath.Join(homeDir, ".claude.json"), mcpURL, true)
 			case "codex":
-				path, err = installCodexMCPClient(filepath.Join(homeDir, ".codex", "config.toml"), mcpURL)
+				path, err = installCodexMCPClient(codexConfigPath(homeDir), mcpURL)
 			case "antigravity":
 				path, err = installJSONMCPClient(filepath.Join(homeDir, ".gemini", "config", "mcp_config.json"), mcpURL, false)
 			}
@@ -1218,7 +1231,7 @@ func checkCodexMCPStdioConflict(existing string) error {
 		return nil
 	}
 	var conflicts []string
-	for _, field := range []string{"command", "args", "env", "cwd"} {
+	for _, field := range []string{"command", "args", "env", "env_vars", "cwd"} {
 		if _, exists := entry[field]; exists {
 			conflicts = append(conflicts, field)
 		}

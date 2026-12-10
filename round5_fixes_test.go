@@ -124,7 +124,7 @@ func TestSHA256CASFailClosedHopAndBastion(t *testing.T) {
 		if err := os.WriteFile(khPath, []byte(initialKH), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		env := []string{"HOME=" + toPOSIXShellPath(fakeHome)}
+		env := []string{"HOME=" + filepath.ToSlash(fakeHome)}
 		script := pathPrefix + buildBastionReplaceKnownHostScript(expectedHex)
 		_, stderr, code := runShellScript(shPath, script, "OVERWRITTEN-KH\n", env)
 		if code != wantCode {
@@ -208,7 +208,7 @@ func TestSHA256CASFailClosedHopAndBastion(t *testing.T) {
 
 func TestStaleMkdirLockdirRecovery(t *testing.T) {
 	shPath := findPOSIXShell(t)
-	staleTime := time.Now().Add(-3 * time.Minute)
+	staleTime := time.Now().Add(-5 * time.Minute)
 
 	t.Run("hop-write-reclaims-stale-lockdir", func(t *testing.T) {
 		dir := t.TempDir()
@@ -261,7 +261,7 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 		if err := os.Chtimes(staleLockDir, staleTime, staleTime); err != nil {
 			t.Fatal(err)
 		}
-		env := []string{"HOME=" + toPOSIXShellPath(fakeHome)}
+		env := []string{"HOME=" + filepath.ToSlash(fakeHome)}
 		script := buildBastionReplaceKnownHostScript(bastionKnownHostsMissingSentinel)
 		_, stderr, code := runShellScript(shPath, script, "host-new ssh-ed25519 AAAA\n", env)
 		if code != 0 {
@@ -278,6 +278,237 @@ func TestStaleMkdirLockdirRecovery(t *testing.T) {
 		for _, e := range entries {
 			if e.Name() != "known_hosts" {
 				t.Fatalf("left behind artifact in .ssh: %q", e.Name())
+			}
+		}
+	})
+}
+
+func TestStaleMkdirLockdirConcurrentReclaimPreservesMutualExclusion(t *testing.T) {
+	shPath := findPOSIXShell(t)
+	staleTime := time.Now().Add(-5 * time.Minute)
+
+	realMkdirOut, stderr, code := runShellScript(shPath, `command -v mkdir`, "", nil)
+	if code != 0 || strings.TrimSpace(realMkdirOut) == "" {
+		t.Fatalf("failed to resolve mkdir binary (code=%d): %s", code, stderr)
+	}
+	realMkdir := strings.TrimSpace(realMkdirOut)
+
+	buildLockerScript := func(lockBase, eventsPath, activeMarker, label, holdSleep, onEnterFile string) string {
+		enterTouch := ""
+		if onEnterFile != "" {
+			enterTouch = fmt.Sprintf(`: > %s; `, shellQuote(onEnterFile))
+		}
+		return fmt.Sprintf(`set -e
+__lkf=%s
+__lkd=""
+__lk_reclaim=""
+__cleanup() {
+  if [ -n "$__lkd" ]; then rmdir -- "$__lkd" 2>/dev/null || true; __lkd=""; fi
+  if [ -n "$__lk_reclaim" ]; then rmdir -- "$__lk_reclaim" 2>/dev/null || true; __lk_reclaim=""; fi
+}
+trap '__cleanup' EXIT
+trap '__cleanup; exit 130' INT
+trap '__cleanup; exit 143' TERM
+%sif ! %s -- %s 2>/dev/null; then
+  echo "MUTEX_VIOLATION:%s" >&2
+  exit 99
+fi
+printf 'ENTER %s\n' >> %s
+%ssleep %s
+rmdir -- %s
+printf 'EXIT %s\n' >> %s
+`, shellQuote(lockBase), shellMkdirLockLoopScript(), shellQuote(realMkdir), shellQuote(activeMarker), label, label, shellQuote(eventsPath), enterTouch, holdSleep, shellQuote(activeMarker), label, shellQuote(eventsPath))
+	}
+
+	verifySequentialEvents := func(t *testing.T, eventsPath string) []string {
+		t.Helper()
+		raw, err := os.ReadFile(eventsPath)
+		if err != nil {
+			t.Fatalf("read events log: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+		if len(lines) != 4 {
+			t.Fatalf("expected 4 event lines, got %d: %q", len(lines), string(raw))
+		}
+		inCS := ""
+		for _, line := range lines {
+			parts := strings.Fields(line)
+			if len(parts) != 2 {
+				t.Fatalf("malformed event line %q", line)
+			}
+			switch parts[0] {
+			case "ENTER":
+				if inCS != "" {
+					t.Fatalf("mutual exclusion violated: %s entered while %s still inside critical section:\n%s", parts[1], inCS, string(raw))
+				}
+				inCS = parts[1]
+			case "EXIT":
+				if inCS != parts[1] {
+					t.Fatalf("mismatched EXIT %s while holder is %q:\n%s", parts[1], inCS, string(raw))
+				}
+				inCS = ""
+			default:
+				t.Fatalf("unexpected event verb %q", line)
+			}
+		}
+		return lines
+	}
+
+	t.Run("paused-second-reclaimer-does-not-steal-fresh-lock", func(t *testing.T) {
+		dir := t.TempDir()
+		shDir := toPOSIXShellPath(dir)
+		lockBase := shDir + "/.mcp-lock-race"
+		staleLockDir := filepath.Join(dir, ".mcp-lock-race.d")
+		if err := os.Mkdir(staleLockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(staleLockDir, staleTime, staleTime); err != nil {
+			t.Fatal(err)
+		}
+
+		eventsPath := filepath.Join(dir, "events.log")
+		shEvents := toPOSIXShellPath(eventsPath)
+		shActive := shDir + "/active.dir"
+		bDetected := filepath.Join(dir, "b_detected_stale")
+		shBDetected := toPOSIXShellPath(bDetected)
+		aEntered := filepath.Join(dir, "a_entered_cs")
+		shAEntered := toPOSIXShellPath(aEntered)
+
+		// Process B uses a wrapper for mkdir that pauses RIGHT AFTER initial stale
+		// detection (on its first mkdir of *.reclaim) until Process A has reclaimed
+		// the stale lock and entered its 300ms critical section.
+		stubDir := t.TempDir()
+		makeStubScript(t, stubDir, "mkdir", fmt.Sprintf(`
+for arg in "$@"; do
+  case "$arg" in
+    *.reclaim)
+      if [ ! -e %s ]; then
+        : > %s
+        __w=0
+        while [ ! -e %s ] && [ "$__w" -lt 200 ]; do
+          sleep 0.02
+          __w=$((__w + 1))
+        done
+      fi
+      ;;
+  esac
+done
+exec %s "$@"
+`, shellQuote(shBDetected), shellQuote(shBDetected), shellQuote(shAEntered), shellQuote(realMkdir)))
+
+		scriptA := buildLockerScript(lockBase, shEvents, shActive, "A", "0.3", shAEntered)
+		scriptB := `PATH=` + shellQuote(toPOSIXShellPath(stubDir)) + `:"$PATH"; export PATH; ` +
+			buildLockerScript(lockBase, shEvents, shActive, "B", "0.05", "")
+
+		var (
+			wg               sync.WaitGroup
+			codeA, codeB     int
+			stderrA, stderrB string
+		)
+
+		// Start B first so it observes the 5-minute-old stale lock and pauses right before .reclaim.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, stderrB, codeB = runShellScript(shPath, scriptB, "", nil)
+		}()
+
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(bDetected); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for process B to detect stale lockdir")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// Now run A: it reclaims the stale lockdir, acquires a fresh lockdir, signals aEntered
+		// (releasing B to attempt reclaim while A holds the fresh lock for 300ms), then exits.
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, stderrA, codeA = runShellScript(shPath, scriptA, "", nil)
+		}()
+
+		wg.Wait()
+		if codeA != 0 {
+			t.Fatalf("process A failed (code=%d): %s", codeA, stderrA)
+		}
+		if codeB != 0 {
+			t.Fatalf("process B failed (code=%d): %s", codeB, stderrB)
+		}
+		if _, err := os.Stat(aEntered); err != nil {
+			t.Fatalf("expected aEntered marker to exist: %v", err)
+		}
+
+		lines := verifySequentialEvents(t, eventsPath)
+		want := []string{"ENTER A", "EXIT A", "ENTER B", "EXIT B"}
+		for i := range want {
+			if lines[i] != want[i] {
+				t.Fatalf("unexpected event order: got %v, want %v", lines, want)
+			}
+		}
+
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".mcp-lock-") {
+				t.Fatalf("left behind lock/reclaim artifact %q", e.Name())
+			}
+		}
+	})
+
+	t.Run("free-race-two-concurrent-reclaimers", func(t *testing.T) {
+		dir := t.TempDir()
+		shDir := toPOSIXShellPath(dir)
+		lockBase := shDir + "/.mcp-lock-free"
+		staleLockDir := filepath.Join(dir, ".mcp-lock-free.d")
+		if err := os.Mkdir(staleLockDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(staleLockDir, staleTime, staleTime); err != nil {
+			t.Fatal(err)
+		}
+
+		eventsPath := filepath.Join(dir, "events.log")
+		shEvents := toPOSIXShellPath(eventsPath)
+		shActive := shDir + "/active.dir"
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		codes := make([]int, 2)
+		stderrs := make([]string, 2)
+		labels := []string{"A", "B"}
+		for i, lbl := range labels {
+			wg.Add(1)
+			go func(idx int, label string) {
+				defer wg.Done()
+				script := buildLockerScript(lockBase, shEvents, shActive, label, "0.15", "")
+				<-start
+				_, stderrs[idx], codes[idx] = runShellScript(shPath, script, "", nil)
+			}(i, lbl)
+		}
+		close(start)
+		wg.Wait()
+
+		for i, lbl := range labels {
+			if codes[i] != 0 {
+				t.Fatalf("process %s failed (code=%d): %s", lbl, codes[i], stderrs[i])
+			}
+		}
+		verifySequentialEvents(t, eventsPath)
+
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".mcp-lock-") {
+				t.Fatalf("left behind lock/reclaim artifact %q", e.Name())
 			}
 		}
 	})

@@ -729,7 +729,7 @@ func TestBastionHopArgsPortConsistencyAndControlMaster(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			resolveArgs := bastionResolveArgs("node1", tc.port, tc.explicitPort, "root")
 			target := resolvedHopTarget{sshTarget: "node1", hostname: "node1", port: tc.port, explicitPort: tc.explicitPort, user: "root"}
-			verifyArgs := bastionVerifyArgs(target, "accept-new")
+			verifyArgs := bastionVerifyArgs(target, "yes")
 			ptyPort := bastionPTYPortArg(target)
 
 			hasResolvePort := slices.Contains(resolveArgs, "-p")
@@ -746,6 +746,9 @@ func TestBastionHopArgsPortConsistencyAndControlMaster(t *testing.T) {
 			joinedVerify := strings.Join(verifyArgs, " ")
 			if !strings.Contains(joinedVerify, "-o ControlMaster=no") || !strings.Contains(joinedVerify, "-o ControlPath=none") {
 				t.Fatalf("verify args missing ControlMaster disable flags: %v", verifyArgs)
+			}
+			if !strings.Contains(joinedVerify, "-o StrictHostKeyChecking=yes") || strings.Contains(joinedVerify, "accept-new") {
+				t.Fatalf("verify args must enforce StrictHostKeyChecking=yes without accept-new: %v", verifyArgs)
 			}
 		})
 	}
@@ -963,21 +966,13 @@ func TestRunOnBastionLinkNewSessionTimeoutAndPTYAcceptNewFallback(t *testing.T) 
 		<-srvDone
 	})
 
-	t.Run("injectBastionKeyViaPTY retries with yes on lowercase unsupported option", func(t *testing.T) {
+	t.Run("injectBastionKeyViaPTY always uses StrictHostKeyChecking=yes", func(t *testing.T) {
 		var mu sync.Mutex
 		var seenCmds []string
 		bastion := startAdminSSH(t, "", func(cmd string) testExecution {
 			mu.Lock()
 			seenCmds = append(seenCmds, cmd)
-			attempt := len(seenCmds)
 			mu.Unlock()
-			if attempt == 1 {
-				return testExecution{
-					known:  true,
-					code:   255,
-					stdout: `command-line line 0: unsupported option "accept-new".` + "\n",
-				}
-			}
 			return testExecution{
 				known:  true,
 				code:   0,
@@ -1024,18 +1019,18 @@ func TestRunOnBastionLinkNewSessionTimeoutAndPTYAcceptNewFallback(t *testing.T) 
 			pubLine,
 		)
 		if err != nil || state != "added" {
-			t.Fatalf("injectBastionKeyViaPTY fallback failed: state=%q err=%v", state, err)
+			t.Fatalf("injectBastionKeyViaPTY failed: state=%q err=%v", state, err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if len(seenCmds) != 2 {
-			t.Fatalf("expected 2 PTY attempts (accept-new then yes), got %d", len(seenCmds))
+		if len(seenCmds) != 1 {
+			t.Fatalf("expected 1 PTY attempt with StrictHostKeyChecking=yes, got %d", len(seenCmds))
 		}
-		if !strings.Contains(seenCmds[0], "'accept-new'") || !strings.Contains(seenCmds[0], "'22'") {
-			t.Fatalf("first PTY attempt unexpected: %q", seenCmds[0])
+		if strings.Contains(seenCmds[0], "accept-new") {
+			t.Fatalf("PTY command must never use accept-new: %q", seenCmds[0])
 		}
-		if !strings.Contains(seenCmds[1], "'yes'") || !strings.Contains(seenCmds[1], "'22'") {
-			t.Fatalf("second PTY attempt unexpected: %q", seenCmds[1])
+		if !strings.Contains(seenCmds[0], "'yes'") || !strings.Contains(seenCmds[0], "'22'") {
+			t.Fatalf("PTY attempt expected strict='yes' and port='22', got: %q", seenCmds[0])
 		}
 	})
 }
@@ -1761,4 +1756,173 @@ func TestKnownHostsRotationPreservesCertAuthorityAndRevoked(t *testing.T) {
 	bastionAfter := bastionKH
 	mu.Unlock()
 	assertPreserved(t, "replaceBastionKnownHost", bastionAfter)
+}
+
+func TestBastionHopProvisionUsesStrictHostKeyYesAndLockedKeyscanAppend(t *testing.T) {
+	newKey := testGenerateSigner(t).PublicKey()
+	keyscanLine := knownhosts.Line([]string{"10.0.0.55"}, newKey)
+	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(testGenerateSigner(t).PublicKey())))
+
+	runScenario := func(t *testing.T, alreadyPasswordless bool) {
+		t.Helper()
+		var mu sync.Mutex
+		var seenCmds []string
+		knownHostRecorded := false
+		keyInstalled := alreadyPasswordless
+		var appendLockCalls int
+
+		hostSigner := testGenerateSigner(t)
+		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+		srvCfg.AddHostKey(hostSigner)
+		ln := loopbackListener(t)
+		go func() {
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					sc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+					if err != nil {
+						return
+					}
+					defer sc.Close()
+					go ssh.DiscardRequests(reqs)
+					for ch := range chans {
+						// Reject direct-tcpip so the password flow exercises the PTY fallback path.
+						if ch.ChannelType() != "session" {
+							_ = ch.Reject(ssh.Prohibited, "tcp forwarding disabled")
+							continue
+						}
+						go func(nc ssh.NewChannel) {
+							channel, creqs, err := nc.Accept()
+							if err != nil {
+								return
+							}
+							defer channel.Close()
+							for req := range creqs {
+								if req.Type != "exec" {
+									if req.WantReply {
+										_ = req.Reply(false, nil)
+									}
+									continue
+								}
+								var p struct{ Command string }
+								_ = ssh.Unmarshal(req.Payload, &p)
+								_ = req.Reply(true, nil)
+
+								cmd := p.Command
+								var stdinStr string
+								if cmd == "sh -s" || strings.HasPrefix(cmd, "python3 -c ") {
+									stdinBytes, _ := io.ReadAll(channel)
+									stdinStr = string(stdinBytes)
+								}
+
+								mu.Lock()
+								seenCmds = append(seenCmds, cmd)
+								var stdout, stderr string
+								var code uint32
+								switch {
+								case strings.HasPrefix(cmd, "ssh -G "):
+									stdout = "hostname 10.0.0.55\nport 22\nuser ops\n"
+								case strings.HasPrefix(cmd, "ssh -o BatchMode=yes "):
+									if !knownHostRecorded {
+										stderr = "No ED25519 host key is known for 10.0.0.55 and you have requested strict checking.\nHost key verification failed.\n"
+										code = 255
+									} else if !keyInstalled {
+										stderr = "Permission denied (publickey).\n"
+										code = 255
+									} else {
+										code = 0
+									}
+								case strings.HasPrefix(cmd, "ssh-keyscan "):
+									stdout = keyscanLine + "\n"
+								case strings.Contains(cmd, "ssh-keygen -F "):
+									if knownHostRecorded {
+										stdout = keyscanLine + "\n"
+									}
+								case cmd == "sh -s" && strings.Contains(stdinStr, ".known_hosts.remote-mcp.lock"):
+									appendLockCalls++
+									knownHostRecorded = true
+								case strings.HasPrefix(cmd, "python3 -c "):
+									if !knownHostRecorded {
+										stdout = "Host key verification failed.\n"
+										code = 255
+									} else {
+										keyInstalled = true
+										stdout = "__ADDED__\n"
+									}
+								}
+								mu.Unlock()
+
+								if stdout != "" {
+									_, _ = io.WriteString(channel, stdout)
+								}
+								if stderr != "" {
+									_, _ = io.WriteString(channel.Stderr(), stderr)
+								}
+								_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{code}))
+								return
+							}
+						}(ch)
+					}
+				}(c)
+			}
+		}()
+
+		raw, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cc, chans, reqs, err := ssh.NewClientConn(raw, ln.Addr().String(), &ssh.ClientConfig{
+			User:            "bastion",
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := ssh.NewClient(cc, chans, reqs)
+		defer client.Close()
+		link := &poolLink{client: client, raw: raw, closed: make(chan struct{})}
+
+		b := newDesktopBackend(context.Background(), filepath.Join(t.TempDir(), "config.toml"), "", 10*time.Second, true, false)
+		req := desktop.SSHKeySetupRequest{
+			Mode:        sshModeBastionHop,
+			DefaultPort: 22,
+			Bastion:     "jump",
+		}
+		if !alreadyPasswordless {
+			req.Password = "secret"
+		}
+		res := b.provisionOneTarget(
+			context.Background(),
+			&config{Nodes: map[string]node{}},
+			nil,
+			req,
+			desktop.SSHKeyTarget{Alias: "node55", Host: "10.0.0.55", User: "ops"},
+			nil, "", nil,
+			"jump", link, pubLine, newBastionKnownHostsSync(), nil,
+		)
+		if !res.OK {
+			t.Fatalf("provisionOneTarget failed (alreadyPasswordless=%v): %+v", alreadyPasswordless, res)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if appendLockCalls != 1 {
+			t.Fatalf("expected exactly 1 locked appendBastionKnownHost call, got %d", appendLockCalls)
+		}
+		for _, c := range seenCmds {
+			if strings.Contains(c, "accept-new") {
+				t.Fatalf("bastion provisioning must never invoke OpenSSH accept-new, saw: %q", c)
+			}
+		}
+	}
+
+	t.Run("already-passwordless-new-host", func(t *testing.T) {
+		runScenario(t, true)
+	})
+	t.Run("pty-fallback-new-host", func(t *testing.T) {
+		runScenario(t, false)
+	})
 }

@@ -1020,17 +1020,7 @@ func bastionKnownHostsAcquireLockScript() string {
   done
   [ "$__lk_held" = 1 ] || exit 1
 else
-  __lk_path="$__lkf.d"
-  __n=0
-  while true; do
-    if mkdir -- "$__lk_path" 2>/dev/null; then
-      __lkd="$__lk_path"
-      break
-    fi
-    __n=$((__n + 1))
-    [ "$__n" -lt 200 ] || exit 1
-    sleep 0.05 2>/dev/null || sleep 1
-  done
+  ` + shellMkdirLockLoopScript() + `
 fi
 `
 }
@@ -1041,14 +1031,7 @@ func buildBastionReplaceKnownHostScript(origHash string) string {
 		casCheck = `if [ -e "$f" ]; then exit 42; fi
 `
 	} else {
-		casCheck = fmt.Sprintf(`if [ ! -f "$f" ]; then exit 42; fi
-__cur=""
-if command -v sha256sum >/dev/null 2>&1; then __cur=$(sha256sum -- "$f" | awk '{print $1}')
-elif command -v shasum >/dev/null 2>&1; then __cur=$(shasum -a 256 -- "$f" | awk '{print $1}')
-elif command -v openssl >/dev/null 2>&1; then __cur=$(openssl dgst -sha256 "$f" | awk '{print $NF}')
-fi
-if [ -n "$__cur" ] && [ "$__cur" != %q ]; then exit 42; fi
-`, origHash)
+		casCheck = shellVerifySHA256Script("$f", origHash) + "\n"
 	}
 	return `set -e
 umask 077
@@ -1155,16 +1138,17 @@ func bastionVerifyArgs(target resolvedHopTarget, strictOpt string) []string {
 }
 
 func verifyBastionHopBatch(ctx context.Context, link *poolLink, target resolvedHopTarget) (string, int, error) {
-	runWith := func(strictOpt string) (string, int, error) {
-		args := bastionVerifyArgs(target, strictOpt)
-		_, stderr, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", sshProvisionTimeout)
-		return stderr, code, err
-	}
-	stderr, code, err := runWith("accept-new")
-	if err == nil && code != 0 && isUnsupportedStrictHostKeyOption(stderr) {
-		return runWith("yes")
-	}
+	args := bastionVerifyArgs(target, "yes")
+	_, stderr, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", sshProvisionTimeout)
 	return stderr, code, err
+}
+
+func isBastionUnknownHostKeyError(output string) bool {
+	low := strings.ToLower(output)
+	if strings.Contains(low, "remote host identification has changed") {
+		return false
+	}
+	return strings.Contains(low, "host key verification failed")
 }
 
 func bastionPTYPortArg(target resolvedHopTarget) string {
@@ -1237,20 +1221,14 @@ sys.exit(rc)
 	portArg := bastionPTYPortArg(target)
 	stdin := base64.StdEncoding.EncodeToString([]byte(password)) + "\n" +
 		base64.StdEncoding.EncodeToString([]byte(pubLine)) + "\n"
-	runWith := func(strictOpt string) (string, string, int, error) {
-		cmd := fmt.Sprintf("python3 -c %s %s %s %s %s",
-			shellQuote(pyScript),
-			shellQuote(target.sshTarget),
-			shellQuote(portArg),
-			shellQuote(target.user),
-			shellQuote(strictOpt),
-		)
-		return runOnBastionLink(ctx, link, cmd, stdin, sshProvisionTimeout)
-	}
-	stdout, stderr, code, err := runWith("accept-new")
-	if err == nil && code != 0 && isUnsupportedStrictHostKeyOption(stdout+"\n"+stderr) {
-		stdout, stderr, code, err = runWith("yes")
-	}
+	cmd := fmt.Sprintf("python3 -c %s %s %s %s %s",
+		shellQuote(pyScript),
+		shellQuote(target.sshTarget),
+		shellQuote(portArg),
+		shellQuote(target.user),
+		shellQuote("yes"),
+	)
+	stdout, stderr, code, err := runOnBastionLink(ctx, link, cmd, stdin, sshProvisionTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -1642,6 +1620,23 @@ func (b *desktopBackend) provisionOneTarget(
 				res.Detail = "已替换跳板机指纹，免密已生效"
 				return res
 			}
+		} else if err == nil && code != 0 && isBastionUnknownHostKeyError(stderr) {
+			// Brand-new host not yet in bastion's ~/.ssh/known_hosts: record via our locked
+			// known_hosts writer instead of OpenSSH accept-new, then re-verify passwordless access.
+			accepted, ensureErr := ensureBastionKnownHostFromKeyscan(ctx, bastionSync, bastionLink, bastionName, label, resolved, confirm)
+			if ensureErr != nil {
+				if password == "" {
+					res.Error = ensureErr.Error()
+					return res
+				}
+			} else if !accepted {
+				res.Error = "跳板机主机指纹已变更，用户拒绝连接"
+				return res
+			} else if _, retryCode, retryErr := verifyBastionHopBatch(ctx, bastionLink, resolved); retryErr == nil && retryCode == 0 {
+				res.OK = true
+				res.Detail = fmt.Sprintf("跳板机 %s 免密已生效", bastionName)
+				return res
+			}
 		}
 		if password == "" {
 			res.Error = "跳板机尚未免密，请提供目标节点登录密码"
@@ -1673,7 +1668,17 @@ func (b *desktopBackend) provisionOneTarget(
 			return res
 		} else {
 			// Fallback: if bastion blocks TCP forwarding (or hostname only resolves inside bastion),
-			// run PTY injection directly on the bastion.
+			// ensure the host key is safely recorded/verified through our locked known_hosts writer
+			// before running PTY injection with StrictHostKeyChecking=yes.
+			accepted, ensureErr := ensureBastionKnownHostFromKeyscan(ctx, bastionSync, bastionLink, bastionName, label, resolved, confirm)
+			if ensureErr != nil {
+				res.Error = fmt.Sprintf("跳板机注入公钥失败（隧道: %v；主机指纹检查: %v）", tunnelErr, ensureErr)
+				return res
+			}
+			if !accepted {
+				res.Error = "跳板机主机指纹已变更，用户拒绝连接"
+				return res
+			}
 			ptyState, ptyErr := injectBastionKeyViaPTY(ctx, bastionLink, resolved, password, bastionPubKey)
 			if ptyErr != nil && strings.Contains(ptyErr.Error(), "REMOTE HOST IDENTIFICATION HAS CHANGED") {
 				accepted, replaceErr := handleBastionHostKeyMismatch(ctx, bastionSync, bastionLink, bastionName, label, resolved, confirm)
@@ -1822,6 +1827,40 @@ func (s *bastionKnownHostsSync) callback(
 	}
 }
 
+func ensureBastionKnownHostFromKeyscan(
+	ctx context.Context,
+	bastionSync *bastionKnownHostsSync,
+	link *poolLink,
+	bastionName, label string,
+	target resolvedHopTarget,
+	confirm desktop.HostKeyConfirmFunc,
+) (bool, error) {
+	scannedKey, err := parseBastionKeyscanKey(ctx, link, target.hostname, target.port)
+	if err != nil {
+		return false, err
+	}
+	bastionSync.fileMu.Lock()
+	matched, oldFP, checkErr := checkBastionKnownHost(ctx, link, target, scannedKey)
+	if checkErr != nil {
+		bastionSync.fileMu.Unlock()
+		return false, checkErr
+	}
+	if matched {
+		bastionSync.fileMu.Unlock()
+		return true, nil
+	}
+	if oldFP == "" {
+		appendErr := appendBastionKnownHost(ctx, link, target, scannedKey)
+		bastionSync.fileMu.Unlock()
+		if appendErr != nil {
+			return false, appendErr
+		}
+		return true, nil
+	}
+	bastionSync.fileMu.Unlock()
+	return handleBastionHostKeyMismatchWithKey(ctx, bastionSync, link, bastionName, label, target, scannedKey, oldFP, confirm)
+}
+
 func handleBastionHostKeyMismatch(
 	ctx context.Context,
 	bastionSync *bastionKnownHostsSync,
@@ -1834,33 +1873,65 @@ func handleBastionHostKeyMismatch(
 	if err != nil {
 		return false, err
 	}
-	slot := bastionSync.ensureConfirmSlot()
 	bastionSync.fileMu.Lock()
 	matched, oldFP, checkErr := checkBastionKnownHost(ctx, link, target, newKey)
-	bastionSync.fileMu.Unlock()
 	if checkErr != nil {
+		bastionSync.fileMu.Unlock()
 		return false, checkErr
 	}
 	if matched {
+		bastionSync.fileMu.Unlock()
 		return true, nil
 	}
+	if oldFP == "" {
+		appendErr := appendBastionKnownHost(ctx, link, target, newKey)
+		bastionSync.fileMu.Unlock()
+		if appendErr != nil {
+			return false, appendErr
+		}
+		return true, nil
+	}
+	bastionSync.fileMu.Unlock()
+	return handleBastionHostKeyMismatchWithKey(ctx, bastionSync, link, bastionName, label, target, newKey, oldFP, confirm)
+}
+
+func handleBastionHostKeyMismatchWithKey(
+	ctx context.Context,
+	bastionSync *bastionKnownHostsSync,
+	link *poolLink,
+	bastionName, label string,
+	target resolvedHopTarget,
+	newKey ssh.PublicKey,
+	oldFP string,
+	confirm desktop.HostKeyConfirmFunc,
+) (bool, error) {
+	slot := bastionSync.ensureConfirmSlot()
 	if err := take(ctx, slot); err != nil {
 		return false, err
 	}
 	bastionSync.fileMu.Lock()
 	matched, freshOldFP, checkErr := checkBastionKnownHost(ctx, link, target, newKey)
-	bastionSync.fileMu.Unlock()
 	if checkErr != nil {
+		bastionSync.fileMu.Unlock()
 		<-slot
 		return false, checkErr
 	}
 	if matched {
+		bastionSync.fileMu.Unlock()
 		<-slot
 		return true, nil
 	}
-	if freshOldFP != "" {
-		oldFP = freshOldFP
+	if freshOldFP == "" {
+		appendErr := appendBastionKnownHost(ctx, link, target, newKey)
+		bastionSync.fileMu.Unlock()
+		<-slot
+		if appendErr != nil {
+			return false, appendErr
+		}
+		return true, nil
 	}
+	bastionSync.fileMu.Unlock()
+	oldFP = freshOldFP
 	newFP := ssh.FingerprintSHA256(newKey)
 	accepted := confirm != nil && confirm(ctx, desktop.HostKeyMismatch{
 		Target:         label,

@@ -803,6 +803,7 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 	sectionEOL := defaultEOL
 	var currentSection []string
 	state := tomlStateNormal
+	arrayBracketDepth := 0
 	skipMultilineValue := false
 	replacedMultilineIdx := -1
 	lastDottedIdx := -1
@@ -824,8 +825,13 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 			} else if nextState == tomlStateNormal && replacedMultilineIdx >= 0 && line.eol != "" {
 				out[replacedMultilineIdx].eol = line.eol
 			}
+			delta := tomlBracketDelta(line.text, state)
+			arrayBracketDepth += delta
+			if arrayBracketDepth < 0 {
+				arrayBracketDepth = 0
+			}
 			if trackingDottedEnd {
-				dottedBracketDepth += tomlBracketDelta(line.text, state)
+				dottedBracketDepth += delta
 				if dottedBracketDepth < 0 {
 					dottedBracketDepth = 0
 				}
@@ -845,9 +851,14 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 			out = append(out, line)
 			lastDottedIdx = len(out) - 1
 			dottedEOL = effectiveEOL(line.eol, dottedEOL)
-			dottedBracketDepth += tomlBracketDelta(line.text, state)
+			delta := tomlBracketDelta(line.text, state)
+			dottedBracketDepth += delta
 			if dottedBracketDepth < 0 {
 				dottedBracketDepth = 0
+			}
+			arrayBracketDepth += delta
+			if arrayBracketDepth < 0 {
+				arrayBracketDepth = 0
 			}
 			state = nextState
 			if state == tomlStateNormal && dottedBracketDepth == 0 {
@@ -857,32 +868,34 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 		}
 
 		trimmed := strings.TrimSpace(line.text)
-		if header, isTable := parseTOMLTableHeader(trimmed); isTable {
-			if inSection && !wroteKey {
-				out = insertBeforeTrailingBlanks(out, tomlLine{
-					text: key + " = " + formattedValue,
-					eol:  sectionEOL,
-				})
-				wroteKey = true
+		if arrayBracketDepth == 0 {
+			if header, isTable := parseTOMLTableHeader(trimmed); isTable {
+				if inSection && !wroteKey {
+					out = insertBeforeTrailingBlanks(out, tomlLine{
+						text: key + " = " + formattedValue,
+						eol:  sectionEOL,
+					})
+					wroteKey = true
+				}
+				inSection = matchesHeader(header)
+				if inSection {
+					sawSection = true
+					sectionEOL = effectiveEOL(line.eol, defaultEOL)
+				}
+				if segs, ok := tomlTablePath(header); ok {
+					currentSection = segs
+					inArrayTable = false
+				} else {
+					currentSection = nil
+					inArrayTable = true
+				}
+				out = append(out, line)
+				state = nextState
+				continue
 			}
-			inSection = matchesHeader(header)
-			if inSection {
-				sawSection = true
-				sectionEOL = effectiveEOL(line.eol, defaultEOL)
-			}
-			if segs, ok := tomlTablePath(header); ok {
-				currentSection = segs
-				inArrayTable = false
-			} else {
-				currentSection = nil
-				inArrayTable = true
-			}
-			out = append(out, line)
-			state = nextState
-			continue
 		}
 
-		if !inArrayTable && !wroteKey {
+		if arrayBracketDepth == 0 && !inArrayTable && !wroteKey {
 			if lhs, rhs, ok := splitTOMLKeyValue(line.text); ok {
 				if relPath, ok := parseTOMLKeyPath(lhs); ok {
 					absPath := make([]string, 0, len(currentSection)+len(relPath))
@@ -948,6 +961,10 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 		}
 
 		out = append(out, line)
+		arrayBracketDepth += tomlBracketDelta(line.text, state)
+		if arrayBracketDepth < 0 {
+			arrayBracketDepth = 0
+		}
 		state = nextState
 	}
 	if inSection && !wroteKey {
@@ -1183,16 +1200,53 @@ func installJSONMCPClient(path, mcpURL string, includeHTTPType bool) (string, er
 	return path, nil
 }
 
+func checkCodexMCPStdioConflict(existing string) error {
+	trimmed := strings.TrimPrefix(existing, "\ufeff")
+	if strings.TrimSpace(trimmed) == "" {
+		return nil
+	}
+	var doc map[string]any
+	if err := toml.Unmarshal([]byte(trimmed), &doc); err != nil {
+		return fmt.Errorf("解析现有 Codex 配置失败: %w", err)
+	}
+	servers, _ := doc["mcp_servers"].(map[string]any)
+	if servers == nil {
+		return nil
+	}
+	entry, _ := servers[mcpServerName].(map[string]any)
+	if entry == nil {
+		return nil
+	}
+	var conflicts []string
+	for _, field := range []string{"command", "args", "env", "cwd"} {
+		if _, exists := entry[field]; exists {
+			conflicts = append(conflicts, field)
+		}
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf(
+			"现有 Codex 配置 [mcp_servers.%s] 包含与 HTTP url 冲突的 stdio 字段 (%s)，请先删除或迁移这些字段后再重新安装",
+			mcpServerName,
+			strings.Join(conflicts, ", "),
+		)
+	}
+	return nil
+}
+
 func installCodexMCPClient(path, mcpURL string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return "", err
 	}
 	var existing string
-	raw, err := os.ReadFile(path)
+	var raw []byte
+	hadExisting := false
+	readBytes, err := os.ReadFile(path)
 	if err == nil {
+		raw = readBytes
 		existing = string(raw)
-		if err := atomicConfigWrite(path+".bak", raw); err != nil {
-			return "", fmt.Errorf("备份现有配置失败: %w", err)
+		hadExisting = true
+		if err := checkCodexMCPStdioConflict(existing); err != nil {
+			return "", err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
@@ -1208,6 +1262,11 @@ func installCodexMCPClient(path, mcpURL string) (string, error) {
 	)
 	if err := verifyTOMLSectionKey(existing, updated, "[mcp_servers."+mcpServerName+"]", "url", mcpURL); err != nil {
 		return "", fmt.Errorf("更新后的 Codex TOML 校验失败: %w", err)
+	}
+	if hadExisting {
+		if err := atomicConfigWrite(path+".bak", raw); err != nil {
+			return "", fmt.Errorf("备份现有配置失败: %w", err)
+		}
 	}
 	if err := atomicConfigWrite(path, []byte(updated)); err != nil {
 		return "", err

@@ -68,12 +68,23 @@ type poolLink struct {
 	client        *ssh.Client
 	parent        *poolLink
 	raw           net.Conn
+	serverKeyFP   string
 	closed        chan struct{}
 	createdAt     time.Time
 	lastUsed      time.Time // guarded by the Pool mutex
 	localClose    atomic.Bool
 	keepaliveFail atomic.Bool
 	heartbeatBusy atomic.Bool
+}
+
+func (l *poolLink) hostLockIdentity(container, fallback string) string {
+	if l != nil && l.serverKeyFP != "" {
+		return fmt.Sprintf("sshkey\x00%s\x00%s", l.serverKeyFP, container)
+	}
+	if l != nil && l.client != nil && l.client.RemoteAddr() != nil {
+		return fmt.Sprintf("raddr\x00%s\x00%s", l.client.RemoteAddr().String(), container)
+	}
+	return fallback
 }
 
 type poolSlot struct {

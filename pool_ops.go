@@ -476,6 +476,15 @@ func operationFailure(ctx context.Context, timeout time.Duration) error {
 	return fmt.Errorf("%w: SSH operation was canceled", ErrResultUnknown)
 }
 
+type sftpHostLockIDKey struct{}
+
+func sftpHostLockID(ctx context.Context, fallback string) string {
+	if id, ok := ctx.Value(sftpHostLockIDKey{}).(string); ok && id != "" {
+		return id
+	}
+	return fallback
+}
+
 func (p *Pool) WithSFTP(ctx context.Context, host string, write bool, fn func(context.Context, *sftp.Client, node) error) error {
 	ctx, n, err := p.BeginRequest(ctx, host, write)
 	if err != nil {
@@ -527,7 +536,11 @@ func (p *Pool) sftpOnce(ctx context.Context, host string, n node, write bool, fn
 	if err = p.CheckRequest(operation, host, write); err != nil {
 		return false, err
 	}
-	err = fn(operation, transfer, n)
+	sftpCtx := operation
+	if hostID := link.hostLockIdentity(n.Container, ""); hostID != "" {
+		sftpCtx = context.WithValue(operation, sftpHostLockIDKey{}, hostID)
+	}
+	err = fn(sftpCtx, transfer, n)
 	if err != nil && (errors.Is(err, sftp.ErrSSHFxConnectionLost) || errors.Is(err, sftp.ErrSSHFxNoConnection) || errors.Is(err, io.EOF) || !linkLive(link)) {
 		return true, fmt.Errorf("%w: SFTP session was lost", ErrResultUnknown)
 	}

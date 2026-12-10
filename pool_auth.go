@@ -382,6 +382,17 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 			return nil
 		}
 	}
+	var serverKeyFP string
+	innerVerify := verify
+	verify = func(host string, address net.Addr, key ssh.PublicKey) error {
+		if err := innerVerify(host, address, key); err != nil {
+			return err
+		}
+		if key != nil {
+			serverKeyFP = ssh.FingerprintSHA256(key)
+		}
+		return nil
+	}
 	address := net.JoinHostPort(ep.host, strconv.Itoa(int(ep.port)))
 	var raw net.Conn
 	var err error
@@ -440,13 +451,14 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 	now := time.Now()
 	client := ssh.NewClient(transport, channels, requests)
 	link := &poolLink{
-		label:     ep.label,
-		raw:       raw,
-		client:    client,
-		parent:    ep.parent,
-		closed:    make(chan struct{}),
-		createdAt: now,
-		lastUsed:  now,
+		label:       ep.label,
+		raw:         raw,
+		client:      client,
+		parent:      ep.parent,
+		serverKeyFP: serverKeyFP,
+		closed:      make(chan struct{}),
+		createdAt:   now,
+		lastUsed:    now,
 	}
 	p.logf("[%s] SSH 连接已建立 (%s@%s:%d)", ep.label, ep.user, ep.host, ep.port)
 	go func() {

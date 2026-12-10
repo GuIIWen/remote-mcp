@@ -404,16 +404,73 @@ func (s *toolService) resolveHopCanonicalPath(ctx context.Context, n node, alias
 	return path.Clean(resolved)
 }
 
+func isLowerHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// shellVerifySHA256Script returns a fail-closed POSIX sh fragment that verifies
+// the regular file at varRef (e.g. "$t" or "$f") has SHA-256 digest equal to
+// expectedHex. Missing/non-regular file or digest mismatch exits 42; missing
+// sha256 tools, command failure, or malformed digest output exits 1.
+func shellVerifySHA256Script(varRef, expectedHex string) string {
+	expected := strings.ToLower(strings.TrimSpace(expectedHex))
+	if !isLowerHexSHA256(expected) {
+		return `echo "invalid expected sha256 digest" >&2; exit 1; `
+	}
+	return `if [ ! -f "` + varRef + `" ]; then exit 42; fi; ` +
+		`__out=""; __cur=""; ` +
+		`if command -v sha256sum >/dev/null 2>&1; then __out=$(sha256sum -- "` + varRef + `") || exit 1; __cur=${__out%%[[:space:]]*}; case "$__cur" in '\'*) __cur=${__cur#?};; esac; ` +
+		`elif command -v shasum >/dev/null 2>&1; then __out=$(shasum -a 256 -- "` + varRef + `") || exit 1; __cur=${__out%%[[:space:]]*}; case "$__cur" in '\'*) __cur=${__cur#?};; esac; ` +
+		`elif command -v openssl >/dev/null 2>&1; then __out=$(openssl dgst -sha256 -- "` + varRef + `" 2>/dev/null) || __out=$(openssl dgst -sha256 "` + varRef + `") || exit 1; __cur=${__out##* }; ` +
+		`else echo "sha256 tool unavailable" >&2; exit 1; fi; ` +
+		`__cur=$(printf '%s' "$__cur" | tr 'A-F' 'a-f') || exit 1; ` +
+		`[ "${#__cur}" -eq 64 ] || exit 1; ` +
+		`case "$__cur" in *[!0-9a-f]*) exit 1;; esac; ` +
+		`if [ "$__cur" != "` + expected + `" ]; then exit 42; fi; `
+}
+
+// shellMkdirLockLoopScript returns a POSIX sh mkdir-based lock acquisition loop
+// for hosts without flock, including atomic recovery of stale lock directories
+// older than 60 seconds.
+func shellMkdirLockLoopScript() string {
+	return `__lk_path="$__lkf.d"; __n=0; ` +
+		`while true; do ` +
+		`if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; break; fi; ` +
+		`__n=$((__n + 1)); [ "$__n" -lt 200 ] || exit 1; ` +
+		`__stale=0; ` +
+		`__now=$(date +%s 2>/dev/null || true); ` +
+		`__mt=$(stat -c %Y -- "$__lk_path" 2>/dev/null || stat -f %m -- "$__lk_path" 2>/dev/null || true); ` +
+		`case "$__now" in ''|*[!0-9]*) __now="";; esac; ` +
+		`case "$__mt" in ''|*[!0-9]*) __mt="";; esac; ` +
+		`if [ -n "$__now" ] && [ -n "$__mt" ]; then ` +
+		`if [ $((__now - __mt)) -ge 60 ]; then __stale=1; fi; ` +
+		`elif find "$__lk_path" -maxdepth 0 -mmin +1 2>/dev/null | grep -q .; then ` +
+		`__stale=1; ` +
+		`fi; ` +
+		`if [ "$__stale" = 1 ]; then ` +
+		`if mv -- "$__lk_path" "$__lk_path.stale.$$.$__n" 2>/dev/null; then ` +
+		`rmdir -- "$__lk_path.stale.$$.$__n" 2>/dev/null || true; ` +
+		`continue; ` +
+		`fi; ` +
+		`fi; ` +
+		`sleep 0.05 2>/dev/null || sleep 1; ` +
+		`done; `
+}
+
 func hopCASCheckScript(expectedSHA256 string) string {
 	if expectedSHA256 == "" {
 		return ""
 	}
-	return `if [ ! -f "$t" ]; then exit 42; fi; ` +
-		`__cur=""; ` +
-		`if command -v sha256sum >/dev/null 2>&1; then __cur=$(sha256sum -- "$t" | awk '{print $1}') || exit 1; ` +
-		`elif command -v shasum >/dev/null 2>&1; then __cur=$(shasum -a 256 -- "$t" | awk '{print $1}') || exit 1; ` +
-		`elif command -v openssl >/dev/null 2>&1; then __cur=$(openssl dgst -sha256 "$t" | awk '{print $NF}') || exit 1; fi; ` +
-		`if [ -n "$__cur" ] && [ "$__cur" != "` + expectedSHA256 + `" ]; then exit 42; fi; `
+	return shellVerifySHA256Script("$t", expectedSHA256)
 }
 
 func buildHopWriteCommand(cwd, filename string, mode *int, expectedSHA256 string) string {
@@ -429,11 +486,11 @@ func buildHopWriteCommand(cwd, filename string, mode *int, expectedSHA256 string
 		`trap '__cleanup' EXIT; trap '__cleanup; exit 130' INT; trap '__cleanup; exit 143' TERM; ` +
 		`base64 -d > "$tmp" || exit 1; ` +
 		`__lk=""; ` +
-		`if command -v sha256sum >/dev/null 2>&1; then __lk=$(printf '%s' "$b" | sha256sum | awk '{print $1}'); ` +
-		`elif command -v shasum >/dev/null 2>&1; then __lk=$(printf '%s' "$b" | shasum -a 256 | awk '{print $1}'); ` +
-		`elif command -v openssl >/dev/null 2>&1; then __lk=$(printf '%s' "$b" | openssl dgst -sha256 | awk '{print $NF}'); ` +
-		`elif command -v cksum >/dev/null 2>&1; then __lk=$(printf '%s' "$b" | cksum | awk '{print $1 "-" $2}'); ` +
-		`else __lk=$(printf '%s' "$b" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-120); fi; ` +
+		`if command -v sha256sum >/dev/null 2>&1 && __out=$(printf '%s' "$b" | sha256sum 2>/dev/null); then __lk=${__out%%[[:space:]]*}; case "$__lk" in '\'*) __lk=${__lk#?};; esac; ` +
+		`elif command -v shasum >/dev/null 2>&1 && __out=$(printf '%s' "$b" | shasum -a 256 2>/dev/null); then __lk=${__out%%[[:space:]]*}; case "$__lk" in '\'*) __lk=${__lk#?};; esac; ` +
+		`elif command -v openssl >/dev/null 2>&1 && __out=$(printf '%s' "$b" | openssl dgst -sha256 2>/dev/null); then __lk=${__out##* }; ` +
+		`elif command -v cksum >/dev/null 2>&1 && __out=$(printf '%s' "$b" | cksum 2>/dev/null); then __lk=$(printf '%s' "$__out" | awk '{print $1 "-" $2}'); fi; ` +
+		`case "$__lk" in ""|*[!A-Za-z0-9._-]*) __lk=$(printf '%s' "$b" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-120);; esac; ` +
 		`[ -n "$__lk" ] || exit 1; ` +
 		`__lkf="$d/.mcp-lock-$__lk"; ` +
 		`if command -v flock >/dev/null 2>&1 && [ -e /proc/self/fd/0 ] && stat -c '%d:%i' -L /proc/self/fd/0 >/dev/null 2>&1; then ` +
@@ -446,9 +503,7 @@ func buildHopWriteCommand(cwd, filename string, mode *int, expectedSHA256 string
 		`exec 9>&- 2>/dev/null || true; __n=$((__n + 1)); done; ` +
 		`[ "$__lk_held" = 1 ] || exit 1; ` +
 		`else ` +
-		`__lk_path="$__lkf.d"; __n=0; ` +
-		`while true; do if mkdir -- "$__lk_path" 2>/dev/null; then __lkd="$__lk_path"; break; fi; ` +
-		`__n=$((__n + 1)); [ "$__n" -lt 200 ] || exit 1; sleep 0.05 2>/dev/null || sleep 1; done; ` +
+		shellMkdirLockLoopScript() +
 		`fi; ` +
 		modeScript +
 		`chmod -- "$m" "$tmp" || exit 1; ` +
@@ -499,7 +554,7 @@ func (s *toolService) writeFile(ctx context.Context, n node, a writeArgs) (strin
 			if e != nil {
 				return e
 			}
-			hostKey := fileLockHostKey(s.pool.Snapshot(), a.Host, target)
+			hostKey := sftpHostLockID(ctx, fileLockHostKey(s.pool.Snapshot(), a.Host, target))
 			unlock, e := s.fileLocks.lock(ctx, fileLockKey(hostKey, name))
 			if e != nil {
 				return e
@@ -587,7 +642,7 @@ func (s *toolService) editFile(ctx context.Context, n node, a editArgs) (string,
 			if err != nil {
 				return err
 			}
-			hostKey := fileLockHostKey(s.pool.Snapshot(), a.Host, target)
+			hostKey := sftpHostLockID(ctx, fileLockHostKey(s.pool.Snapshot(), a.Host, target))
 			unlock, err := s.fileLocks.lock(ctx, fileLockKey(hostKey, name))
 			if err != nil {
 				return err

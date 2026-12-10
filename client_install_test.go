@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -638,7 +639,7 @@ func TestInstallCodexDottedMultilineKeyInsertsAfterClosingDelimiter(t *testing.T
 
 	t.Run("multiline-array", func(t *testing.T) {
 		codexPath := filepath.Join(t.TempDir(), "config.toml")
-		raw := "mcp_servers.remote-linux.args = [\n  \"--flag\",\n  \"value\"\n]\n"
+		raw := "mcp_servers.remote-linux.enabled_tools = [\n  \"exec\",\n  \"read_file\"\n]\n"
 		if err := os.WriteFile(codexPath, []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -658,4 +659,89 @@ func TestInstallCodexDottedMultilineKeyInsertsAfterClosingDelimiter(t *testing.T
 			t.Fatalf("expected url inserted after multiline array, got %#v\n%s", rl, string(gotBytes))
 		}
 	})
+}
+
+func TestInstallCodexRejectsConflictingStdioEntry(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "table-command-and-args",
+			raw:  "[mcp_servers.remote-linux]\ncommand = \"npx\"\nargs = [\"-y\", \"remote-linux-mcp\"]\n",
+		},
+		{
+			name: "dotted-args",
+			raw:  "mcp_servers.remote-linux.args = [\n  \"--flag\",\n  \"value\"\n]\n",
+		},
+		{
+			name: "table-cwd",
+			raw:  "[mcp_servers.remote-linux]\ncwd = \"/tmp\"\n",
+		},
+		{
+			name: "subtable-env",
+			raw:  "[mcp_servers.remote-linux.env]\nFOO = \"bar\"\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			codexPath := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(codexPath, []byte(tc.raw), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := installCodexMCPClient(codexPath, "http://127.0.0.1:9666/mcp"); err == nil {
+				t.Fatalf("expected error for conflicting stdio entry (%s), got nil", tc.name)
+			}
+			got, err := os.ReadFile(codexPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.raw {
+				t.Fatalf("conflicting config was modified:\ngot:\n%s\nwant:\n%s", string(got), tc.raw)
+			}
+			if _, err := os.Stat(codexPath + ".bak"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected no .bak file created on rejected install, stat err=%v", err)
+			}
+		})
+	}
+}
+
+func TestUpdateConfigPortIgnoresBracketedArrayElementLookingLikeHeader(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	raw := strings.Join([]string{
+		`matrix = [`,
+		`  ["daemon"],`,
+		`  ["other"]`,
+		`]`,
+		`[daemon]`,
+		`port = 8765`,
+		``,
+		`[hosts]`,
+		`allowed = ["*"]`,
+		``,
+	}, "\n")
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigPort(cfgPath, 9000); err != nil {
+		t.Fatalf("updateConfigPort failed: %v", err)
+	}
+	gotBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(gotBytes)
+	var doc map[string]any
+	if err := toml.Unmarshal(gotBytes, &doc); err != nil {
+		t.Fatalf("updated config invalid TOML: %v\n%s", err, got)
+	}
+	daemonTbl, ok := doc["daemon"].(map[string]any)
+	if !ok || daemonTbl["port"] != int64(9000) {
+		t.Fatalf("expected [daemon].port = 9000, got %#v\n%s", doc["daemon"], got)
+	}
+	if !strings.Contains(got, "matrix = [\n  [\"daemon\"],\n  [\"other\"]\n]") {
+		t.Fatalf("matrix array was unexpectedly modified:\n%s", got)
+	}
 }

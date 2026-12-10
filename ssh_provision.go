@@ -1,0 +1,1329 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pelletier/go-toml/v2"
+	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
+
+	"remote-mcp/go-mvp/desktop"
+)
+
+const (
+	sshModeLocalDirect  = "local-direct"
+	sshModeLocalBastion = "local-bastion"
+	sshModeBastionHop   = "bastion-hop"
+	sshProvisionTimeout = 20 * time.Second
+)
+
+func defaultLocalSSHKeyPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".ssh", "id_ed25519")
+}
+
+func defaultLocalKnownHostsPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, ".ssh", "known_hosts")
+}
+
+func ensureLocalSSHKey(keyPath string, autoGen bool) (ssh.Signer, string, string, error) {
+	keyPath = strings.TrimSpace(keyPath)
+	if keyPath == "" {
+		keyPath = defaultLocalSSHKeyPath()
+	}
+	if keyPath == "" {
+		return nil, "", "", errors.New("无法确定本机 SSH 私钥路径")
+	}
+	if strings.HasPrefix(keyPath, "~/") || strings.HasPrefix(keyPath, "~\\") || keyPath == "~" {
+		if home, homeErr := os.UserHomeDir(); homeErr == nil {
+			keyPath = filepath.Join(home, strings.TrimLeft(keyPath[1:], "/\\"))
+		}
+	}
+	data, err := os.ReadFile(keyPath)
+	if errors.Is(err, os.ErrNotExist) {
+		if !autoGen {
+			return nil, "", "", fmt.Errorf("本机私钥不存在: %s", keyPath)
+		}
+		if genErr := generateEd25519KeyPair(keyPath); genErr != nil {
+			return nil, "", "", fmt.Errorf("自动生成本机密钥失败: %w", genErr)
+		}
+		data, err = os.ReadFile(keyPath)
+	}
+	if err != nil {
+		return nil, "", "", fmt.Errorf("读取本机私钥失败: %w", err)
+	}
+	signer, err := ssh.ParsePrivateKey(data)
+	if err != nil {
+		return nil, "", "", fmt.Errorf("解析本机私钥失败（不支持加密口令或格式无效）: %w", err)
+	}
+	pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey())))
+	if pubRaw, pubErr := os.ReadFile(keyPath + ".pub"); pubErr == nil {
+		if pk, _, opts, rest, parseErr := ssh.ParseAuthorizedKey(pubRaw); parseErr == nil &&
+			len(opts) == 0 && len(bytes.TrimSpace(rest)) == 0 &&
+			bytes.Equal(pk.Marshal(), signer.PublicKey().Marshal()) {
+			candidate := strings.TrimSpace(string(pubRaw))
+			if candidate != "" && !strings.ContainsAny(candidate, "\r\n\x00") {
+				pubLine = candidate
+			}
+		}
+	}
+	return signer, pubLine, keyPath, nil
+}
+
+func generateEd25519KeyPair(privatePath string) error {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return err
+	}
+	block, err := ssh.MarshalPrivateKey(priv, "remote-mcp")
+	if err != nil {
+		return err
+	}
+	privBytes := pem.EncodeToMemory(block)
+	sshPub, err := ssh.NewPublicKey(pub)
+	if err != nil {
+		return err
+	}
+	pubBytes := ssh.MarshalAuthorizedKey(sshPub)
+	if err := os.MkdirAll(filepath.Dir(privatePath), 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(privatePath, privBytes, 0600); err != nil {
+		return err
+	}
+	if err := os.WriteFile(privatePath+".pub", pubBytes, 0644); err != nil {
+		return err
+	}
+	return nil
+}
+
+func authorizedKeyScript(pubLine string) string {
+	quoted := shellQuote(pubLine)
+	return "k=" + quoted + "\n" + `set -e
+umask 077
+d="$HOME/.ssh"
+f="$d/authorized_keys"
+mkdir -p "$d"
+touch "$f"
+chmod 700 "$d"
+chmod 600 "$f"
+if grep -qxF -e "$k" "$f"; then
+  printf '%s\n' present
+else
+  if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then
+    printf '\n' >> "$f"
+  fi
+  printf '%s\n' "$k" >> "$f"
+  printf '%s\n' added
+fi
+if command -v restorecon >/dev/null 2>&1; then
+  restorecon -F "$d" "$f" || true
+fi
+`
+}
+
+type localKnownHostsManager struct {
+	mu      sync.Mutex
+	path    string
+	confirm desktop.HostKeyConfirmFunc
+}
+
+func (m *localKnownHostsManager) callback(ctx context.Context, targetLabel string) ssh.HostKeyCallback {
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+
+		endpoint := knownhosts.Normalize(hostname)
+		check, err := knownhosts.New(m.path)
+		if err == nil {
+			checkErr := check(hostname, remote, key)
+			if checkErr == nil {
+				return nil
+			}
+			var keyErr *knownhosts.KeyError
+			if !errors.As(checkErr, &keyErr) {
+				return fmt.Errorf("校验 known_hosts 失败: %w", checkErr)
+			}
+			if len(keyErr.Want) > 0 {
+				oldFP := ""
+				if keyErr.Want[0].Key != nil {
+					oldFP = ssh.FingerprintSHA256(keyErr.Want[0].Key)
+				}
+				newFP := ssh.FingerprintSHA256(key)
+				if m.confirm == nil || !m.confirm(ctx, desktop.HostKeyMismatch{
+					Target:         targetLabel,
+					Endpoint:       endpoint,
+					Location:       m.path,
+					OldFingerprint: oldFP,
+					NewFingerprint: newFP,
+				}) {
+					return errors.New("主机指纹已变更，用户拒绝连接")
+				}
+				removeLines := make(map[int]bool, len(keyErr.Want))
+				for _, w := range keyErr.Want {
+					if w.Line > 0 {
+						removeLines[w.Line] = true
+					}
+				}
+				if err := m.replaceLines(removeLines, endpoint, key); err != nil {
+					return fmt.Errorf("更新 known_hosts 指纹失败: %w", err)
+				}
+				return nil
+			}
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("读取 known_hosts 失败: %w", err)
+		}
+
+		// accept-new: first-time host key is recorded automatically.
+		if err := m.appendKey(endpoint, key); err != nil {
+			return fmt.Errorf("写入 known_hosts 失败: %w", err)
+		}
+		return nil
+	}
+}
+
+func (m *localKnownHostsManager) appendKey(endpoint string, key ssh.PublicKey) error {
+	if err := os.MkdirAll(filepath.Dir(m.path), 0700); err != nil {
+		return err
+	}
+	raw, err := os.ReadFile(m.path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	var buf bytes.Buffer
+	buf.Write(raw)
+	if buf.Len() > 0 && raw[len(raw)-1] != '\n' {
+		buf.WriteByte('\n')
+	}
+	buf.WriteString(knownhosts.Line([]string{endpoint}, key))
+	buf.WriteByte('\n')
+	return atomicConfigWrite(m.path, buf.Bytes())
+}
+
+func (m *localKnownHostsManager) replaceLines(remove map[int]bool, endpoint string, key ssh.PublicKey) error {
+	raw, err := os.ReadFile(m.path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	var kept []string
+	for i, line := range lines {
+		if i == len(lines)-1 && line == "" {
+			continue
+		}
+		if remove[i+1] {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	kept = append(kept, knownhosts.Line([]string{endpoint}, key))
+	out := strings.Join(kept, "\n") + "\n"
+	return atomicConfigWrite(m.path, []byte(out))
+}
+
+func oneShotPasswordAuth(password string) []ssh.AuthMethod {
+	if password == "" {
+		return nil
+	}
+	used := false
+	get := func() (string, error) {
+		if used {
+			return "", errors.New("password already submitted")
+		}
+		used = true
+		return password, nil
+	}
+	return []ssh.AuthMethod{
+		ssh.PasswordCallback(get),
+		ssh.KeyboardInteractive(func(_, _ string, prompts []string, echoes []bool) ([]string, error) {
+			if len(prompts) == 0 {
+				return nil, nil
+			}
+			answers := make([]string, len(prompts))
+			for i, q := range prompts {
+				if (i < len(echoes) && echoes[i]) || !passwordPrompt(q) {
+					return nil, fmt.Errorf("目标节点要求非密码交互认证: %s", strings.TrimSpace(q))
+				}
+				pw, err := get()
+				if err != nil {
+					return nil, err
+				}
+				answers[i] = pw
+			}
+			return answers, nil
+		}),
+	}
+}
+
+func dialAndRunSSH(
+	ctx context.Context,
+	dial func(context.Context, string) (net.Conn, error),
+	endpoint, user string,
+	auth []ssh.AuthMethod,
+	verify ssh.HostKeyCallback,
+	command, stdin string,
+	timeout time.Duration,
+) (string, error) {
+	connCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	raw, err := dial(connCtx, endpoint)
+	if err != nil {
+		return "", err
+	}
+	stop := context.AfterFunc(connCtx, func() { _ = raw.Close() })
+	defer func() {
+		stop()
+		_ = raw.Close()
+	}()
+	_ = raw.SetDeadline(time.Now().Add(timeout))
+	transport, chans, reqs, err := ssh.NewClientConn(raw, endpoint, &ssh.ClientConfig{
+		User:            user,
+		Auth:            auth,
+		HostKeyCallback: verify,
+	})
+	if err != nil {
+		return "", err
+	}
+	client := ssh.NewClient(transport, chans, reqs)
+	defer client.Close()
+
+	session, err := client.NewSession()
+	if err != nil {
+		return "", err
+	}
+	defer session.Close()
+	var stdout, stderr bytes.Buffer
+	session.Stdout = &stdout
+	session.Stderr = &stderr
+	if stdin != "" {
+		session.Stdin = strings.NewReader(stdin)
+	}
+	if err := session.Run(command); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		if msg != "" {
+			return stdout.String(), fmt.Errorf("%w: %s", err, msg)
+		}
+		return stdout.String(), err
+	}
+	return stdout.String(), nil
+}
+
+func runOnBastionLink(ctx context.Context, link *poolLink, command, stdin string, timeout time.Duration) (string, string, int, error) {
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	session, err := link.client.NewSession()
+	if err != nil {
+		return "", "", -1, err
+	}
+	defer session.Close()
+	stop := context.AfterFunc(runCtx, func() { _ = session.Close() })
+	defer stop()
+
+	var stdout, stderr bytes.Buffer
+	session.Stdout = &stdout
+	session.Stderr = &stderr
+	if stdin != "" {
+		session.Stdin = strings.NewReader(stdin)
+	}
+	err = session.Run(command)
+	if err == nil {
+		return stdout.String(), stderr.String(), 0, nil
+	}
+	var exitErr *ssh.ExitError
+	if errors.As(err, &exitErr) {
+		return stdout.String(), stderr.String(), exitErr.ExitStatus(), nil
+	}
+	if runCtx.Err() != nil {
+		return stdout.String(), stderr.String(), -1, runCtx.Err()
+	}
+	return stdout.String(), stderr.String(), -1, err
+}
+
+func ensureBastionPubKey(ctx context.Context, link *poolLink, autoGen bool) (string, error) {
+	gen := "0"
+	if autoGen {
+		gen = "1"
+	}
+	script := fmt.Sprintf(`set -e
+umask 077
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+for k in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub" "$HOME/.ssh/id_ecdsa.pub"; do
+  if [ -s "$k" ]; then
+    head -n 1 "$k"
+    exit 0
+  fi
+done
+if [ "%s" = "1" ]; then
+  ssh-keygen -t ed25519 -N "" -f "$HOME/.ssh/id_ed25519" >/dev/null
+  head -n 1 "$HOME/.ssh/id_ed25519.pub"
+  exit 0
+fi
+echo "__NO_BASTION_KEY__" >&2
+exit 1
+`, gen)
+	stdout, stderr, code, err := runOnBastionLink(ctx, link, "sh -s", script, sshProvisionTimeout)
+	if err != nil {
+		return "", fmt.Errorf("读取跳板机公钥失败: %w", err)
+	}
+	if code != 0 {
+		if strings.Contains(stderr, "__NO_BASTION_KEY__") {
+			return "", errors.New("跳板机未找到 SSH 公钥（可勾选自动生成密钥）")
+		}
+		return "", fmt.Errorf("读取或生成跳板机公钥失败: %s", strings.TrimSpace(stderr))
+	}
+	line := strings.TrimSpace(stdout)
+	if _, _, _, _, parseErr := ssh.ParseAuthorizedKey([]byte(line)); parseErr != nil {
+		return "", fmt.Errorf("跳板机公钥格式无效: %w", parseErr)
+	}
+	return line, nil
+}
+
+type resolvedHopTarget struct {
+	sshTarget string
+	hostname  string
+	port      int
+	user      string
+}
+
+func resolveBastionTarget(ctx context.Context, link *poolLink, targetHost string, port int, user string) resolvedHopTarget {
+	out := resolvedHopTarget{
+		sshTarget: targetHost,
+		hostname:  targetHost,
+		port:      port,
+		user:      user,
+	}
+	if out.port <= 0 {
+		out.port = 22
+	}
+	args := []string{"ssh", "-G"}
+	if port > 0 {
+		args = append(args, "-p", strconv.Itoa(port))
+	}
+	if user != "" {
+		args = append(args, "-l", shellQuote(user))
+	}
+	args = append(args, "--", shellQuote(targetHost))
+	stdout, _, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", 8*time.Second)
+	if err != nil || code != 0 {
+		return out
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch strings.ToLower(fields[0]) {
+		case "hostname":
+			out.hostname = fields[1]
+		case "port":
+			if p, convErr := strconv.Atoi(fields[1]); convErr == nil && p > 0 && p <= 65535 {
+				out.port = p
+			}
+		case "user":
+			if out.user == "" {
+				out.user = fields[1]
+			}
+		}
+	}
+	return out
+}
+
+func bastionKnownHostSpec(host string, port int) string {
+	if port > 0 && port != 22 {
+		return fmt.Sprintf("[%s]:%d", host, port)
+	}
+	return host
+}
+
+// checkBastionKnownHost verifies the server key against the bastion's ~/.ssh/known_hosts.
+// Returns (matched, oldFingerprint, error).
+func checkBastionKnownHost(ctx context.Context, link *poolLink, host string, port int, serverKey ssh.PublicKey) (bool, string, error) {
+	spec := bastionKnownHostSpec(host, port)
+	// Query existing host keys for this host on the bastion.
+	cmd := fmt.Sprintf(`f="$HOME/.ssh/known_hosts"
+[ -f "$f" ] || exit 0
+ssh-keygen -F %s -f "$f" 2>/dev/null || true`, shellQuote(spec))
+	stdout, _, _, err := runOnBastionLink(ctx, link, cmd, "", 8*time.Second)
+	if err != nil {
+		return false, "", err
+	}
+	serverBytes := serverKey.Marshal()
+	oldFP := ""
+	hasEntry := false
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		// known_hosts line format: <host> <type> <base64> [comment]
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		keyBytes, decErr := base64.StdEncoding.DecodeString(fields[2])
+		if decErr != nil {
+			continue
+		}
+		pk, parseErr := ssh.ParsePublicKey(keyBytes)
+		if parseErr != nil {
+			continue
+		}
+		hasEntry = true
+		if bytes.Equal(pk.Marshal(), serverBytes) {
+			return true, "", nil
+		}
+		if oldFP == "" {
+			oldFP = ssh.FingerprintSHA256(pk)
+		}
+	}
+	if !hasEntry {
+		return false, "", nil
+	}
+	return false, oldFP, nil
+}
+
+func replaceBastionKnownHost(ctx context.Context, link *poolLink, host string, port int, serverKey ssh.PublicKey) error {
+	spec := bastionKnownHostSpec(host, port)
+	keyLine := knownhosts.Line([]string{spec}, serverKey)
+	script := fmt.Sprintf(`set -e
+umask 077
+mkdir -p "$HOME/.ssh"
+f="$HOME/.ssh/known_hosts"
+touch "$f"
+chmod 600 "$f"
+ssh-keygen -R %s -f "$f" >/dev/null 2>&1 || true
+if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then
+  printf '\n' >> "$f"
+fi
+printf '%%s\n' %s >> "$f"
+`, shellQuote(spec), shellQuote(keyLine))
+	_, stderr, code, err := runOnBastionLink(ctx, link, "sh -s", script, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("更新跳板机 known_hosts 失败: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func appendBastionKnownHost(ctx context.Context, link *poolLink, host string, port int, serverKey ssh.PublicKey) error {
+	spec := bastionKnownHostSpec(host, port)
+	keyLine := knownhosts.Line([]string{spec}, serverKey)
+	script := fmt.Sprintf(`set -e
+umask 077
+mkdir -p "$HOME/.ssh"
+f="$HOME/.ssh/known_hosts"
+touch "$f"
+chmod 600 "$f"
+if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then
+  printf '\n' >> "$f"
+fi
+printf '%%s\n' %s >> "$f"
+`, shellQuote(keyLine))
+	_, stderr, code, err := runOnBastionLink(ctx, link, "sh -s", script, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	if code != 0 {
+		return fmt.Errorf("写入跳板机 known_hosts 失败: %s", strings.TrimSpace(stderr))
+	}
+	return nil
+}
+
+func verifyBastionHopBatch(ctx context.Context, link *poolLink, target resolvedHopTarget) (string, int, error) {
+	args := []string{
+		"ssh",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10",
+		"-o", "StrictHostKeyChecking=accept-new",
+	}
+	if target.port > 0 && target.port != 22 {
+		args = append(args, "-p", strconv.Itoa(target.port))
+	}
+	if target.user != "" {
+		args = append(args, "-l", shellQuote(target.user))
+	}
+	args = append(args, "--", shellQuote(target.sshTarget), "true")
+	_, stderr, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", sshProvisionTimeout)
+	return stderr, code, err
+}
+
+func injectBastionKeyViaPTY(ctx context.Context, link *poolLink, target resolvedHopTarget, password, pubLine string) (string, error) {
+	// Fallback when bastion disables AllowTcpForwarding: pass password and pubkey via stdin (never argv).
+	pyScript := `import os, pty, select, subprocess, sys, time
+pw = sys.stdin.readline().rstrip("\r\n")
+pub = sys.stdin.readline().rstrip("\r\n")
+host = sys.argv[1]
+port = sys.argv[2]
+user = sys.argv[3]
+remote_cmd = (
+    "umask 077; d=\"$HOME/.ssh\"; f=\"$d/authorized_keys\"; "
+    "mkdir -p \"$d\"; touch \"$f\"; chmod 700 \"$d\"; chmod 600 \"$f\"; "
+    "k=" + "'" + pub.replace("'", "'\"'\"'") + "'" + "; "
+    "if grep -qxF -e \"$k\" \"$f\"; then echo __PRESENT__; "
+    "else [ -s \"$f\" ] && [ -n \"$(tail -c 1 \"$f\")\" ] && printf '\\n' >> \"$f\"; "
+    "printf '%s\\n' \"$k\" >> \"$f\"; echo __ADDED__; fi"
+)
+cmd = ["ssh", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new", "-o", "NumberOfPasswordPrompts=1"]
+if port and port != "22":
+    cmd += ["-p", port]
+if user:
+    cmd += ["-l", user]
+cmd += ["--", host, remote_cmd]
+master, slave = pty.openpty()
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+buf = b""
+sent = False
+deadline = time.time() + 18
+while time.time() < deadline:
+    r, _, _ = select.select([master], [], [], 0.3)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        low = buf.lower()
+        if not sent and (b"password:" in low or b"passphrase" in low):
+            os.write(master, (pw + "\n").encode("utf-8"))
+            sent = True
+    if proc.poll() is not None:
+        break
+rc = proc.wait()
+os.close(master)
+text = buf.decode("utf-8", errors="replace")
+sys.stdout.write(text)
+sys.exit(rc)
+`
+	cmd := fmt.Sprintf("python3 -c %s %s %s %s",
+		shellQuote(pyScript),
+		shellQuote(target.sshTarget),
+		shellQuote(strconv.Itoa(target.port)),
+		shellQuote(target.user),
+	)
+	stdin := password + "\n" + pubLine + "\n"
+	stdout, stderr, code, err := runOnBastionLink(ctx, link, cmd, stdin, sshProvisionTimeout)
+	if err != nil {
+		return "", err
+	}
+	combined := stdout + "\n" + stderr
+	if strings.Contains(combined, "REMOTE HOST IDENTIFICATION HAS CHANGED") {
+		return "", errors.New("REMOTE HOST IDENTIFICATION HAS CHANGED")
+	}
+	if code != 0 {
+		return "", fmt.Errorf("跳板机交互登录失败 (code %d): %s", code, strings.TrimSpace(combined))
+	}
+	if strings.Contains(combined, "__ADDED__") {
+		return "added", nil
+	}
+	if strings.Contains(combined, "__PRESENT__") {
+		return "present", nil
+	}
+	return "", fmt.Errorf("未收到预期的 authorized_keys 写入结果: %s", strings.TrimSpace(combined))
+}
+
+func parseBastionKeyscanKey(ctx context.Context, link *poolLink, host string, port int) (ssh.PublicKey, error) {
+	args := []string{"ssh-keyscan", "-T", "6"}
+	if port > 0 && port != 22 {
+		args = append(args, "-p", strconv.Itoa(port))
+	}
+	args = append(args, "--", shellQuote(host))
+	stdout, _, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", 10*time.Second)
+	if err != nil || code != 0 {
+		return nil, errors.New("无法通过 ssh-keyscan 获取新主机指纹")
+	}
+	for _, rawLine := range strings.Split(stdout, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		keyBytes, decErr := base64.StdEncoding.DecodeString(fields[2])
+		if decErr != nil {
+			continue
+		}
+		if pk, parseErr := ssh.ParsePublicKey(keyBytes); parseErr == nil {
+			return pk, nil
+		}
+	}
+	return nil, errors.New("ssh-keyscan 未返回有效主机公钥")
+}
+
+func (b *desktopBackend) SetupSSHKeys(
+	ctx context.Context,
+	req desktop.SSHKeySetupRequest,
+	confirm desktop.HostKeyConfirmFunc,
+	progress func(desktop.SSHKeyTargetResult),
+) (desktop.SSHKeySetupSummary, error) {
+	var summary desktop.SSHKeySetupSummary
+	if len(req.Targets) == 0 {
+		return summary, errors.New("请至少选择一个或导入一个目标节点")
+	}
+	if req.Mode != sshModeLocalDirect && req.Mode != sshModeLocalBastion && req.Mode != sshModeBastionHop {
+		return summary, fmt.Errorf("不支持的免密模式: %q", req.Mode)
+	}
+	if req.DefaultPort <= 0 {
+		req.DefaultPort = 22
+	}
+	if req.ConfigAccess == "" {
+		req.ConfigAccess = "full"
+	}
+	if req.ConfigAuth == "" {
+		req.ConfigAuth = "key"
+	}
+
+	cfg, cfgErr := loadConfig(b.configFile)
+	if cfgErr != nil {
+		cfg = &config{Nodes: map[string]node{}, Bastions: map[string]bastionConfig{}}
+	}
+
+	summary.Total = len(req.Targets)
+	summary.Results = make([]desktop.SSHKeyTargetResult, len(req.Targets))
+
+	// Config-only batch import mode: skip SSH provisioning and directly write config.toml.
+	if req.ConfigOnly {
+		savedTargets := make([]resolvedSaveTarget, 0, len(req.Targets))
+		for i, t := range req.Targets {
+			res := desktop.SSHKeyTargetResult{
+				Alias:       t.Alias,
+				Target:      formatTargetLabel(t, req.DefaultPort),
+				OK:          true,
+				Detail:      "仅写入配置",
+				ConfigSaved: true,
+			}
+			summary.Results[i] = res
+			summary.Succeeded++
+			savedTargets = append(savedTargets, resolvedSaveTarget{target: t, keyPath: req.KeyPath})
+			if progress != nil {
+				progress(res)
+			}
+		}
+		msg, err := b.upsertNodesToConfig(req, savedTargets)
+		if err != nil {
+			return summary, err
+		}
+		summary.ConfigSaved = len(savedTargets)
+		summary.ConfigMsg = msg
+		return summary, nil
+	}
+
+	var (
+		localSigner   ssh.Signer
+		localPubLine  string
+		localKeyPath  string
+		bastionLink   *poolLink
+		bastionPubKey string
+		bastionName   string
+		bastionMu     sync.Mutex
+	)
+
+	if req.Mode == sshModeLocalDirect || req.Mode == sshModeLocalBastion {
+		var err error
+		localSigner, localPubLine, localKeyPath, err = ensureLocalSSHKey(req.KeyPath, req.AutoGenKey)
+		if err != nil {
+			return summary, err
+		}
+	}
+
+	if req.Mode == sshModeLocalBastion || req.Mode == sshModeBastionHop {
+		service := b.current()
+		if service == nil {
+			return summary, errors.New("通过跳板机配置免密需要先启动 MCP 服务并连接跳板机")
+		}
+		bastionName = strings.TrimSpace(req.Bastion)
+		if bastionName == "" {
+			if _, ok := cfg.Bastions[defaultBastionName]; ok {
+				bastionName = defaultBastionName
+			} else if len(cfg.Bastions) == 1 {
+				for only := range cfg.Bastions {
+					bastionName = only
+				}
+			}
+		}
+		if bastionName == "" {
+			return summary, errors.New("请先选择跳板机")
+		}
+		link, _, err := service.tools.pool.getBastion(ctx, bastionName)
+		if err != nil {
+			return summary, fmt.Errorf("连接跳板机 %s 失败: %w", bastionName, err)
+		}
+		bastionLink = link
+		if req.Mode == sshModeBastionHop {
+			bastionPubKey, err = ensureBastionPubKey(ctx, bastionLink, req.AutoGenKey)
+			if err != nil {
+				return summary, err
+			}
+		}
+	}
+
+	localKH := &localKnownHostsManager{
+		path:    defaultLocalKnownHostsPath(),
+		confirm: confirm,
+	}
+
+	concurrency := 4
+	if req.Mode != sshModeLocalDirect {
+		concurrency = 3
+	}
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var savedTargets []resolvedSaveTarget
+
+	for idx, target := range req.Targets {
+		wg.Add(1)
+		go func(i int, t desktop.SSHKeyTarget) {
+			defer wg.Done()
+			if err := take(ctx, sem); err != nil {
+				res := desktop.SSHKeyTargetResult{Alias: t.Alias, Target: formatTargetLabel(t, req.DefaultPort), Error: "已取消"}
+				mu.Lock()
+				summary.Results[i] = res
+				summary.Failed++
+				mu.Unlock()
+				if progress != nil {
+					progress(res)
+				}
+				return
+			}
+			defer func() { <-sem }()
+
+			res := b.provisionOneTarget(
+				ctx, cfg, req, t,
+				localSigner, localPubLine, localKH,
+				bastionName, bastionLink, bastionPubKey, &bastionMu, confirm,
+			)
+			mu.Lock()
+			if res.OK {
+				summary.Succeeded++
+				if req.SaveToConfig {
+					res.ConfigSaved = true
+					savedTargets = append(savedTargets, resolvedSaveTarget{target: t, keyPath: localKeyPath})
+				}
+			} else {
+				summary.Failed++
+			}
+			summary.Results[i] = res
+			mu.Unlock()
+			if progress != nil {
+				progress(res)
+			}
+		}(idx, target)
+	}
+	wg.Wait()
+
+	if req.SaveToConfig && len(savedTargets) > 0 {
+		msg, err := b.upsertNodesToConfig(req, savedTargets)
+		if err != nil {
+			summary.ConfigMsg = "免密已完成，但写入 config.toml 失败: " + err.Error()
+		} else {
+			summary.ConfigSaved = len(savedTargets)
+			summary.ConfigMsg = msg
+		}
+	}
+	// Clear cached auth refusals for succeeded nodes so future probes use the newly configured key.
+	if service := b.current(); service != nil {
+		for _, res := range summary.Results {
+			if res.OK && res.Alias != "" {
+				service.tools.pool.clearAuth(nodeAuthKey(res.Alias), true)
+			}
+		}
+	}
+	return summary, nil
+}
+
+func (b *desktopBackend) provisionOneTarget(
+	ctx context.Context,
+	cfg *config,
+	req desktop.SSHKeySetupRequest,
+	t desktop.SSHKeyTarget,
+	localSigner ssh.Signer,
+	localPubLine string,
+	localKH *localKnownHostsManager,
+	bastionName string,
+	bastionLink *poolLink,
+	bastionPubKey string,
+	bastionMu *sync.Mutex,
+	confirm desktop.HostKeyConfirmFunc,
+) desktop.SSHKeyTargetResult {
+	existing, hasExisting := cfg.Nodes[t.Alias]
+
+	host := strings.TrimSpace(t.Host)
+	if host == "" && hasExisting {
+		if existing.Address != "" {
+			host = existing.Address
+		} else if existing.Node != "" {
+			host = existing.Node
+		} else {
+			host = t.Alias
+		}
+	}
+	port := t.Port
+	if port <= 0 {
+		if hasExisting && existing.Port > 0 {
+			port = int(existing.Port)
+		} else {
+			port = req.DefaultPort
+		}
+	}
+	user := strings.TrimSpace(req.User)
+	if user == "" {
+		user = strings.TrimSpace(t.User)
+	}
+	if user == "" && hasExisting {
+		user = existing.User
+	}
+	password := req.Password
+	if password == "" && hasExisting && existing.Password != "" {
+		password = existing.Password
+	}
+
+	label := formatTargetLabel(desktop.SSHKeyTarget{Alias: t.Alias, Host: host, Port: port}, req.DefaultPort)
+	res := desktop.SSHKeyTargetResult{Alias: t.Alias, Target: label}
+	if host == "" {
+		res.Error = "目标主机地址为空"
+		return res
+	}
+
+	switch req.Mode {
+	case sshModeLocalDirect, sshModeLocalBastion:
+		if user == "" {
+			res.Error = "未指定登录用户名"
+			return res
+		}
+		endpoint := net.JoinHostPort(host, strconv.Itoa(port))
+		dial := func(dialCtx context.Context, addr string) (net.Conn, error) {
+			if req.Mode == sshModeLocalBastion {
+				return bastionLink.client.DialContext(dialCtx, "tcp", addr)
+			}
+			return (&net.Dialer{Timeout: sshProvisionTimeout}).DialContext(dialCtx, "tcp", addr)
+		}
+		verify := localKH.callback(ctx, label)
+
+		// If no password supplied, try verifying whether local key already works.
+		if password == "" {
+			if _, err := dialAndRunSSH(ctx, dial, endpoint, user, []ssh.AuthMethod{ssh.PublicKeys(localSigner)}, verify, "true", "", sshProvisionTimeout); err == nil {
+				res.OK = true
+				res.Detail = "本机密钥免密已生效"
+				return res
+			}
+			res.Error = "未提供目标登录密码，且当前本机密钥尚未免密"
+			return res
+		}
+
+		// Connect with password and inject local public key.
+		out, err := dialAndRunSSH(ctx, dial, endpoint, user, oneShotPasswordAuth(password), verify, "sh -s", authorizedKeyScript(localPubLine), sshProvisionTimeout)
+		if err != nil {
+			res.Error = fmt.Sprintf("密码登录或写入公钥失败: %v", err)
+			return res
+		}
+		fields := strings.Fields(out)
+		state := ""
+		if len(fields) > 0 {
+			state = fields[len(fields)-1]
+		}
+		if state != "added" && state != "present" {
+			res.Error = fmt.Sprintf("写入 authorized_keys 返回异常: %s", strings.TrimSpace(out))
+			return res
+		}
+		// Verify key-only login works.
+		if _, err := dialAndRunSSH(ctx, dial, endpoint, user, []ssh.AuthMethod{ssh.PublicKeys(localSigner)}, verify, "true", "", sshProvisionTimeout); err != nil {
+			res.Error = fmt.Sprintf("公钥已写入(%s)，但本机私钥回连验证失败: %v", state, err)
+			return res
+		}
+		res.OK = true
+		if state == "present" {
+			res.Detail = "本机公钥已存在，免密验证通过"
+		} else {
+			res.Detail = "本机公钥已写入，免密验证通过"
+		}
+		return res
+
+	case sshModeBastionHop:
+		resolved := resolveBastionTarget(ctx, bastionLink, host, port, user)
+		// First check if bastion already has passwordless access (and handle mismatch if any).
+		stderr, code, err := verifyBastionHopBatch(ctx, bastionLink, resolved)
+		if err == nil && code == 0 {
+			res.OK = true
+			res.Detail = fmt.Sprintf("跳板机 %s 免密已生效", bastionName)
+			return res
+		}
+		if strings.Contains(stderr, "REMOTE HOST IDENTIFICATION HAS CHANGED") {
+			bastionMu.Lock()
+			accepted, replaceErr := handleBastionHostKeyMismatch(ctx, bastionLink, bastionName, label, resolved, confirm)
+			bastionMu.Unlock()
+			if replaceErr != nil {
+				res.Error = replaceErr.Error()
+				return res
+			}
+			if !accepted {
+				res.Error = "跳板机主机指纹已变更，用户拒绝连接"
+				return res
+			}
+			// Retry batch verify after replacing host key.
+			if _, retryCode, retryErr := verifyBastionHopBatch(ctx, bastionLink, resolved); retryErr == nil && retryCode == 0 {
+				res.OK = true
+				res.Detail = fmt.Sprintf("已替换跳板机指纹，免密已生效")
+				return res
+			}
+		}
+		if password == "" {
+			res.Error = "跳板机尚未免密，请提供目标节点登录密码"
+			return res
+		}
+
+		// Primary path: pure-Go SSH via bastion TCP tunnel, injecting bastion's public key.
+		endpoint := net.JoinHostPort(resolved.hostname, strconv.Itoa(resolved.port))
+		var tunnelHostKey ssh.PublicKey
+		verifyBastion := func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			bastionMu.Lock()
+			defer bastionMu.Unlock()
+			matched, oldFP, checkErr := checkBastionKnownHost(ctx, bastionLink, resolved.hostname, resolved.port, key)
+			if checkErr != nil {
+				return checkErr
+			}
+			if matched {
+				tunnelHostKey = key
+				return nil
+			}
+			if oldFP != "" {
+				newFP := ssh.FingerprintSHA256(key)
+				if confirm == nil || !confirm(ctx, desktop.HostKeyMismatch{
+					Target:         label,
+					Endpoint:       bastionKnownHostSpec(resolved.hostname, resolved.port),
+					Location:       "跳板机 " + bastionName + " (~/.ssh/known_hosts)",
+					OldFingerprint: oldFP,
+					NewFingerprint: newFP,
+				}) {
+					return errors.New("跳板机主机指纹已变更，用户拒绝连接")
+				}
+				if err := replaceBastionKnownHost(ctx, bastionLink, resolved.hostname, resolved.port, key); err != nil {
+					return err
+				}
+				tunnelHostKey = key
+				return nil
+			}
+			if err := appendBastionKnownHost(ctx, bastionLink, resolved.hostname, resolved.port, key); err != nil {
+				return err
+			}
+			tunnelHostKey = key
+			return nil
+		}
+
+		injectState := ""
+		loginUser := resolved.user
+		if loginUser == "" {
+			loginUser = user
+		}
+		dialViaBastion := func(dialCtx context.Context, addr string) (net.Conn, error) {
+			return bastionLink.client.DialContext(dialCtx, "tcp", addr)
+		}
+		tunnelOut, tunnelErr := dialAndRunSSH(ctx, dialViaBastion, endpoint, loginUser, oneShotPasswordAuth(password), verifyBastion, "sh -s", authorizedKeyScript(bastionPubKey), sshProvisionTimeout)
+		if tunnelErr == nil {
+			fields := strings.Fields(tunnelOut)
+			if len(fields) > 0 {
+				injectState = fields[len(fields)-1]
+			}
+			_ = tunnelHostKey
+		} else if strings.Contains(tunnelErr.Error(), "用户拒绝连接") {
+			res.Error = tunnelErr.Error()
+			return res
+		} else {
+			// Fallback: if bastion blocks TCP forwarding (or hostname only resolves inside bastion),
+			// run PTY injection directly on the bastion.
+			ptyState, ptyErr := injectBastionKeyViaPTY(ctx, bastionLink, resolved, password, bastionPubKey)
+			if ptyErr != nil && strings.Contains(ptyErr.Error(), "REMOTE HOST IDENTIFICATION HAS CHANGED") {
+				bastionMu.Lock()
+				accepted, replaceErr := handleBastionHostKeyMismatch(ctx, bastionLink, bastionName, label, resolved, confirm)
+				bastionMu.Unlock()
+				if replaceErr != nil {
+					res.Error = replaceErr.Error()
+					return res
+				}
+				if !accepted {
+					res.Error = "跳板机主机指纹已变更，用户拒绝连接"
+					return res
+				}
+				ptyState, ptyErr = injectBastionKeyViaPTY(ctx, bastionLink, resolved, password, bastionPubKey)
+			}
+			if ptyErr != nil {
+				res.Error = fmt.Sprintf("跳板机注入公钥失败（隧道: %v；交互回退: %v）", tunnelErr, ptyErr)
+				return res
+			}
+			injectState = ptyState
+		}
+
+		// Final BatchMode=yes verification from bastion to target.
+		vStderr, vCode, vErr := verifyBastionHopBatch(ctx, bastionLink, resolved)
+		if vErr != nil || vCode != 0 {
+			res.Error = fmt.Sprintf("跳板机公钥已写入(%s)，但 BatchMode 免密验证失败: %s", injectState, strings.TrimSpace(vStderr))
+			return res
+		}
+		res.OK = true
+		if injectState == "present" {
+			res.Detail = fmt.Sprintf("跳板机 %s 公钥已存在，hop 免密验证通过", bastionName)
+		} else {
+			res.Detail = fmt.Sprintf("跳板机 %s 公钥已写入，hop 免密验证通过", bastionName)
+		}
+		return res
+	}
+
+	res.Error = "未知模式"
+	return res
+}
+
+func handleBastionHostKeyMismatch(
+	ctx context.Context,
+	link *poolLink,
+	bastionName, label string,
+	target resolvedHopTarget,
+	confirm desktop.HostKeyConfirmFunc,
+) (bool, error) {
+	newKey, err := parseBastionKeyscanKey(ctx, link, target.hostname, target.port)
+	if err != nil {
+		return false, err
+	}
+	_, oldFP, _ := checkBastionKnownHost(ctx, link, target.hostname, target.port, newKey)
+	newFP := ssh.FingerprintSHA256(newKey)
+	if confirm == nil || !confirm(ctx, desktop.HostKeyMismatch{
+		Target:         label,
+		Endpoint:       bastionKnownHostSpec(target.hostname, target.port),
+		Location:       "跳板机 " + bastionName + " (~/.ssh/known_hosts)",
+		OldFingerprint: oldFP,
+		NewFingerprint: newFP,
+	}) {
+		return false, nil
+	}
+	if err := replaceBastionKnownHost(ctx, link, target.hostname, target.port, newKey); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type resolvedSaveTarget struct {
+	target  desktop.SSHKeyTarget
+	keyPath string
+}
+
+func formatTargetLabel(t desktop.SSHKeyTarget, defaultPort int) string {
+	host := t.Host
+	if host == "" {
+		host = t.Alias
+	}
+	p := t.Port
+	if p <= 0 {
+		p = defaultPort
+	}
+	if p > 0 && p != 22 {
+		if t.Alias != "" && t.Alias != host {
+			return fmt.Sprintf("%s (%s:%d)", t.Alias, host, p)
+		}
+		return fmt.Sprintf("%s:%d", host, p)
+	}
+	if t.Alias != "" && t.Alias != host {
+		return fmt.Sprintf("%s (%s)", t.Alias, host)
+	}
+	return host
+}
+
+func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, items []resolvedSaveTarget) (string, error) {
+	b.saveMu.Lock()
+	defer b.saveMu.Unlock()
+
+	raw, err := os.ReadFile(b.configFile)
+	if errors.Is(err, os.ErrNotExist) {
+		raw, err = os.ReadFile(filepath.Join(filepath.Dir(b.configFile), "config.example.toml"))
+	}
+	if err != nil {
+		return "", fmt.Errorf("读取配置失败: %w", err)
+	}
+	doc := map[string]any{}
+	if err := toml.Unmarshal(raw, &doc); err != nil {
+		return "", fmt.Errorf("解析配置失败: %w", err)
+	}
+	hostsTable, ok := doc["host"].(map[string]any)
+	if !ok || hostsTable == nil {
+		hostsTable = map[string]any{}
+		doc["host"] = hostsTable
+	}
+
+	via := "direct"
+	switch req.Mode {
+	case sshModeLocalBastion:
+		via = "bastion"
+	case sshModeBastionHop:
+		via = "hop"
+	}
+
+	var addedAliases []string
+	for _, item := range items {
+		t := item.target
+		alias := strings.TrimSpace(t.Alias)
+		if alias == "" {
+			continue
+		}
+		entry, ok := hostsTable[alias].(map[string]any)
+		if !ok || entry == nil {
+			entry = map[string]any{}
+		}
+		entry["via"] = via
+		if via == "direct" {
+			delete(entry, "bastion")
+		} else if strings.TrimSpace(req.Bastion) != "" {
+			entry["bastion"] = strings.TrimSpace(req.Bastion)
+		}
+
+		hostVal := strings.TrimSpace(t.Host)
+		if hostVal == "" {
+			if prev, _ := entry["address"].(string); prev != "" {
+				hostVal = prev
+			} else if prev, _ := entry["node"].(string); prev != "" {
+				hostVal = prev
+			} else {
+				hostVal = alias
+			}
+		}
+		if via == "hop" {
+			entry["node"] = hostVal
+			delete(entry, "address")
+		} else {
+			entry["address"] = hostVal
+			delete(entry, "node")
+		}
+
+		port := t.Port
+		if port <= 0 {
+			port = req.DefaultPort
+		}
+		if port > 0 && port != 22 {
+			entry["port"] = port
+		} else {
+			delete(entry, "port")
+		}
+
+		user := strings.TrimSpace(req.User)
+		if user == "" {
+			user = strings.TrimSpace(t.User)
+		}
+		if user != "" {
+			entry["user"] = user
+		}
+
+		if req.ConfigAccess != "" {
+			entry["access"] = req.ConfigAccess
+		}
+
+		if via == "hop" {
+			delete(entry, "auth")
+			delete(entry, "key")
+			delete(entry, "password")
+		} else if req.ConfigAuth == "password" {
+			entry["auth"] = "password"
+			delete(entry, "key")
+			if req.Password != "" {
+				entry["password"] = req.Password
+			}
+		} else {
+			entry["auth"] = "key"
+			delete(entry, "password")
+			kp := strings.TrimSpace(item.keyPath)
+			if kp == "" {
+				kp = strings.TrimSpace(req.KeyPath)
+			}
+			if kp != "" {
+				entry["key"] = kp
+			}
+		}
+
+		hostsTable[alias] = entry
+		addedAliases = append(addedAliases, alias)
+	}
+
+	if req.AddToAllowlist && len(addedAliases) > 0 {
+		allowSection, ok := doc["hosts"].(map[string]any)
+		if !ok || allowSection == nil {
+			allowSection = map[string]any{}
+			doc["hosts"] = allowSection
+		}
+		var allowed []string
+		switch vals := allowSection["allowed"].(type) {
+		case []any:
+			for _, v := range vals {
+				if s, ok := v.(string); ok {
+					allowed = append(allowed, s)
+				}
+			}
+		case []string:
+			allowed = append(allowed, vals...)
+		}
+		if !slices.Contains(allowed, "*") {
+			for _, alias := range addedAliases {
+				if !slices.Contains(allowed, alias) {
+					allowed = append(allowed, alias)
+				}
+			}
+			allowSection["allowed"] = allowed
+		}
+	}
+
+	nextBytes, err := toml.Marshal(doc)
+	if err != nil {
+		return "", fmt.Errorf("序列化配置失败: %w", err)
+	}
+	if _, err := parseConfig(b.configFile, nextBytes); err != nil {
+		return "", err
+	}
+	if _, statErr := os.Stat(b.configFile); statErr == nil {
+		if err := atomicConfigWrite(b.configFile+".bak", raw); err != nil {
+			return "", fmt.Errorf("备份配置失败: %w", err)
+		}
+	}
+	if err := atomicConfigWrite(b.configFile, nextBytes); err != nil {
+		return "", fmt.Errorf("写入配置失败: %w", err)
+	}
+	if service := b.current(); service != nil {
+		msg, reloadErr := service.tools.reload()
+		if reloadErr != nil {
+			return fmt.Sprintf("已写入 %d 个节点到 config.toml（热更新提示: %v）", len(addedAliases), reloadErr), nil
+		}
+		return fmt.Sprintf("已写入 %d 个节点并热更新生效（%s）", len(addedAliases), msg), nil
+	}
+	return fmt.Sprintf("已写入 %d 个节点到 config.toml", len(addedAliases)), nil
+}
+
+// Keep io imported if needed by future helpers.
+var _ = io.EOF

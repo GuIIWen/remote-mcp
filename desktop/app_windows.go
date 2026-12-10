@@ -53,39 +53,39 @@ type application struct {
 	closing atomic.Bool
 	service sync.Mutex
 
-	window       *walk.MainWindow
-	icon         *walk.Icon
-	tray         *walk.NotifyIcon
-	status       *walk.Label
-	url          *walk.LineEdit
-	remoteAuthBox *walk.CheckBox
-	health       *walk.Label
-	actionDetail *walk.TextEdit
-	actionResult *walk.Label
-	panelToggle  *walk.PushButton
-	recovery     *walk.Label
-	recover      *walk.PushButton
-	logView      *walk.TextEdit
-	nodePanel    *walk.Composite
-	nodeTable    *walk.TableView
-	activity     *walk.TableView
-	testNode          *walk.PushButton
-	testAll           *walk.PushButton
-	inspect           *walk.PushButton
-	reconnect         *walk.PushButton
-	deleteNode        *walk.PushButton
-	refreshGPUButton  *walk.PushButton
-	gpuIntervalButton *walk.PushButton
-	startAction       *walk.Action
-	stopAction        *walk.Action
-	relaunchAction    *walk.Action
-	reconnectAll      *walk.Action
-	remoteAuthAction  *walk.Action
-	check             *walk.Action
-	copyURL           *walk.Action
-	changePortAction  *walk.Action
-	refreshGPUAction  *walk.Action
-	gpuIntervalAction *walk.Action
+	window             *walk.MainWindow
+	icon               *walk.Icon
+	tray               *walk.NotifyIcon
+	status             *walk.Label
+	url                *walk.LineEdit
+	remoteAuthBox      *walk.CheckBox
+	health             *walk.Label
+	actionDetail       *walk.TextEdit
+	actionResult       *walk.Label
+	panelToggle        *walk.PushButton
+	recovery           *walk.Label
+	recover            *walk.PushButton
+	logView            *walk.TextEdit
+	nodePanel          *walk.Composite
+	nodeTable          *walk.TableView
+	activity           *walk.TableView
+	testNode           *walk.PushButton
+	testAll            *walk.PushButton
+	inspect            *walk.PushButton
+	reconnect          *walk.PushButton
+	deleteNode         *walk.PushButton
+	refreshGPUButton   *walk.PushButton
+	gpuIntervalButton  *walk.PushButton
+	startAction        *walk.Action
+	stopAction         *walk.Action
+	relaunchAction     *walk.Action
+	reconnectAll       *walk.Action
+	remoteAuthAction   *walk.Action
+	check              *walk.Action
+	copyURL            *walk.Action
+	changePortAction   *walk.Action
+	refreshGPUAction   *walk.Action
+	gpuIntervalAction  *walk.Action
 	installClaude      *walk.Action
 	installCodex       *walk.Action
 	installAntigravity *walk.Action
@@ -101,15 +101,15 @@ type application struct {
 	minimizeAgain     bool
 	inTray            bool
 	syncingRemoteAuth bool
-	pinnedAlias   string
-	pinnedDetail  string
-	promptGate    chan struct{}
-	pendingAuth   *authentication
-	credentials   *walk.Dialog
-	logCh         chan string
-	logLines      []string
-	nodeRows      rows
-	activityRows  rows
+	pinnedAlias       string
+	pinnedDetail      string
+	promptGate        chan struct{}
+	pendingAuth       *authentication
+	credentials       *walk.Dialog
+	logCh             chan string
+	logLines          []string
+	nodeRows          rows
+	activityRows      rows
 }
 
 type authentication struct {
@@ -208,6 +208,8 @@ func (a *application) create() error {
 				Action{AssignTo: &a.refreshGPUAction, Text: "立即刷新卡状态", OnTriggered: a.refreshGPU},
 				Action{AssignTo: &a.gpuIntervalAction, Text: "卡状态刷新间隔…", OnTriggered: a.changeGPUInterval},
 				Separator{},
+				Action{Text: "批量配置免密 / 导入节点…", OnTriggered: a.openSSHKeySetup},
+				Separator{},
 				Action{AssignTo: &a.installClaude, Text: "安装到 Claude Code", OnTriggered: func() { a.installClient("claude", "Claude Code") }},
 				Action{AssignTo: &a.installCodex, Text: "安装到 Codex", OnTriggered: func() { a.installClient("codex", "Codex") }},
 				Action{AssignTo: &a.installAntigravity, Text: "安装到 Antigravity", OnTriggered: func() { a.installClient("antigravity", "Antigravity") }},
@@ -276,6 +278,7 @@ func (a *application) create() error {
 						PushButton{AssignTo: &a.testNode, Text: "测试选中", OnClicked: func() { a.operateNode(false) }},
 						PushButton{AssignTo: &a.reconnect, Text: "重连选中", OnClicked: func() { a.operateNode(true) }},
 						PushButton{AssignTo: &a.deleteNode, Text: "删除选中", OnClicked: a.deleteSelectedNode},
+						PushButton{Text: "配置免密…", OnClicked: a.openSSHKeySetup},
 					}},
 					Label{AssignTo: &a.actionResult},
 					TextEdit{AssignTo: &a.actionDetail, ReadOnly: true, VScroll: true,

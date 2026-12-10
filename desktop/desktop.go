@@ -68,6 +68,65 @@ type Skill struct {
 	SupportingFiles []string
 }
 
+// HostKeyMismatch describes a target host whose SSH host key changed from known_hosts.
+type HostKeyMismatch struct {
+	Target         string
+	Endpoint       string
+	Location       string
+	OldFingerprint string
+	NewFingerprint string
+}
+
+// HostKeyConfirmFunc asks the operator whether to replace a changed host key and continue.
+type HostKeyConfirmFunc func(context.Context, HostKeyMismatch) bool
+
+// SSHKeyTarget represents one host to provision or import in a batch run.
+type SSHKeyTarget struct {
+	Alias   string
+	Host    string
+	Port    int
+	User    string
+	FromCfg bool
+}
+
+// SSHKeySetupRequest describes a batch passwordless SSH setup and/or config import run.
+type SSHKeySetupRequest struct {
+	// Mode: "local-direct", "local-bastion", or "bastion-hop".
+	Mode           string
+	Bastion        string
+	User           string
+	DefaultPort    int
+	Password       string
+	KeyPath        string
+	AutoGenKey     bool
+	ConfigOnly     bool
+	SaveToConfig   bool
+	ConfigAuth     string // "key" or "password"
+	ConfigAccess   string // "full" or "read_only"
+	AddToAllowlist bool
+	Targets        []SSHKeyTarget
+}
+
+// SSHKeyTargetResult holds the outcome for one target in a batch run.
+type SSHKeyTargetResult struct {
+	Alias       string
+	Target      string
+	OK          bool
+	Detail      string
+	Error       string
+	ConfigSaved bool
+}
+
+// SSHKeySetupSummary summarizes a completed batch run.
+type SSHKeySetupSummary struct {
+	Total       int
+	Succeeded   int
+	Failed      int
+	ConfigSaved int
+	ConfigMsg   string
+	Results     []SSHKeyTargetResult
+}
+
 // Backend owns service and storage state. The UI calls its methods from background
 // goroutines, so it must synchronize shared state and honor canceled contexts.
 type Backend interface {
@@ -82,6 +141,7 @@ type Backend interface {
 	CurrentGPUPollInterval() int
 	SetGPUPollInterval(int) (string, error)
 	RefreshGPU(context.Context) (string, error)
+	SetupSSHKeys(ctx context.Context, req SSHKeySetupRequest, confirm HostKeyConfirmFunc, progress func(SSHKeyTargetResult)) (SSHKeySetupSummary, error)
 	InstallClient(target string) (string, error)
 	TestNode(context.Context, string) (string, error)
 	TestAll(context.Context) (string, error)

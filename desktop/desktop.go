@@ -23,6 +23,7 @@ type Node struct {
 	ProbeAt      time.Time
 	ProbeTook    time.Duration
 	GPUKnown     bool
+	GPUVendor    string
 	GPUAvailable int
 	GPUTotal     int
 	GPUUpdatedAt time.Time

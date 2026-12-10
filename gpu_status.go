@@ -21,11 +21,14 @@ const (
 	gpuVRAMFreeMaxMiB      = 1024.0
 	gpuBastionConcurrency  = 3
 	gpuDirectConcurrency   = 4
+	gpuVendorNV            = "nv"
+	gpuVendorHygon         = "hygon"
 )
 
 // GPUStatus holds the latest accelerator availability summary for one host alias.
 type GPUStatus struct {
 	Known     bool
+	Vendor    string
 	Available int
 	Total     int
 	UpdatedAt time.Time
@@ -35,12 +38,18 @@ type GPUStatus struct {
 
 // GPUPollSummary summarizes one full GPU polling pass.
 type GPUPollSummary struct {
-	WithCards   int
-	NoCards     int
-	Skipped     int
-	Failed      int
-	TotalAvail  int
-	TotalCards  int
+	WithCards  int
+	NoCards    int
+	Skipped    int
+	Failed     int
+	TotalAvail int
+	TotalCards int
+	HygonNodes int
+	HygonAvail int
+	HygonTotal int
+	NVNodes    int
+	NVAvail    int
+	NVTotal    int
 }
 
 const gpuProbeScript = `PATH="$PATH:/usr/local/bin:/usr/bin:/opt/hyhal/bin:/opt/dtk/bin:/opt/rocm/bin"
@@ -83,7 +92,7 @@ func scaleToMiB(value float64, unit string) float64 {
 	}
 }
 
-func parseGPUOutput(stdout string, exitCode int, stderr string) (available, total int, err error) {
+func parseGPUOutput(stdout string, exitCode int, stderr string) (available, total int, vendor string, err error) {
 	markers := []string{"__NONE__", "__NV__", "__HY_CSV__", "__HY_TXT__", "__HY_PCT__"}
 	chosen := ""
 	chosenIdx := -1
@@ -102,19 +111,19 @@ func parseGPUOutput(stdout string, exitCode int, stderr string) (available, tota
 			if msg == "" {
 				msg = fmt.Sprintf("probe exited with code %d", exitCode)
 			}
-			return 0, 0, errors.New(msg)
+			return 0, 0, "", errors.New(msg)
 		}
-		return 0, 0, errors.New("unexpected GPU probe output")
+		return 0, 0, "", errors.New("unexpected GPU probe output")
 	}
 
 	body := strings.TrimSpace(stdout[chosenIdx+len(chosen):])
 	switch chosen {
 	case "__NONE__":
-		return 0, 0, nil
+		return 0, 0, "", nil
 	case "__NV__":
 		combined := strings.ToLower(body + "\n" + stderr)
 		if strings.Contains(combined, "no devices were found") {
-			return 0, 0, nil
+			return 0, 0, "", nil
 		}
 		if exitCode != 0 {
 			msg := strings.TrimSpace(stderr)
@@ -124,9 +133,13 @@ func parseGPUOutput(stdout string, exitCode int, stderr string) (available, tota
 			if msg == "" {
 				msg = fmt.Sprintf("nvidia-smi exited with code %d", exitCode)
 			}
-			return 0, 0, errors.New(msg)
+			return 0, 0, "", errors.New(msg)
 		}
-		return parseNvidiaCSV(body)
+		avail, tot, parseErr := parseNvidiaCSV(body)
+		if parseErr != nil {
+			return 0, 0, "", parseErr
+		}
+		return avail, tot, gpuVendorNV, nil
 	case "__HY_CSV__":
 		if exitCode != 0 {
 			msg := strings.TrimSpace(stderr)
@@ -136,17 +149,17 @@ func parseGPUOutput(stdout string, exitCode int, stderr string) (available, tota
 			if msg == "" {
 				msg = fmt.Sprintf("smi exited with code %d", exitCode)
 			}
-			return 0, 0, errors.New(msg)
+			return 0, 0, "", errors.New(msg)
 		}
 		avail, tot, csvErr := parseHYCSV(body)
 		if csvErr == nil {
-			return avail, tot, nil
+			return avail, tot, gpuVendorHygon, nil
 		}
 		// Some hy-smi/rocm-smi builds ignore --csv and emit text format.
 		if a, t, txtErr := parseHYText(body); txtErr == nil {
-			return a, t, nil
+			return a, t, gpuVendorHygon, nil
 		}
-		return 0, 0, csvErr
+		return 0, 0, "", csvErr
 	case "__HY_TXT__":
 		if exitCode != 0 {
 			msg := strings.TrimSpace(stderr)
@@ -156,9 +169,13 @@ func parseGPUOutput(stdout string, exitCode int, stderr string) (available, tota
 			if msg == "" {
 				msg = fmt.Sprintf("smi exited with code %d", exitCode)
 			}
-			return 0, 0, errors.New(msg)
+			return 0, 0, "", errors.New(msg)
 		}
-		return parseHYText(body)
+		avail, tot, parseErr := parseHYText(body)
+		if parseErr != nil {
+			return 0, 0, "", parseErr
+		}
+		return avail, tot, gpuVendorHygon, nil
 	case "__HY_PCT__":
 		if exitCode != 0 {
 			msg := strings.TrimSpace(stderr)
@@ -168,11 +185,15 @@ func parseGPUOutput(stdout string, exitCode int, stderr string) (available, tota
 			if msg == "" {
 				msg = fmt.Sprintf("smi exited with code %d", exitCode)
 			}
-			return 0, 0, errors.New(msg)
+			return 0, 0, "", errors.New(msg)
 		}
-		return parseHYPercent(body)
+		avail, tot, parseErr := parseHYPercent(body)
+		if parseErr != nil {
+			return 0, 0, "", parseErr
+		}
+		return avail, tot, gpuVendorHygon, nil
 	default:
-		return 0, 0, errors.New("unsupported GPU probe marker")
+		return 0, 0, "", errors.New("unsupported GPU probe marker")
 	}
 }
 
@@ -549,7 +570,7 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 				mu.Unlock()
 				return
 			}
-			avail, tot, parseErr := parseGPUOutput(res.Stdout, res.Code, res.Stderr)
+			avail, tot, vendor, parseErr := parseGPUOutput(res.Stdout, res.Code, res.Stderr)
 			if parseErr != nil {
 				p.setGPUStatus(alias, GPUStatus{Known: false, UpdatedAt: now, Error: parseErr.Error()}, hostChildren[alias])
 				mu.Lock()
@@ -559,6 +580,7 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 			}
 			p.setGPUStatus(alias, GPUStatus{
 				Known:     true,
+				Vendor:    vendor,
 				Available: avail,
 				Total:     tot,
 				UpdatedAt: now,
@@ -568,6 +590,16 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 				summary.WithCards++
 				summary.TotalAvail += avail
 				summary.TotalCards += tot
+				switch vendor {
+				case gpuVendorHygon:
+					summary.HygonNodes++
+					summary.HygonAvail += avail
+					summary.HygonTotal += tot
+				case gpuVendorNV:
+					summary.NVNodes++
+					summary.NVAvail += avail
+					summary.NVTotal += tot
+				}
 			} else {
 				summary.NoCards++
 			}

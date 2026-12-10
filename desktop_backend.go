@@ -197,6 +197,35 @@ func formatGPUPollInterval(seconds int) string {
 	return fmt.Sprintf("%d 分 %d 秒", seconds/60, seconds%60)
 }
 
+func formatGPUPollSummary(summary GPUPollSummary) string {
+	var parts []string
+	if summary.HygonNodes > 0 {
+		parts = append(parts, fmt.Sprintf("海光 %d/%d（%d 节点）", summary.HygonAvail, summary.HygonTotal, summary.HygonNodes))
+	}
+	if summary.NVNodes > 0 {
+		parts = append(parts, fmt.Sprintf("NV %d/%d（%d 节点）", summary.NVAvail, summary.NVTotal, summary.NVNodes))
+	}
+	otherNodes := summary.WithCards - summary.HygonNodes - summary.NVNodes
+	if otherNodes > 0 {
+		otherAvail := summary.TotalAvail - summary.HygonAvail - summary.NVAvail
+		otherTotal := summary.TotalCards - summary.HygonTotal - summary.NVTotal
+		parts = append(parts, fmt.Sprintf("其他 %d/%d（%d 节点）", otherAvail, otherTotal, otherNodes))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "有卡节点 0")
+	}
+	if summary.NoCards > 0 {
+		parts = append(parts, fmt.Sprintf("无卡 %d", summary.NoCards))
+	}
+	if summary.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("失败 %d", summary.Failed))
+	}
+	if summary.Skipped > 0 {
+		parts = append(parts, fmt.Sprintf("跳过 %d", summary.Skipped))
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (b *desktopBackend) RefreshGPU(ctx context.Context) (string, error) {
 	service := b.current()
 	if service == nil {
@@ -210,17 +239,7 @@ func (b *desktopBackend) RefreshGPU(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	parts := []string{fmt.Sprintf("有卡节点 %d（共 %d/%d 可用）", summary.WithCards, summary.TotalAvail, summary.TotalCards)}
-	if summary.NoCards > 0 {
-		parts = append(parts, fmt.Sprintf("无卡 %d", summary.NoCards))
-	}
-	if summary.Failed > 0 {
-		parts = append(parts, fmt.Sprintf("失败 %d", summary.Failed))
-	}
-	if summary.Skipped > 0 {
-		parts = append(parts, fmt.Sprintf("跳过 %d", summary.Skipped))
-	}
-	return strings.Join(parts, " · "), nil
+	return formatGPUPollSummary(summary), nil
 }
 
 func (b *desktopBackend) InstallClient(target string) (string, error) {
@@ -293,7 +312,7 @@ func (b *desktopBackend) Status() desktop.Status {
 			status.Nodes = append(status.Nodes, desktop.Node{
 				Alias: row.Alias, Route: row.Via, Bastion: row.Bastion, Connection: row.State,
 				Access: row.Access, Detail: row.Detail, ConnectedAt: row.ConnectedAt, ProbeAt: row.Probe.at, ProbeTook: row.Probe.elapsed,
-				GPUKnown: row.GPU.Known, GPUAvailable: row.GPU.Available, GPUTotal: row.GPU.Total,
+				GPUKnown: row.GPU.Known, GPUVendor: row.GPU.Vendor, GPUAvailable: row.GPU.Available, GPUTotal: row.GPU.Total,
 				GPUUpdatedAt: row.GPU.UpdatedAt, GPUError: row.GPU.Error, GPUFromHost: row.GPU.FromHost,
 			})
 		}

@@ -16,13 +16,13 @@ import (
 func TestParseGPUOutput(t *testing.T) {
 	t.Run("nvidia csv mixed", func(t *testing.T) {
 		out := "__NV__\n0, 46068\n4, 46068\n2048, 46068\n500, 8192\n100, 8192\n1024, 98288\n"
-		avail, tot, err := parseGPUOutput(out, 0, "")
+		avail, tot, vendor, err := parseGPUOutput(out, 0, "")
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
 		// 0/46068 free, 4/46068 free, 2048 busy, 500/8192 (>5%) busy, 100/8192 free, 1024/98288 (>=1024 MiB) busy
-		if avail != 3 || tot != 6 {
-			t.Fatalf("got %d/%d, want 3/6", avail, tot)
+		if avail != 3 || tot != 6 || vendor != gpuVendorNV {
+			t.Fatalf("got %d/%d (%q), want 3/6 (%q)", avail, tot, vendor, gpuVendorNV)
 		}
 	})
 
@@ -38,12 +38,12 @@ card5,98288,4
 card6,98288,4
 card7,98288,4
 `
-		avail, tot, err := parseGPUOutput(out, 0, "")
+		avail, tot, vendor, err := parseGPUOutput(out, 0, "")
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
-		if avail != 6 || tot != 8 {
-			t.Fatalf("got %d/%d, want 6/8", avail, tot)
+		if avail != 6 || tot != 8 || vendor != gpuVendorHygon {
+			t.Fatalf("got %d/%d (%q), want 6/8 (%q)", avail, tot, vendor, gpuVendorHygon)
 		}
 	})
 
@@ -53,12 +53,12 @@ device,VRAM Total Memory (B),VRAM Total Used Memory (B)
 card0,34359738368,10485760
 card1,34359738368,17179869184
 `
-		avail, tot, err := parseGPUOutput(out, 0, "")
+		avail, tot, vendor, err := parseGPUOutput(out, 0, "")
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
-		if avail != 1 || tot != 2 {
-			t.Fatalf("got %d/%d, want 1/2", avail, tot)
+		if avail != 1 || tot != 2 || vendor != gpuVendorHygon {
+			t.Fatalf("got %d/%d (%q), want 1/2 (%q)", avail, tot, vendor, gpuVendorHygon)
 		}
 	})
 
@@ -70,12 +70,12 @@ HCU[0]		: vram Total Used Memory (MiB): 82976
 HCU[1]		: vram Total Memory (MiB): 98288
 HCU[1]		: vram Total Used Memory (MiB): 4
 `
-		avail, tot, err := parseGPUOutput(out, 0, "")
+		avail, tot, vendor, err := parseGPUOutput(out, 0, "")
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
-		if avail != 1 || tot != 2 {
-			t.Fatalf("got %d/%d, want 1/2", avail, tot)
+		if avail != 1 || tot != 2 || vendor != gpuVendorHygon {
+			t.Fatalf("got %d/%d (%q), want 1/2 (%q)", avail, tot, vendor, gpuVendorHygon)
 		}
 	})
 
@@ -87,26 +87,26 @@ HCU[0]		: HCU memory use (%): 84
 HCU[1]		: HCU memory use (%): 0
 HCU[2]		: HCU memory use (%): 3
 `
-		avail, tot, err := parseGPUOutput(out, 0, "")
+		avail, tot, vendor, err := parseGPUOutput(out, 0, "")
 		if err != nil {
 			t.Fatalf("unexpected err: %v", err)
 		}
-		if avail != 2 || tot != 3 {
-			t.Fatalf("got %d/%d, want 2/3", avail, tot)
+		if avail != 2 || tot != 3 || vendor != gpuVendorHygon {
+			t.Fatalf("got %d/%d (%q), want 2/3 (%q)", avail, tot, vendor, gpuVendorHygon)
 		}
 	})
 
 	t.Run("cpu only none", func(t *testing.T) {
-		avail, tot, err := parseGPUOutput("__NONE__\n", 0, "")
-		if err != nil || avail != 0 || tot != 0 {
-			t.Fatalf("got %d/%d, err=%v, want 0/0 nil", avail, tot, err)
+		avail, tot, vendor, err := parseGPUOutput("__NONE__\n", 0, "")
+		if err != nil || avail != 0 || tot != 0 || vendor != "" {
+			t.Fatalf("got %d/%d (%q), err=%v, want 0/0 \"\" nil", avail, tot, vendor, err)
 		}
 	})
 
 	t.Run("nvidia no devices", func(t *testing.T) {
-		avail, tot, err := parseGPUOutput("__NV__\nNo devices were found\n", 6, "")
-		if err != nil || avail != 0 || tot != 0 {
-			t.Fatalf("got %d/%d, err=%v, want 0/0 nil", avail, tot, err)
+		avail, tot, vendor, err := parseGPUOutput("__NV__\nNo devices were found\n", 6, "")
+		if err != nil || avail != 0 || tot != 0 || vendor != "" {
+			t.Fatalf("got %d/%d (%q), err=%v, want 0/0 \"\" nil", avail, tot, vendor, err)
 		}
 	})
 }
@@ -206,8 +206,13 @@ func TestPollGPUAutoConnectDirectReuseHostAndSkipOfflineBastion(t *testing.T) {
 	if soloCtrCalls.Load() != 1 {
 		t.Fatalf("solo-ctr without host should probe inside container, got %d calls", soloCtrCalls.Load())
 	}
-	if summary.WithCards != 3 || summary.Skipped != 2 || summary.Failed != 0 {
+	if summary.WithCards != 3 || summary.Skipped != 2 || summary.Failed != 0 ||
+		summary.HygonNodes != 1 || summary.HygonAvail != 2 || summary.HygonTotal != 3 ||
+		summary.NVNodes != 2 || summary.NVAvail != 3 || summary.NVTotal != 6 {
 		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	if got := formatGPUPollSummary(summary); got != "海光 2/3（1 节点） · NV 3/6（2 节点） · 跳过 2" {
+		t.Fatalf("formatGPUPollSummary = %q", got)
 	}
 
 	byAlias := map[string]NodeStatus{}
@@ -217,20 +222,20 @@ func TestPollGPUAutoConnectDirectReuseHostAndSkipOfflineBastion(t *testing.T) {
 		}
 	}
 
-	if g := byAlias["direct-gpu"].GPU; !g.Known || g.Available != 2 || g.Total != 4 {
-		t.Fatalf("direct-gpu GPU = %+v, want 2/4", g)
+	if g := byAlias["direct-gpu"].GPU; !g.Known || g.Vendor != gpuVendorNV || g.Available != 2 || g.Total != 4 {
+		t.Fatalf("direct-gpu GPU = %+v, want nv 2/4", g)
 	}
 	if byAlias["direct-gpu"].State != "connected" {
 		t.Fatalf("direct-gpu should auto-connect, state = %q", byAlias["direct-gpu"].State)
 	}
-	if g := byAlias["nmz28"].GPU; !g.Known || g.Available != 2 || g.Total != 3 || g.FromHost != "" {
-		t.Fatalf("nmz28 GPU = %+v, want 2/3", g)
+	if g := byAlias["nmz28"].GPU; !g.Known || g.Vendor != gpuVendorHygon || g.Available != 2 || g.Total != 3 || g.FromHost != "" {
+		t.Fatalf("nmz28 GPU = %+v, want hygon 2/3", g)
 	}
-	if g := byAlias["nmz28-ctr"].GPU; !g.Known || g.Available != 2 || g.Total != 3 || g.FromHost != "nmz28" {
-		t.Fatalf("nmz28-ctr GPU = %+v, want inherited 2/3 from nmz28", g)
+	if g := byAlias["nmz28-ctr"].GPU; !g.Known || g.Vendor != gpuVendorHygon || g.Available != 2 || g.Total != 3 || g.FromHost != "nmz28" {
+		t.Fatalf("nmz28-ctr GPU = %+v, want inherited hygon 2/3 from nmz28", g)
 	}
-	if g := byAlias["solo-ctr"].GPU; !g.Known || g.Available != 1 || g.Total != 2 || g.FromHost != "" {
-		t.Fatalf("solo-ctr GPU = %+v, want 1/2 from container", g)
+	if g := byAlias["solo-ctr"].GPU; !g.Known || g.Vendor != gpuVendorNV || g.Available != 1 || g.Total != 2 || g.FromHost != "" {
+		t.Fatalf("solo-ctr GPU = %+v, want nv 1/2 from container", g)
 	}
 	if g := byAlias["off-node"].GPU; g.Known || g.Total != 0 {
 		t.Fatalf("off-node GPU should be empty, got %+v", g)
@@ -299,5 +304,27 @@ user = "fixture"
 	}
 	if got := b.CurrentGPUPollInterval(); got != 0 {
 		t.Fatalf("CurrentGPUPollInterval after disable = %d, want 0", got)
+	}
+}
+
+func TestFormatGPUPollSummary(t *testing.T) {
+	if got := formatGPUPollSummary(GPUPollSummary{
+		WithCards: 9, TotalAvail: 67, TotalCards: 72,
+		HygonNodes: 8, HygonAvail: 60, HygonTotal: 64,
+		NVNodes: 1, NVAvail: 7, NVTotal: 8,
+		Failed: 4, Skipped: 6,
+	}); got != "海光 60/64（8 节点） · NV 7/8（1 节点） · 失败 4 · 跳过 6" {
+		t.Fatalf("mixed summary = %q", got)
+	}
+	if got := formatGPUPollSummary(GPUPollSummary{
+		WithCards: 2, TotalAvail: 14, TotalCards: 16,
+		HygonNodes: 2, HygonAvail: 14, HygonTotal: 16,
+	}); got != "海光 14/16（2 节点）" {
+		t.Fatalf("hygon-only summary = %q", got)
+	}
+	if got := formatGPUPollSummary(GPUPollSummary{
+		NoCards: 2, Failed: 1,
+	}); got != "有卡节点 0 · 无卡 2 · 失败 1" {
+		t.Fatalf("empty summary = %q", got)
 	}
 }

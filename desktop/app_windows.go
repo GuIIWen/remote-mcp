@@ -261,7 +261,7 @@ func (a *application) create() error {
 					}},
 					TextEdit{AssignTo: &a.logView, ReadOnly: true, VScroll: true, MinSize: Size{Height: 145}},
 				}},
-				Composite{AssignTo: &a.nodePanel, Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 460}, Children: []Widget{
+				Composite{AssignTo: &a.nodePanel, Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 480}, Children: []Widget{
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 						Label{Text: "节点与跳板机状态"},
 						HSpacer{},
@@ -269,7 +269,7 @@ func (a *application) create() error {
 						PushButton{AssignTo: &a.gpuIntervalButton, Text: "每 5 分钟", ToolTipText: "点击自定义卡状态自动刷新间隔", OnClicked: a.changeGPUInterval},
 					}},
 					TableView{AssignTo: &a.nodeTable, Model: &a.nodeRows, MinSize: Size{Height: 125}, LastColumnStretched: true, Columns: []TableViewColumn{
-						{Title: "节点 / 跳板机", Width: 120}, {Title: "路由", Width: 64}, {Title: "连接状态", Width: 96, StyleCell: a.styleConnection}, {Title: "卡状态", Width: 68, StyleCell: a.styleGPU}, {Title: "AI 权限", Width: 68},
+						{Title: "节点 / 跳板机", Width: 120}, {Title: "路由", Width: 64}, {Title: "连接状态", Width: 96, StyleCell: a.styleConnection}, {Title: "卡状态", Width: 86, StyleCell: a.styleGPU}, {Title: "AI 权限", Width: 68},
 					}, OnCurrentIndexChanged: a.updateActions},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 						PushButton{AssignTo: &a.testAll, Text: "测试全部", OnClicked: func() { a.operate("测试全部", a.backend.TestAll) }},
@@ -624,14 +624,48 @@ func (a *application) styleConnection(style *walk.CellStyle) {
 	}
 }
 
+func gpuVendorLabel(vendor string) string {
+	switch vendor {
+	case "hygon":
+		return "海光"
+	case "nv":
+		return "NV"
+	default:
+		return ""
+	}
+}
+
+func gpuDetailPrefix(vendor string) string {
+	switch vendor {
+	case "hygon":
+		return "海光卡"
+	case "nv":
+		return "NV 卡"
+	default:
+		return "卡状态"
+	}
+}
+
 func gpuText(node Node) string {
 	if node.Access == "denied" || node.Connection == "offline" {
 		return "—"
 	}
 	if node.GPUKnown && node.GPUTotal > 0 {
-		return fmt.Sprintf("%d/%d", node.GPUAvailable, node.GPUTotal)
+		ratio := fmt.Sprintf("%d/%d", node.GPUAvailable, node.GPUTotal)
+		if label := gpuVendorLabel(node.GPUVendor); label != "" {
+			return label + " " + ratio
+		}
+		return ratio
 	}
 	return "—"
+}
+
+func gpuTextHasZeroAvail(text string) bool {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return false
+	}
+	return strings.HasPrefix(fields[len(fields)-1], "0/")
 }
 
 func (a *application) styleGPU(style *walk.CellStyle) {
@@ -641,7 +675,7 @@ func (a *application) styleGPU(style *walk.CellStyle) {
 	}
 	text := a.nodeRows.items[row][3]
 	if strings.Contains(text, "/") {
-		if strings.HasPrefix(text, "0/") {
+		if gpuTextHasZeroAvail(text) {
 			style.TextColor = walk.RGB(173, 41, 47)
 		} else {
 			style.TextColor = walk.RGB(22, 114, 53)
@@ -985,7 +1019,7 @@ func (a *application) updateNodeDetail() {
 		}
 		if n.Access != "denied" && n.Connection != "offline" {
 			if n.GPUKnown && n.GPUTotal > 0 {
-				line := fmt.Sprintf("\r\n卡状态 %d/%d 可用 · 更新 %s", n.GPUAvailable, n.GPUTotal, n.GPUUpdatedAt.Format("15:04:05"))
+				line := fmt.Sprintf("\r\n%s %d/%d 可用 · 更新 %s", gpuDetailPrefix(n.GPUVendor), n.GPUAvailable, n.GPUTotal, n.GPUUpdatedAt.Format("15:04:05"))
 				if n.GPUFromHost != "" {
 					line += "（复用 " + n.GPUFromHost + "）"
 				}

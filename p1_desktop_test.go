@@ -19,7 +19,7 @@ func TestRelaunchArgsAndAutoStartFlag(t *testing.T) {
 	}
 
 	got = relaunchArgs(`C:\cfg\config.toml`, "", 90*time.Second, true, false)
-	want = []string{"-desktop", "-config", `C:\cfg\config.toml`, "-timeout", "1m30s", "-lazy"}
+	want = []string{"-desktop", "-config", `C:\cfg\config.toml`, "-timeout", "1m30s", "-lazy", "-autostart=false"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("relaunchArgs with timeout/lazy = %v, want %v", got, want)
 	}

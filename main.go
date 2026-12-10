@@ -50,7 +50,7 @@ func main() {
 	listen := flag.String("listen", "", "IPv4 loopback address and port (default from configuration)")
 	timeout := flag.Duration("timeout", 60*time.Second, "default remote operation timeout")
 	window := flag.Bool("desktop", false, "open the Windows desktop application")
-	autostart := flag.Bool("autostart", false, "automatically start the MCP service when opening the desktop window")
+	autostart := flag.Bool("autostart", true, "automatically start the MCP service when opening the desktop window")
 	lazy := flag.Bool("lazy", false, "connect to configured hosts only on demand")
 	setPort := flag.Int("set-port", 0, "update [daemon].port in config.toml and exit")
 	installClient := flag.String("install-client", "", "auto-install MCP server into claude, codex, antigravity, or all and exit")

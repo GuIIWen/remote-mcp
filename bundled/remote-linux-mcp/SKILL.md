@@ -30,12 +30,12 @@ Remote MCP Go 是运行在 **Windows 本机**的 MCP 服务端与桌面应用（
 ```powershell
 .\start-app.bat
 .\start-app.bat 'C:\path\to\config.toml'
-.\start-app.bat 'C:\path\to\config.toml' 127.0.0.1:8766 -autostart
+.\start-app.bat 'C:\path\to\config.toml' 127.0.0.1:8766 -autostart=false
 ```
 
 - `start-app.bat` 自动使用 `-ldflags "-H=windowsgui"` 编译 `.build\remote-mcp-desktop.exe` 并以后台独立进程启动桌面窗口，**不会残留黑色 cmd / PowerShell 窗口**。
 - 省略第一个参数时优先读取同目录 `config.toml`，不存在时回退到 `config.example.toml`；省略第二个监听地址参数时直接使用配置中的 `[daemon].port`（默认 `8765`）。
-- 在桌面窗口中通过 **服务 → 启动服务** 启动（或带 `-autostart` 自动启动）；可通过 **工具 → 修改监听端口…** 快捷改端口并重启，以及 **工具 → 安装到 Claude Code / Codex / Antigravity / 一键安装到全部客户端** 自动写入客户端全局 MCP 配置。
+- 桌面窗口打开后**默认自动启动 MCP 服务**（传 `-autostart=false` 可仅打开窗口，再从 **服务 → 启动服务** 手动启动）；可通过 **工具 → 修改监听端口…** 快捷改端口并重启，以及 **工具 → 安装到 Claude Code / Codex / Antigravity / 一键安装到全部客户端** 自动写入客户端全局 MCP 配置。
 - 桌面端内置图形化 **配置编辑**（表单 + 原始 TOML）、**Skills 管理**（即时生效）、**节点测试 / 重连**、**检查 MCP 接入** 以及系统托盘常驻。
 
 ### 独立可执行文件与命令行模式
@@ -49,7 +49,7 @@ go build -mod=readonly -trimpath -ldflags "-H=windowsgui" -o remote-mcp-go.exe .
 go run -mod=readonly . -config config.toml -listen 127.0.0.1:8765
 ```
 
-常用启动参数：`-config`（配置文件）、`-listen`（`127.0.0.1:PORT`）、`-desktop`（桌面窗口）、`-autostart`（打开桌面后自动启动服务）、`-lazy`（按需建连，跳过启动预热）、`-timeout`（默认远端超时，默认 `60s`）。
+常用启动参数：`-config`（配置文件）、`-listen`（`127.0.0.1:PORT`）、`-desktop`（桌面窗口）、`-autostart`（打开桌面后自动启动服务，默认 `true`，传 `-autostart=false` 关闭）、`-lazy`（按需建连，跳过启动预热）、`-timeout`（默认远端超时，默认 `60s`）。
 
 ## 2. 配置 `config.toml`
 

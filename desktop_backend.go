@@ -50,6 +50,8 @@ func relaunchArgs(configFile, listen string, timeout time.Duration, lazy, autoSt
 	}
 	if autoStart {
 		args = append(args, "-autostart")
+	} else {
+		args = append(args, "-autostart=false")
 	}
 	return args
 }

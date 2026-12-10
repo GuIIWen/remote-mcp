@@ -9,12 +9,12 @@ Windows 上的 Remote MCP 服务，通过现有 TOML 配置访问已授权的 Li
 ```powershell
 .\start-app.bat
 .\start-app.bat 'D:\work\note\remote-mcp\config.toml'
-.\start-app.bat 'D:\work\note\remote-mcp\config.toml' 127.0.0.1:8766 -autostart
+.\start-app.bat 'D:\work\note\remote-mcp\config.toml' 127.0.0.1:8766 -autostart=false
 ```
 
 `start-app.bat` 会自动以 Windows GUI 子系统（`-ldflags "-H=windowsgui"`）构建 `.build\remote-mcp-desktop.exe` 并以后台独立进程启动桌面窗口，**不会残留黑色 cmd / PowerShell 窗口**；若已有旧实例占用主可执行文件，会自动回退到临时文件名启动并在下次运行时清理。
 
-在桌面窗口中通过 **服务 → 启动服务** 启动（或传入 `-autostart` 自动启动），在凭据弹窗输入密码或验证码。客户端继续使用 Streamable HTTP，并行验收时将 URL 指向 `http://127.0.0.1:8766/mcp`。
+桌面窗口打开后**默认自动启动 MCP 服务**（如不想自动启动可传入 `-autostart=false`），需要登录跳板机或节点时在凭据弹窗输入密码或验证码。客户端继续使用 Streamable HTTP，并行验收时将 URL 指向 `http://127.0.0.1:8766/mcp`。
 
 脚本使用 Go 1.25 或更新版本，自动识别本工作区的便携工具链，也可用 PATH 或 `REMOTE_MCP_GO_EXE` 指定。可构建无黑窗独立桌面可执行文件，或直接以命令行模式运行：
 
@@ -33,7 +33,7 @@ go run -mod=readonly . -config 'D:\work\note\remote-mcp\config.toml' -listen 127
 .\remote-mcp-go.exe -config config.toml -install-client all
 ```
 
-直接执行 EXE 时，省略 `-listen` 会使用 TOML 的 `[daemon].port`，缺省为 8765。`-autostart` 可在打开桌面窗口时自动启动服务；`-lazy` 可关闭启动及热更后的后台连接，适合单独核对配置和 MCP 协议。若以同一配置文件并行运行，只应通过其中一个实例编辑配置或本地 Skills。
+直接执行 EXE 时，省略 `-listen` 会使用 TOML 的 `[daemon].port`，缺省为 8765。桌面窗口默认开启 `-autostart=true` 自动启动服务（传 `-autostart=false` 可仅打开窗口）；`-lazy` 可关闭启动及热更后的后台连接，适合单独核对配置和 MCP 协议。若以同一配置文件并行运行，只应通过其中一个实例编辑配置或本地 Skills。
 
 ## MCP 功能
 

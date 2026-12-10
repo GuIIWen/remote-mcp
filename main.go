@@ -144,7 +144,9 @@ func startService(parent context.Context, configFile, listen string, timeout tim
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 	go pool.Maintain(ctx)
-	go pool.MaintainGPU(ctx, warmUpDone)
+	if !lazy {
+		go pool.MaintainGPU(ctx, warmUpDone)
+	}
 	go func() {
 		defer close(svc.done)
 		stopShutdown := context.AfterFunc(ctx, func() { _ = server.Close() })

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/knownhosts"
 
 	"remote-mcp/go-mvp/desktop"
 )
@@ -248,6 +250,7 @@ auth = "password"
 	b := newDesktopBackend(context.Background(), cfgPath, "", 30*time.Second, true, false)
 	keyPath := filepath.Join(tmpHome, ".ssh", "id_ed25519")
 
+	var progMu sync.Mutex
 	var progressed []desktop.SSHKeyTargetResult
 	summary, err := b.SetupSSHKeys(context.Background(), desktop.SSHKeySetupRequest{
 		Mode:           sshModeLocalDirect,
@@ -265,7 +268,9 @@ auth = "password"
 			{Alias: "node-b", Host: h2, Port: p2},
 		},
 	}, nil, func(r desktop.SSHKeyTargetResult) {
+		progMu.Lock()
 		progressed = append(progressed, r)
+		progMu.Unlock()
 	})
 	if err != nil {
 		t.Fatalf("SetupSSHKeys failed: %v", err)
@@ -408,4 +413,625 @@ func TestSetupSSHKeysPreservesExistingPortCustomKnownHostsAndNeverSavesPassword(
 	if len(specs) != 2 || specs[0] != "[10.20.30.28]:2222" || specs[1] != "[nmz28]:2222" {
 		t.Fatalf("unexpected bastionKnownHostSpecs: %v", specs)
 	}
+}
+
+type noDeadlineConn struct {
+	net.Conn
+}
+
+func (c noDeadlineConn) SetDeadline(time.Time) error {
+	return errors.New("ssh: deadline not supported")
+}
+func (c noDeadlineConn) SetReadDeadline(time.Time) error {
+	return errors.New("ssh: deadline not supported")
+}
+func (c noDeadlineConn) SetWriteDeadline(time.Time) error {
+	return errors.New("ssh: deadline not supported")
+}
+
+func TestDialAndRunSSHTimeoutAndPromptPauseWithoutDeadlines(t *testing.T) {
+	t.Run("unresponsive handshake times out near timeout", func(t *testing.T) {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		acceptedDone := make(chan struct{})
+		go func() {
+			defer close(acceptedDone)
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			// Hold connection open without sending SSH banner until client closes.
+			_, _ = io.Copy(io.Discard, conn)
+		}()
+
+		outerCtx, outerCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer outerCancel()
+
+		dial := func(ctx context.Context, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			return noDeadlineConn{Conn: raw}, nil
+		}
+
+		start := time.Now()
+		_, err = dialAndRunSSH(
+			outerCtx,
+			dial,
+			ln.Addr().String(),
+			"ops",
+			oneShotPasswordAuth("secret"),
+			func(func(bool)) ssh.HostKeyCallback { return ssh.InsecureIgnoreHostKey() },
+			"true",
+			"",
+			150*time.Millisecond,
+		)
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatal("expected unresponsive handshake to time out")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded error, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("handshake timeout took %v, expected near 150ms (well before 5s outer ctx)", elapsed)
+		}
+		<-acceptedDone
+	})
+
+	t.Run("host-key prompt pauses timer and allows command to succeed", func(t *testing.T) {
+		host, port := startProvisionTestSSH(t, "ops", "secret123")
+		endpoint := net.JoinHostPort(host, strconv.Itoa(port))
+
+		dial := func(ctx context.Context, addr string) (net.Conn, error) {
+			raw, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
+			if err != nil {
+				return nil, err
+			}
+			return noDeadlineConn{Conn: raw}, nil
+		}
+
+		promptCalled := false
+		buildVerify := func(onPrompt func(bool)) ssh.HostKeyCallback {
+			return func(string, net.Addr, ssh.PublicKey) error {
+				promptCalled = true
+				onPrompt(true)
+				time.Sleep(350 * time.Millisecond) // Longer than the 150ms timeout.
+				onPrompt(false)
+				return nil
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := dialAndRunSSH(ctx, dial, endpoint, "ops", oneShotPasswordAuth("secret123"), buildVerify, "true", "", 150*time.Millisecond); err != nil {
+			t.Fatalf("expected paused timer to let handshake and command succeed, got %v", err)
+		}
+		if !promptCalled {
+			t.Fatal("expected verify callback to run")
+		}
+	})
+}
+
+func TestSetupSSHKeysTXTImportExistingAliasPreservesCustomPortAndExplicitHopPort22(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	h1, p1 := startProvisionTestSSH(t, "ops", "secret123")
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	initialCfg := `[daemon]
+port = 8765
+
+[bastion.jump1]
+host = "10.0.0.1"
+user = "jump"
+
+[hosts]
+allowed = ["txt-existing", "hop-existing-22"]
+
+[host.txt-existing]
+via = "direct"
+address = "` + h1 + `"
+port = ` + strconv.Itoa(p1) + `
+user = "ops"
+auth = "password"
+
+[host.hop-existing-22]
+via = "hop"
+bastion = "jump1"
+node = "10.2.0.22"
+port = 22
+`
+	if err := os.WriteFile(cfgPath, []byte(initialCfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	b := newDesktopBackend(context.Background(), cfgPath, "", 30*time.Second, true, false)
+	keyPath := filepath.Join(tmpHome, ".ssh", "id_ed25519")
+
+	// (a) TXT-imported existing alias without :port (FromCfg=false, Port=0) must preserve its custom port.
+	summary, err := b.SetupSSHKeys(context.Background(), desktop.SSHKeySetupRequest{
+		Mode:         sshModeLocalDirect,
+		DefaultPort:  22,
+		Password:     "secret123",
+		KeyPath:      keyPath,
+		AutoGenKey:   true,
+		SaveToConfig: true,
+		Targets: []desktop.SSHKeyTarget{
+			{Alias: "txt-existing", Host: h1, Port: 0, FromCfg: false},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("SetupSSHKeys TXT import failed: %v", err)
+	}
+	if summary.Succeeded != 1 || summary.ConfigSaved != 1 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	reloaded, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := int(reloaded.Nodes["txt-existing"].Port); got != p1 {
+		t.Fatalf("TXT-imported existing alias lost custom port: got %d, want %d", got, p1)
+	}
+
+	// (b) Hop nodes with explicit port = 22 (new or existing) must retain port = 22 in saved TOML,
+	// while a hop node without explicit port omits port (Port == 0).
+	_, err = b.SetupSSHKeys(context.Background(), desktop.SSHKeySetupRequest{
+		Mode:         sshModeBastionHop,
+		Bastion:      "jump1",
+		DefaultPort:  22,
+		ConfigOnly:   true,
+		SaveToConfig: true,
+		Targets: []desktop.SSHKeyTarget{
+			{Alias: "hop-existing-22", Host: "10.2.0.22", Port: 0, FromCfg: false},
+			{Alias: "hop-new-explicit-22", Host: "10.2.0.23", Port: 22},
+			{Alias: "hop-new-implicit", Host: "10.2.0.24", Port: 0},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("ConfigOnly hop save failed: %v", err)
+	}
+	reloaded, err = loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Nodes["hop-existing-22"].Port != 22 {
+		t.Fatalf("existing hop node explicit port=22 was stripped: got %d", reloaded.Nodes["hop-existing-22"].Port)
+	}
+	if reloaded.Nodes["hop-new-explicit-22"].Port != 22 {
+		t.Fatalf("new hop node explicit port=22 was stripped: got %d", reloaded.Nodes["hop-new-explicit-22"].Port)
+	}
+	if reloaded.Nodes["hop-new-implicit"].Port != 0 {
+		t.Fatalf("new hop node without explicit port should omit port (0), got %d", reloaded.Nodes["hop-new-implicit"].Port)
+	}
+}
+
+func TestSetupSSHKeysPreservesExistingAccessAndAllowlistByDefault(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	initialCfg := `[daemon]
+port = 8765
+
+[hosts]
+allowed = ["already-allowed"]
+
+[host.already-allowed]
+via = "direct"
+address = "10.0.0.1"
+user = "ops"
+auth = "key"
+access = "full"
+
+[host.ro-hidden]
+via = "direct"
+address = "10.0.0.2"
+user = "ops"
+auth = "password"
+access = "read_only"
+`
+	if err := os.WriteFile(cfgPath, []byte(initialCfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	b := newDesktopBackend(context.Background(), cfgPath, "", 30*time.Second, true, false)
+
+	// Default OverwriteExistingPolicy=false: existing node keeps read_only & stays out of allowed;
+	// new node gets full & is added to allowed.
+	_, err := b.SetupSSHKeys(context.Background(), desktop.SSHKeySetupRequest{
+		Mode:           sshModeLocalDirect,
+		User:           "ops",
+		DefaultPort:    22,
+		ConfigOnly:     true,
+		SaveToConfig:   true,
+		ConfigAuth:     "key",
+		ConfigAccess:   "full",
+		AddToAllowlist: true,
+		Targets: []desktop.SSHKeyTarget{
+			{Alias: "ro-hidden", FromCfg: true},
+			{Alias: "new-node", Host: "10.0.0.3"},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("default save failed: %v", err)
+	}
+	reloaded, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Nodes["ro-hidden"].Access != "read_only" {
+		t.Fatalf("existing ro-hidden access escalated to %q", reloaded.Nodes["ro-hidden"].Access)
+	}
+	if slices.Contains(reloaded.Hosts.Allowed, "ro-hidden") {
+		t.Fatalf("existing non-allowed ro-hidden was added to allowlist: %v", reloaded.Hosts.Allowed)
+	}
+	if reloaded.Nodes["new-node"].Access != "full" || !slices.Contains(reloaded.Hosts.Allowed, "new-node") {
+		t.Fatalf("new-node did not receive defaults: node=%+v allowed=%v", reloaded.Nodes["new-node"], reloaded.Hosts.Allowed)
+	}
+
+	// Explicit OverwriteExistingPolicy=true: overwrites existing node's access and adds to allowlist.
+	_, err = b.SetupSSHKeys(context.Background(), desktop.SSHKeySetupRequest{
+		Mode:                    sshModeLocalDirect,
+		User:                    "ops",
+		DefaultPort:             22,
+		ConfigOnly:              true,
+		SaveToConfig:            true,
+		ConfigAuth:              "key",
+		ConfigAccess:            "full",
+		AddToAllowlist:          true,
+		OverwriteExistingPolicy: true,
+		Targets: []desktop.SSHKeyTarget{
+			{Alias: "ro-hidden", FromCfg: true},
+		},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("explicit override save failed: %v", err)
+	}
+	reloaded, err = loadConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.Nodes["ro-hidden"].Access != "full" {
+		t.Fatalf("expected ro-hidden access to become full with override, got %q", reloaded.Nodes["ro-hidden"].Access)
+	}
+	if !slices.Contains(reloaded.Hosts.Allowed, "ro-hidden") {
+		t.Fatalf("expected ro-hidden to be added to allowlist with override: %v", reloaded.Hosts.Allowed)
+	}
+}
+
+func TestBastionHopArgsPortConsistencyAndControlMaster(t *testing.T) {
+	cases := []struct {
+		name         string
+		port         int
+		explicitPort bool
+		wantPortFlag bool
+		wantPortVal  string
+	}{
+		{"implicit zero", 0, false, false, ""},
+		{"implicit 22", 22, false, false, ""},
+		{"explicit 22", 22, true, true, "22"},
+		{"explicit 2222", 2222, true, true, "2222"},
+		{"resolved 2222", 2222, false, true, "2222"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resolveArgs := bastionResolveArgs("node1", tc.port, tc.explicitPort, "root")
+			target := resolvedHopTarget{sshTarget: "node1", hostname: "node1", port: tc.port, explicitPort: tc.explicitPort, user: "root"}
+			verifyArgs := bastionVerifyArgs(target, "accept-new")
+			ptyPort := bastionPTYPortArg(target)
+
+			hasResolvePort := slices.Contains(resolveArgs, "-p")
+			hasVerifyPort := slices.Contains(verifyArgs, "-p")
+			hasPTYPort := ptyPort != ""
+			if hasResolvePort != tc.wantPortFlag || hasVerifyPort != tc.wantPortFlag || hasPTYPort != tc.wantPortFlag {
+				t.Fatalf("port flag inconsistency: resolve=%v verify=%v pty=%q (want %v)", resolveArgs, verifyArgs, ptyPort, tc.wantPortFlag)
+			}
+			if tc.wantPortFlag {
+				if ptyPort != tc.wantPortVal || !slices.Contains(resolveArgs, tc.wantPortVal) || !slices.Contains(verifyArgs, tc.wantPortVal) {
+					t.Fatalf("expected port %s in all paths: resolve=%v verify=%v pty=%q", tc.wantPortVal, resolveArgs, verifyArgs, ptyPort)
+				}
+			}
+			joinedVerify := strings.Join(verifyArgs, " ")
+			if !strings.Contains(joinedVerify, "-o ControlMaster=no") || !strings.Contains(joinedVerify, "-o ControlPath=none") {
+				t.Fatalf("verify args missing ControlMaster disable flags: %v", verifyArgs)
+			}
+		})
+	}
+}
+
+func TestIsUnsupportedStrictHostKeyOption(t *testing.T) {
+	positive := []string{
+		`command-line line 0: Unsupported option "accept-new"`,
+		`command-line line 0: unsupported option "accept-new".`,
+		`command-line line 0: Bad configuration option: stricthostkeychecking`,
+		`command-line line 0: bad configuration option: accept-new`,
+	}
+	for _, s := range positive {
+		if !isUnsupportedStrictHostKeyOption(s) {
+			t.Fatalf("expected true for %q", s)
+		}
+	}
+	negative := []string{
+		"",
+		"Permission denied (publickey).",
+		"REMOTE HOST IDENTIFICATION HAS CHANGED!",
+	}
+	for _, s := range negative {
+		if isUnsupportedStrictHostKeyOption(s) {
+			t.Fatalf("expected false for %q", s)
+		}
+	}
+}
+
+func TestLocalKnownHostsReplacePreservesSiblingHosts(t *testing.T) {
+	dir := t.TempDir()
+	khPath := filepath.Join(dir, "known_hosts")
+	oldKey := testGenerateSigner(t).PublicKey()
+	newKey := testGenerateSigner(t).PublicKey()
+
+	hashedC := knownhosts.HashHostname("hostc.local")
+	initial := knownhosts.Line([]string{"hosta.local", "hostb.local"}, oldKey) + "\n" +
+		knownhosts.Line([]string{hashedC}, oldKey) + "\n"
+	if err := os.WriteFile(khPath, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := &localKnownHostsManager{
+		path:    khPath,
+		confirm: func(context.Context, desktop.HostKeyMismatch) bool { return true },
+	}
+	cb := mgr.callback(context.Background(), "hosta", nil)
+
+	// Replace hosta.local; hostb.local must remain with oldKey.
+	if err := cb("hosta.local:22", &net.TCPAddr{IP: net.ParseIP("10.10.10.1"), Port: 22}, newKey); err != nil {
+		t.Fatalf("replace hosta.local failed: %v", err)
+	}
+
+	check, err := knownhosts.New(khPath)
+	if err != nil {
+		t.Fatalf("knownhosts.New failed: %v", err)
+	}
+	if err := check("hosta.local:22", &net.TCPAddr{IP: net.ParseIP("10.10.10.1"), Port: 22}, newKey); err != nil {
+		t.Fatalf("hosta.local should validate with newKey: %v", err)
+	}
+	if err := check("hostb.local:22", &net.TCPAddr{IP: net.ParseIP("10.10.10.2"), Port: 22}, oldKey); err != nil {
+		t.Fatalf("sibling hostb.local lost its oldKey entry: %v", err)
+	}
+
+	// Replace hashed hostc.local entry as well.
+	if err := cb("hostc.local:22", &net.TCPAddr{IP: net.ParseIP("10.10.10.3"), Port: 22}, newKey); err != nil {
+		t.Fatalf("replace hashed hostc.local failed: %v", err)
+	}
+	check, err = knownhosts.New(khPath)
+	if err != nil {
+		t.Fatalf("knownhosts.New after hashed replace failed: %v", err)
+	}
+	if err := check("hostc.local:22", &net.TCPAddr{IP: net.ParseIP("10.10.10.3"), Port: 22}, newKey); err != nil {
+		t.Fatalf("hostc.local should validate with newKey: %v", err)
+	}
+}
+
+func TestSetupSSHKeysBOMStaleCertAndConfigOnlyCancel(t *testing.T) {
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	oldKey := filepath.Join(cfgDir, "old_key")
+	newKey := filepath.Join(cfgDir, "new_key")
+	certPath := filepath.Join(cfgDir, "old_key-cert.pub")
+	bomCfg := "\xef\xbb\xbf[daemon]\nport = 8765\n\n[hosts]\nallowed = [\"cert-node\"]\n\n[host.cert-node]\nvia = \"direct\"\naddress = \"10.0.0.9\"\nuser = \"ops\"\nauth = \"key\"\nkey = \"" + filepath.ToSlash(oldKey) + "\"\ncert = \"" + filepath.ToSlash(certPath) + "\"\n"
+	if err := os.WriteFile(cfgPath, []byte(bomCfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	b := newDesktopBackend(context.Background(), cfgPath, "", 30*time.Second, true, false)
+
+	// Cancelled ctx in ConfigOnly must fail without modifying config.toml or emitting [OK] progress.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var progressCount int
+	_, err := b.SetupSSHKeys(canceledCtx, desktop.SSHKeySetupRequest{
+		Mode:         sshModeLocalDirect,
+		User:         "ops",
+		ConfigOnly:   true,
+		SaveToConfig: true,
+		KeyPath:      newKey,
+		Targets:      []desktop.SSHKeyTarget{{Alias: "cert-node", FromCfg: true}},
+	}, nil, func(desktop.SSHKeyTargetResult) {
+		progressCount++
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for cancelled ConfigOnly, got %v", err)
+	}
+	if progressCount != 0 {
+		t.Fatalf("expected 0 progress callbacks on cancelled ConfigOnly, got %d", progressCount)
+	}
+	afterCancel, err := os.ReadFile(cfgPath)
+	if err != nil || string(afterCancel) != bomCfg {
+		t.Fatalf("cancelled ConfigOnly modified config.toml")
+	}
+
+	// Valid ConfigOnly on BOM-prefixed config with changed key must succeed, backup original BOM bytes, and clear stale cert.
+	summary, err := b.SetupSSHKeys(context.Background(), desktop.SSHKeySetupRequest{
+		Mode:         sshModeLocalDirect,
+		User:         "ops",
+		ConfigOnly:   true,
+		SaveToConfig: true,
+		ConfigAuth:   "key",
+		KeyPath:      newKey,
+		Targets:      []desktop.SSHKeyTarget{{Alias: "cert-node", FromCfg: true}},
+	}, nil, func(desktop.SSHKeyTargetResult) {
+		progressCount++
+	})
+	if err != nil {
+		t.Fatalf("BOM ConfigOnly failed: %v", err)
+	}
+	if summary.ConfigSaved != 1 || progressCount != 1 {
+		t.Fatalf("unexpected summary/progress: summary=%+v progress=%d", summary, progressCount)
+	}
+	bakBytes, err := os.ReadFile(cfgPath + ".bak")
+	if err != nil || string(bakBytes) != bomCfg {
+		t.Fatalf("backup did not preserve original BOM config bytes")
+	}
+	reloaded, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadConfig after BOM save failed: %v", err)
+	}
+	n := reloaded.Nodes["cert-node"]
+	if n.Key != newKey {
+		t.Fatalf("expected updated key %q, got %q", newKey, n.Key)
+	}
+	if n.Cert != "" {
+		t.Fatalf("expected stale cert to be deleted when key changed, got %q", n.Cert)
+	}
+}
+
+func TestRunOnBastionLinkNewSessionTimeoutAndPTYAcceptNewFallback(t *testing.T) {
+	t.Run("blocked NewSession respects timeout", func(t *testing.T) {
+		hostSigner := testGenerateSigner(t)
+		srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+		srvCfg.AddHostKey(hostSigner)
+
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		srvDone := make(chan struct{})
+		go func() {
+			defer close(srvDone)
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			sc, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+			if err != nil {
+				return
+			}
+			defer sc.Close()
+			go ssh.DiscardRequests(reqs)
+			// Read incoming channel open requests but intentionally never Accept or Reject
+			// until the transport closes, blocking client.NewSession().
+			_ = sc.Wait()
+			for range chans {
+			}
+		}()
+
+		raw, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		cc, chans, reqs, err := ssh.NewClientConn(raw, ln.Addr().String(), &ssh.ClientConfig{
+			User:            "jump",
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := ssh.NewClient(cc, chans, reqs)
+		defer client.Close()
+
+		link := &poolLink{
+			label:  "test-bastion",
+			client: client,
+			raw:    raw,
+			closed: make(chan struct{}),
+		}
+
+		start := time.Now()
+		_, _, _, err = runOnBastionLink(context.Background(), link, "true", "", 150*time.Millisecond)
+		elapsed := time.Since(start)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded when NewSession hangs, got %v", err)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("runOnBastionLink NewSession timeout took %v, expected near 150ms", elapsed)
+		}
+		<-srvDone
+	})
+
+	t.Run("injectBastionKeyViaPTY retries with yes on lowercase unsupported option", func(t *testing.T) {
+		var mu sync.Mutex
+		var seenCmds []string
+		bastion := startAdminSSH(t, "", func(cmd string) testExecution {
+			mu.Lock()
+			seenCmds = append(seenCmds, cmd)
+			attempt := len(seenCmds)
+			mu.Unlock()
+			if attempt == 1 {
+				return testExecution{
+					known:  true,
+					code:   255,
+					stdout: `command-line line 0: unsupported option "accept-new".` + "\n",
+				}
+			}
+			return testExecution{
+				known:  true,
+				code:   0,
+				stdout: "__ADDED__\n",
+			}
+		})
+
+		raw, err := net.Dial("tcp", bastion.listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer raw.Close()
+		keyBytes, err := os.ReadFile(bastion.key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		signer, err := ssh.ParsePrivateKey(keyBytes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cc, chans, reqs, err := ssh.NewClientConn(raw, bastion.listener.Addr().String(), &ssh.ClientConfig{
+			User:            "fixture",
+			Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
+			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client := ssh.NewClient(cc, chans, reqs)
+		defer client.Close()
+
+		link := &poolLink{
+			label:  "test-bastion",
+			client: client,
+			raw:    raw,
+			closed: make(chan struct{}),
+		}
+		pubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(testGenerateSigner(t).PublicKey())))
+		state, err := injectBastionKeyViaPTY(
+			context.Background(),
+			link,
+			resolvedHopTarget{sshTarget: "node-22", hostname: "10.0.0.22", port: 22, explicitPort: true, user: "root"},
+			"pw",
+			pubLine,
+		)
+		if err != nil || state != "added" {
+			t.Fatalf("injectBastionKeyViaPTY fallback failed: state=%q err=%v", state, err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenCmds) != 2 {
+			t.Fatalf("expected 2 PTY attempts (accept-new then yes), got %d", len(seenCmds))
+		}
+		if !strings.Contains(seenCmds[0], "'accept-new'") || !strings.Contains(seenCmds[0], "'22'") {
+			t.Fatalf("first PTY attempt unexpected: %q", seenCmds[0])
+		}
+		if !strings.Contains(seenCmds[1], "'yes'") || !strings.Contains(seenCmds[1], "'22'") {
+			t.Fatalf("second PTY attempt unexpected: %q", seenCmds[1])
+		}
+	})
 }

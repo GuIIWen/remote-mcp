@@ -337,3 +337,100 @@ func TestFormatGPUPollSummary(t *testing.T) {
 		t.Fatalf("empty summary = %q", got)
 	}
 }
+
+func TestContainerHostMapIsolatesSSHPortsAndVia(t *testing.T) {
+	cfg := &config{
+		Bastions: map[string]bastionConfig{
+			"jump": {Host: "10.0.0.1", Port: 22, User: "jump", Auth: "key"},
+		},
+		Nodes: map[string]node{
+			"hop-2222":     {Via: "hop", Bastion: "jump", Access: "full", Node: "10.0.0.5", Port: 2222},
+			"ctr-2222":     {Via: "hop", Bastion: "jump", Access: "full", Node: "10.0.0.5", Port: 2222, Container: "c1"},
+			"ctr-2223":     {Via: "hop", Bastion: "jump", Access: "full", Node: "10.0.0.5", Port: 2223, Container: "c2"},
+			"hop-default":  {Via: "hop", Bastion: "jump", Access: "full", Node: "10.0.0.6"},
+			"ctr-port22":   {Via: "hop", Bastion: "jump", Access: "full", Node: "10.0.0.6", Port: 22, Container: "c3"},
+			"bast-2222":    {Via: "bastion", Bastion: "jump", Access: "full", Address: "10.0.0.5", Port: 2222},
+			"bast-ctr-22":  {Via: "bastion", Bastion: "jump", Access: "full", Address: "10.0.0.7", Port: 22, Container: "c4"},
+			"bast-host-0":  {Via: "bastion", Bastion: "jump", Access: "full", Address: "10.0.0.7"},
+			"bast-ctr-223": {Via: "bastion", Bastion: "jump", Access: "full", Address: "10.0.0.7", Port: 2223, Container: "c5"},
+		},
+	}
+	cfg.Hosts.Allowed = []string{"*"}
+
+	got := containerHostMap(cfg)
+	if got["ctr-2222"] != "hop-2222" {
+		t.Fatalf("ctr-2222 should match hop-2222 on same port, got %q", got["ctr-2222"])
+	}
+	if _, ok := got["ctr-2223"]; ok {
+		t.Fatalf("ctr-2223 on port 2223 must not inherit GPU status from port 2222 host, got %q", got["ctr-2223"])
+	}
+	if _, ok := got["ctr-port22"]; ok {
+		t.Fatalf("hop container with explicit port 22 must not match hop host with implicit port 0, got %q", got["ctr-port22"])
+	}
+	if got["bast-ctr-22"] != "bast-host-0" {
+		t.Fatalf("bastion container on port 22 should match bastion host with default port 22, got %q", got["bast-ctr-22"])
+	}
+	if _, ok := got["bast-ctr-223"]; ok {
+		t.Fatalf("bastion container on port 2223 must not match bastion host on port 22, got %q", got["bast-ctr-223"])
+	}
+}
+
+func TestLazyServiceSkipsAutoGPUPollButAllowsManualRefresh(t *testing.T) {
+	var gpuCmdCalls atomic.Int32
+	directGPU := startAdminSSH(t, "", func(cmd string) testExecution {
+		gpuCmdCalls.Add(1)
+		return testExecution{
+			known:  true,
+			stdout: "__NV__\n0, 46068\n4, 46068\n",
+		}
+	})
+	dh, dpStr, err := net.SplitHostPort(directGPU.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	raw := `[daemon]
+port = 8765
+gpu_poll_interval = 1
+
+[hosts]
+allowed = ["*"]
+
+[host.lazy-gpu]
+via = "direct"
+address = "` + dh + `"
+port = ` + dpStr + `
+user = "fixture"
+auth = "key"
+key = "` + filepath.ToSlash(directGPU.key) + `"
+known_hosts = "` + filepath.ToSlash(directGPU.trust) + `"
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := newDesktopBackend(ctx, cfgPath, "127.0.0.1:0", 10*time.Second, true, false)
+	if _, err := b.Start(nil, nil); err != nil {
+		t.Fatalf("Start(lazy=true) failed: %v", err)
+	}
+	defer func() { _ = b.Stop() }()
+
+	time.Sleep(300 * time.Millisecond)
+	if calls := gpuCmdCalls.Load(); calls != 0 {
+		t.Fatalf("expected 0 eager GPU poll connections in -lazy mode, got %d", calls)
+	}
+
+	msg, err := b.RefreshGPU(ctx)
+	if err != nil {
+		t.Fatalf("manual RefreshGPU failed in -lazy mode: %v", err)
+	}
+	if !strings.Contains(msg, "NV 2/2") {
+		t.Fatalf("unexpected manual RefreshGPU summary: %q", msg)
+	}
+	if calls := gpuCmdCalls.Load(); calls != 1 {
+		t.Fatalf("expected 1 GPU probe after manual RefreshGPU, got %d", calls)
+	}
+}

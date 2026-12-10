@@ -364,12 +364,41 @@ func parseHYPercent(body string) (available, total int, err error) {
 }
 
 type physicalHostKey struct {
+	via     string
 	bastion string
 	target  string
+	port    uint16
+}
+
+func physicalHostKeyFor(cfg *config, alias string, n node) (physicalHostKey, bool) {
+	if n.Via == "direct" {
+		return physicalHostKey{}, false
+	}
+	bName, err := cfg.routeBastion(n)
+	if err != nil {
+		return physicalHostKey{}, false
+	}
+	target := n.Node
+	if n.Via == "bastion" {
+		target = n.Address
+	}
+	if target == "" {
+		target = alias
+	}
+	port := n.Port
+	if port == 0 && n.Via != "hop" {
+		port = 22
+	}
+	return physicalHostKey{
+		via:     n.Via,
+		bastion: bName,
+		target:  target,
+		port:    port,
+	}, true
 }
 
 // containerHostMap maps each allowed container alias to an allowed non-container
-// host alias on the same physical machine (same bastion and target node), when one exists.
+// host alias on the same physical machine (same route, bastion, target, and SSH port), when one exists.
 func containerHostMap(cfg *config) map[string]string {
 	hosts := map[physicalHostKey]string{}
 	aliases := slices.Sorted(maps.Keys(cfg.Nodes))
@@ -378,20 +407,15 @@ func containerHostMap(cfg *config) map[string]string {
 			continue
 		}
 		n := cfg.Nodes[alias]
-		if n.Container != "" || n.Via == "direct" {
+		if n.Container != "" {
 			continue
 		}
-		bName, err := cfg.routeBastion(n)
-		if err != nil {
+		key, ok := physicalHostKeyFor(cfg, alias, n)
+		if !ok {
 			continue
 		}
-		target := n.Node
-		if target == "" {
-			target = alias
-		}
-		key := physicalHostKey{bastion: bName, target: target}
 		prev, exists := hosts[key]
-		if !exists || (prev != target && alias == target) {
+		if !exists || (prev != key.target && alias == key.target) {
 			hosts[key] = alias
 		}
 	}
@@ -405,15 +429,11 @@ func containerHostMap(cfg *config) map[string]string {
 		if n.Container == "" {
 			continue
 		}
-		bName, err := cfg.routeBastion(n)
-		if err != nil {
+		key, ok := physicalHostKeyFor(cfg, alias, n)
+		if !ok {
 			continue
 		}
-		target := n.Node
-		if target == "" {
-			target = alias
-		}
-		if hostAlias, ok := hosts[physicalHostKey{bastion: bName, target: target}]; ok {
+		if hostAlias, ok := hosts[key]; ok {
 			result[alias] = hostAlias
 		}
 	}

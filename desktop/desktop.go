@@ -92,19 +92,20 @@ type SSHKeyTarget struct {
 // SSHKeySetupRequest describes a batch passwordless SSH setup and/or config import run.
 type SSHKeySetupRequest struct {
 	// Mode: "local-direct", "local-bastion", or "bastion-hop".
-	Mode           string
-	Bastion        string
-	User           string
-	DefaultPort    int
-	Password       string
-	KeyPath        string
-	AutoGenKey     bool
-	ConfigOnly     bool
-	SaveToConfig   bool
-	ConfigAuth     string // "key" or "password"
-	ConfigAccess   string // "full" or "read_only"
-	AddToAllowlist bool
-	Targets        []SSHKeyTarget
+	Mode                    string
+	Bastion                 string
+	User                    string
+	DefaultPort             int
+	Password                string
+	KeyPath                 string
+	AutoGenKey              bool
+	ConfigOnly              bool
+	SaveToConfig            bool
+	ConfigAuth              string // "key" or "password"
+	ConfigAccess            string // "full", "read_only", or "keep"
+	AddToAllowlist          bool
+	OverwriteExistingPolicy bool // when true, also overwrite existing nodes' access and add them to allowlist
+	Targets                 []SSHKeyTarget
 }
 
 // SSHKeyTargetResult holds the outcome for one target in a batch run.

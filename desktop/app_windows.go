@@ -599,7 +599,7 @@ func connectionText(node Node) string {
 		return "白名单外"
 	case node.Connection == "connected":
 		return "已连接"
-	case node.Connection == "via-bastion" && (!node.ProbeAt.IsZero() || (node.GPUKnown && node.GPUFromHost == "")):
+	case node.Connection == "via-bastion" && !node.ProbeAt.IsZero():
 		return "探测通过"
 	case node.Connection == "via-bastion":
 		return "节点待验证"

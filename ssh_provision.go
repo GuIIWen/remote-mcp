@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
@@ -220,7 +222,7 @@ func (m *localKnownHostsManager) callback(ctx context.Context, targetLabel strin
 						removeLines[w.Line] = true
 					}
 				}
-				if err := m.replaceLines(removeLines, endpoint, key); err != nil {
+				if err := m.replaceLines(removeLines, endpoint, remote, key); err != nil {
 					return fmt.Errorf("更新 known_hosts 指纹失败: %w", err)
 				}
 				return nil
@@ -255,10 +257,16 @@ func (m *localKnownHostsManager) appendKey(endpoint string, key ssh.PublicKey) e
 	return atomicConfigWrite(m.path, buf.Bytes())
 }
 
-func (m *localKnownHostsManager) replaceLines(remove map[int]bool, endpoint string, key ssh.PublicKey) error {
+func (m *localKnownHostsManager) replaceLines(remove map[int]bool, endpoint string, remote net.Addr, key ssh.PublicKey) error {
 	raw, err := os.ReadFile(m.path)
 	if err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	candidates := []string{endpoint}
+	if remote != nil {
+		if r := knownhosts.Normalize(remote.String()); r != "" && !slices.Contains(candidates, r) {
+			candidates = append(candidates, r)
+		}
 	}
 	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
 	var kept []string
@@ -267,6 +275,9 @@ func (m *localKnownHostsManager) replaceLines(remove map[int]bool, endpoint stri
 			continue
 		}
 		if remove[i+1] {
+			if rebuilt, keep := stripKnownHostFromLine(line, candidates); keep {
+				kept = append(kept, rebuilt)
+			}
 			continue
 		}
 		kept = append(kept, line)
@@ -274,6 +285,117 @@ func (m *localKnownHostsManager) replaceLines(remove map[int]bool, endpoint stri
 	kept = append(kept, knownhosts.Line([]string{endpoint}, key))
 	out := strings.Join(kept, "\n") + "\n"
 	return atomicConfigWrite(m.path, []byte(out))
+}
+
+func stripKnownHostFromLine(line string, candidates []string) (string, bool) {
+	rest := strings.TrimLeft(line, " \t")
+	if rest == "" || strings.HasPrefix(rest, "#") {
+		return "", false
+	}
+	marker := ""
+	if strings.HasPrefix(rest, "@") {
+		ws := strings.IndexAny(rest, " \t")
+		if ws < 0 {
+			return "", false
+		}
+		marker = rest[:ws]
+		rest = strings.TrimLeft(rest[ws:], " \t")
+	}
+	ws := strings.IndexAny(rest, " \t")
+	if ws <= 0 {
+		return "", false
+	}
+	hostsField := rest[:ws]
+	tail := rest[ws:]
+
+	tokens := strings.Split(hostsField, ",")
+	kept := make([]string, 0, len(tokens))
+	removedAny := false
+	for _, tok := range tokens {
+		if knownHostTokenMatchesAny(tok, candidates) {
+			removedAny = true
+			continue
+		}
+		kept = append(kept, tok)
+	}
+	if !removedAny || len(kept) == 0 {
+		return "", false
+	}
+	hostPart := strings.Join(kept, ",")
+	if marker != "" {
+		return marker + " " + hostPart + tail, true
+	}
+	return hostPart + tail, true
+}
+
+func knownHostTokenMatchesAny(tok string, candidates []string) bool {
+	tok = strings.TrimSpace(tok)
+	if tok == "" || strings.HasPrefix(tok, "!") {
+		return false
+	}
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		if knownHostTokenMatches(tok, cand) {
+			return true
+		}
+	}
+	return false
+}
+
+func knownHostTokenMatches(tok, candidate string) bool {
+	if strings.HasPrefix(tok, "|1|") {
+		parts := strings.Split(tok, "|")
+		if len(parts) != 4 || parts[0] != "" || parts[1] != "1" {
+			return false
+		}
+		salt, err1 := base64.StdEncoding.DecodeString(parts[2])
+		want, err2 := base64.StdEncoding.DecodeString(parts[3])
+		if err1 != nil || err2 != nil {
+			return false
+		}
+		mac := hmac.New(sha1.New, salt)
+		mac.Write([]byte(candidate))
+		if hmac.Equal(mac.Sum(nil), want) {
+			return true
+		}
+		if lower := strings.ToLower(candidate); lower != candidate {
+			mac.Reset()
+			mac.Write([]byte(lower))
+			return hmac.Equal(mac.Sum(nil), want)
+		}
+		return false
+	}
+	if strings.ContainsAny(tok, "*?") {
+		return matchHostWildcard(strings.ToLower(tok), strings.ToLower(candidate))
+	}
+	return strings.EqualFold(tok, candidate) || strings.EqualFold(knownhosts.Normalize(tok), candidate)
+}
+
+func matchHostWildcard(pattern, text string) bool {
+	p, t := 0, 0
+	star, match := -1, 0
+	for t < len(text) {
+		if p < len(pattern) && (pattern[p] == '?' || pattern[p] == text[t]) {
+			p++
+			t++
+		} else if p < len(pattern) && pattern[p] == '*' {
+			star = p
+			match = t
+			p++
+		} else if star != -1 {
+			p = star + 1
+			match++
+			t = match
+		} else {
+			return false
+		}
+	}
+	for p < len(pattern) && pattern[p] == '*' {
+		p++
+	}
+	return p == len(pattern)
 }
 
 func oneShotPasswordAuth(password string) []ssh.AuthMethod {
@@ -319,24 +441,110 @@ func dialAndRunSSH(
 	command, stdin string,
 	timeout time.Duration,
 ) (string, error) {
+	if timeout <= 0 {
+		timeout = sshProvisionTimeout
+	}
 	dialCtx, dialCancel := context.WithTimeout(ctx, timeout)
 	raw, err := dial(dialCtx, endpoint)
 	dialCancel()
 	if err != nil {
 		return "", err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
+
+	var (
+		timerMu  sync.Mutex
+		timer    *time.Timer
+		timerGen uint64
+		client   *ssh.Client
+		session  *ssh.Session
+		timedOut bool
+		closed   bool
+	)
+	closeActive := func() {
+		timerMu.Lock()
+		s := session
+		c := client
+		timerMu.Unlock()
+		if s != nil {
+			_ = s.Close()
+		}
+		if c != nil {
+			_ = c.Close()
+		}
+		_ = raw.Close()
+	}
+	startTimer := func() {
+		timerMu.Lock()
+		if closed || timedOut {
+			timerMu.Unlock()
+			return
+		}
+		if timer != nil {
+			timer.Stop()
+		}
+		timerGen++
+		myGen := timerGen
+		timer = time.AfterFunc(timeout, func() {
+			timerMu.Lock()
+			if closed || timerGen != myGen {
+				timerMu.Unlock()
+				return
+			}
+			timedOut = true
+			s := session
+			c := client
+			timerMu.Unlock()
+			if s != nil {
+				_ = s.Close()
+			}
+			if c != nil {
+				_ = c.Close()
+			}
+			_ = raw.Close()
+		})
+		timerMu.Unlock()
+		_ = raw.SetDeadline(time.Now().Add(timeout))
+	}
+	pauseTimer := func() {
+		timerMu.Lock()
+		timerGen++
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		timerMu.Unlock()
+		_ = raw.SetDeadline(time.Time{})
+	}
+	stopTimer := func() {
+		timerMu.Lock()
+		closed = true
+		timerGen++
+		if timer != nil {
+			timer.Stop()
+			timer = nil
+		}
+		timerMu.Unlock()
+	}
+	isTimedOut := func() bool {
+		timerMu.Lock()
+		defer timerMu.Unlock()
+		return timedOut
+	}
+
+	stopCtx := context.AfterFunc(ctx, closeActive)
 	defer func() {
-		stop()
+		stopTimer()
+		stopCtx()
 		_ = raw.Close()
 	}()
-	_ = raw.SetDeadline(time.Now().Add(timeout))
+
+	startTimer()
 	verify := buildVerify(func(waiting bool) {
 		if waiting {
-			// Pause network deadline while operator reviews host-key mismatch dialog.
-			_ = raw.SetDeadline(time.Time{})
+			// Pause timeout while operator reviews host-key mismatch dialog.
+			pauseTimer()
 		} else {
-			_ = raw.SetDeadline(time.Now().Add(timeout))
+			startTimer()
 		}
 	})
 	transport, chans, reqs, err := ssh.NewClientConn(raw, endpoint, &ssh.ClientConfig{
@@ -345,24 +553,58 @@ func dialAndRunSSH(
 		HostKeyCallback: verify,
 	})
 	if err != nil {
+		if isTimedOut() && ctx.Err() == nil {
+			return "", fmt.Errorf("SSH 握手超时 (%s): %w", timeout, context.DeadlineExceeded)
+		}
 		return "", err
 	}
-	_ = raw.SetDeadline(time.Now().Add(timeout))
-	client := ssh.NewClient(transport, chans, reqs)
-	defer client.Close()
+	c := ssh.NewClient(transport, chans, reqs)
+	timerMu.Lock()
+	client = c
+	alreadyTimedOut := timedOut
+	timerMu.Unlock()
+	defer func() {
+		timerMu.Lock()
+		client = nil
+		timerMu.Unlock()
+		_ = c.Close()
+	}()
+	if alreadyTimedOut {
+		return "", fmt.Errorf("SSH 握手超时 (%s): %w", timeout, context.DeadlineExceeded)
+	}
+	startTimer()
 
-	session, err := client.NewSession()
+	s, err := c.NewSession()
 	if err != nil {
+		if isTimedOut() && ctx.Err() == nil {
+			return "", fmt.Errorf("SSH 会话超时 (%s): %w", timeout, context.DeadlineExceeded)
+		}
 		return "", err
 	}
-	defer session.Close()
-	var stdout, stderr bytes.Buffer
-	session.Stdout = &stdout
-	session.Stderr = &stderr
-	if stdin != "" {
-		session.Stdin = strings.NewReader(stdin)
+	timerMu.Lock()
+	session = s
+	alreadyTimedOut = timedOut
+	timerMu.Unlock()
+	defer func() {
+		timerMu.Lock()
+		session = nil
+		timerMu.Unlock()
+		_ = s.Close()
+	}()
+	if alreadyTimedOut {
+		return "", fmt.Errorf("SSH 会话超时 (%s): %w", timeout, context.DeadlineExceeded)
 	}
-	if err := session.Run(command); err != nil {
+
+	var stdout, stderr bytes.Buffer
+	s.Stdout = &stdout
+	s.Stderr = &stderr
+	if stdin != "" {
+		s.Stdin = strings.NewReader(stdin)
+	}
+	if err := s.Run(command); err != nil {
+		if isTimedOut() && ctx.Err() == nil {
+			return stdout.String(), fmt.Errorf("SSH 命令超时 (%s): %w", timeout, context.DeadlineExceeded)
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = strings.TrimSpace(stdout.String())
@@ -378,13 +620,24 @@ func dialAndRunSSH(
 func runOnBastionLink(ctx context.Context, link *poolLink, command, stdin string, timeout time.Duration) (string, string, int, error) {
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if err := runCtx.Err(); err != nil {
+		return "", "", -1, err
+	}
+	stopOpen := context.AfterFunc(runCtx, link.close)
 	session, err := link.client.NewSession()
+	stopOpen()
+	if runCtx.Err() != nil {
+		if session != nil {
+			_ = session.Close()
+		}
+		return "", "", -1, runCtx.Err()
+	}
 	if err != nil {
 		return "", "", -1, err
 	}
 	defer session.Close()
-	stop := context.AfterFunc(runCtx, func() { _ = session.Close() })
-	defer stop()
+	stopRun := watchOperation(runCtx, link, session, false)
+	defer stopRun()
 
 	var stdout, stderr bytes.Buffer
 	session.Stdout = &stdout
@@ -447,30 +700,41 @@ exit 1
 }
 
 type resolvedHopTarget struct {
-	sshTarget string
-	hostname  string
-	port      int
-	user      string
+	sshTarget    string
+	hostname     string
+	port         int
+	explicitPort bool
+	user         string
 }
 
-func resolveBastionTarget(ctx context.Context, link *poolLink, targetHost string, port int, user string) resolvedHopTarget {
-	out := resolvedHopTarget{
-		sshTarget: targetHost,
-		hostname:  targetHost,
-		port:      port,
-		user:      user,
-	}
-	if out.port <= 0 {
-		out.port = 22
-	}
+func shouldPassBastionSSHPort(port int, explicitPort bool) bool {
+	return port > 0 && (explicitPort || port != 22)
+}
+
+func bastionResolveArgs(targetHost string, port int, explicitPort bool, user string) []string {
 	args := []string{"ssh", "-G"}
-	if port > 0 {
+	if shouldPassBastionSSHPort(port, explicitPort) {
 		args = append(args, "-p", strconv.Itoa(port))
 	}
 	if user != "" {
 		args = append(args, "-l", shellQuote(user))
 	}
 	args = append(args, "--", shellQuote(targetHost))
+	return args
+}
+
+func resolveBastionTarget(ctx context.Context, link *poolLink, targetHost string, port int, explicitPort bool, user string) resolvedHopTarget {
+	out := resolvedHopTarget{
+		sshTarget:    targetHost,
+		hostname:     targetHost,
+		port:         port,
+		explicitPort: explicitPort,
+		user:         user,
+	}
+	if out.port <= 0 {
+		out.port = 22
+	}
+	args := bastionResolveArgs(targetHost, port, explicitPort, user)
 	stdout, _, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", 8*time.Second)
 	if err != nil || code != 0 {
 		return out
@@ -614,29 +878,48 @@ printf '%%s\n' %s >> "$f"
 	return nil
 }
 
+func isUnsupportedStrictHostKeyOption(output string) bool {
+	low := strings.ToLower(output)
+	return strings.Contains(low, "unsupported option") || strings.Contains(low, "bad configuration option")
+}
+
+func bastionVerifyArgs(target resolvedHopTarget, strictOpt string) []string {
+	args := []string{
+		"ssh",
+		"-o", "BatchMode=yes",
+		"-o", "ConnectTimeout=10",
+		"-o", "ControlMaster=no",
+		"-o", "ControlPath=none",
+		"-o", "StrictHostKeyChecking=" + strictOpt,
+	}
+	if shouldPassBastionSSHPort(target.port, target.explicitPort) {
+		args = append(args, "-p", strconv.Itoa(target.port))
+	}
+	if target.user != "" {
+		args = append(args, "-l", shellQuote(target.user))
+	}
+	args = append(args, "--", shellQuote(target.sshTarget), "true")
+	return args
+}
+
 func verifyBastionHopBatch(ctx context.Context, link *poolLink, target resolvedHopTarget) (string, int, error) {
 	runWith := func(strictOpt string) (string, int, error) {
-		args := []string{
-			"ssh",
-			"-o", "BatchMode=yes",
-			"-o", "ConnectTimeout=10",
-			"-o", "StrictHostKeyChecking=" + strictOpt,
-		}
-		if target.port > 0 && target.port != 22 {
-			args = append(args, "-p", strconv.Itoa(target.port))
-		}
-		if target.user != "" {
-			args = append(args, "-l", shellQuote(target.user))
-		}
-		args = append(args, "--", shellQuote(target.sshTarget), "true")
+		args := bastionVerifyArgs(target, strictOpt)
 		_, stderr, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", sshProvisionTimeout)
 		return stderr, code, err
 	}
 	stderr, code, err := runWith("accept-new")
-	if err == nil && code != 0 && (strings.Contains(stderr, "Unsupported option") || strings.Contains(stderr, "Bad configuration option")) {
+	if err == nil && code != 0 && isUnsupportedStrictHostKeyOption(stderr) {
 		return runWith("yes")
 	}
 	return stderr, code, err
+}
+
+func bastionPTYPortArg(target resolvedHopTarget) string {
+	if shouldPassBastionSSHPort(target.port, target.explicitPort) {
+		return strconv.Itoa(target.port)
+	}
+	return ""
 }
 
 func injectBastionKeyViaPTY(ctx context.Context, link *poolLink, target resolvedHopTarget, password, pubLine string) (string, error) {
@@ -647,6 +930,7 @@ pub = base64.b64decode(sys.stdin.readline().strip()).decode("utf-8")
 host = sys.argv[1]
 port = sys.argv[2]
 user = sys.argv[3]
+strict_opt = sys.argv[4]
 remote_cmd = (
     "umask 077; d=\"$HOME/.ssh\"; f=\"$d/authorized_keys\"; "
     "mkdir -p \"$d\"; touch \"$f\"; chmod 700 \"$d\"; chmod 600 \"$f\"; "
@@ -658,12 +942,14 @@ remote_cmd = (
 cmd = [
     "ssh",
     "-o", "ConnectTimeout=10",
-    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "ControlMaster=no",
+    "-o", "ControlPath=none",
+    "-o", "StrictHostKeyChecking=" + strict_opt,
     "-o", "PubkeyAuthentication=no",
     "-o", "PreferredAuthentications=password,keyboard-interactive",
     "-o", "NumberOfPasswordPrompts=1",
 ]
-if port and port != "22":
+if port:
     cmd += ["-p", port]
 if user:
     cmd += ["-l", user]
@@ -696,15 +982,23 @@ text = buf.decode("utf-8", errors="replace")
 sys.stdout.write(text)
 sys.exit(rc)
 `
-	cmd := fmt.Sprintf("python3 -c %s %s %s %s",
-		shellQuote(pyScript),
-		shellQuote(target.sshTarget),
-		shellQuote(strconv.Itoa(target.port)),
-		shellQuote(target.user),
-	)
+	portArg := bastionPTYPortArg(target)
 	stdin := base64.StdEncoding.EncodeToString([]byte(password)) + "\n" +
 		base64.StdEncoding.EncodeToString([]byte(pubLine)) + "\n"
-	stdout, stderr, code, err := runOnBastionLink(ctx, link, cmd, stdin, sshProvisionTimeout)
+	runWith := func(strictOpt string) (string, string, int, error) {
+		cmd := fmt.Sprintf("python3 -c %s %s %s %s %s",
+			shellQuote(pyScript),
+			shellQuote(target.sshTarget),
+			shellQuote(portArg),
+			shellQuote(target.user),
+			shellQuote(strictOpt),
+		)
+		return runOnBastionLink(ctx, link, cmd, stdin, sshProvisionTimeout)
+	}
+	stdout, stderr, code, err := runWith("accept-new")
+	if err == nil && code != 0 && isUnsupportedStrictHostKeyOption(stdout+"\n"+stderr) {
+		stdout, stderr, code, err = runWith("yes")
+	}
 	if err != nil {
 		return "", err
 	}
@@ -781,14 +1075,22 @@ func (b *desktopBackend) SetupSSHKeys(
 	if cfgErr != nil {
 		cfg = &config{Nodes: map[string]node{}, Bastions: map[string]bastionConfig{}}
 	}
+	explicitPorts := loadExplicitHostPorts(b.configFile)
 
 	summary.Total = len(req.Targets)
 	summary.Results = make([]desktop.SSHKeyTargetResult, len(req.Targets))
 
 	// Config-only batch import mode: skip SSH provisioning and directly write config.toml.
 	if req.ConfigOnly {
+		if err := ctx.Err(); err != nil {
+			return summary, err
+		}
 		savedTargets := make([]resolvedSaveTarget, 0, len(req.Targets))
+		results := make([]desktop.SSHKeyTargetResult, len(req.Targets))
 		for i, t := range req.Targets {
+			if err := ctx.Err(); err != nil {
+				return summary, err
+			}
 			res := desktop.SSHKeyTargetResult{
 				Alias:       t.Alias,
 				Target:      formatTargetLabel(t, req.DefaultPort),
@@ -796,19 +1098,22 @@ func (b *desktopBackend) SetupSSHKeys(
 				Detail:      "仅写入配置",
 				ConfigSaved: true,
 			}
-			summary.Results[i] = res
-			summary.Succeeded++
+			results[i] = res
 			savedTargets = append(savedTargets, resolvedSaveTarget{target: t, keyPath: req.KeyPath})
-			if progress != nil {
-				progress(res)
-			}
 		}
-		msg, err := b.upsertNodesToConfig(req, savedTargets)
+		msg, err := b.upsertNodesToConfig(ctx, req, savedTargets)
 		if err != nil {
 			return summary, err
 		}
+		summary.Results = results
+		summary.Succeeded = len(results)
 		summary.ConfigSaved = len(savedTargets)
 		summary.ConfigMsg = msg
+		if progress != nil {
+			for _, res := range results {
+				progress(res)
+			}
+		}
 		return summary, nil
 	}
 
@@ -890,7 +1195,7 @@ func (b *desktopBackend) SetupSSHKeys(
 			defer func() { <-sem }()
 
 			res := b.provisionOneTarget(
-				ctx, cfg, req, t,
+				ctx, cfg, explicitPorts, req, t,
 				localSigner, localPubLine, localKHPool,
 				bastionName, bastionLink, bastionPubKey, &bastionMu, confirm,
 			)
@@ -918,7 +1223,7 @@ func (b *desktopBackend) SetupSSHKeys(
 		// Never write plaintext password during a passwordless key-provisioning run.
 		saveReq.ConfigAuth = "key"
 		saveReq.Password = ""
-		msg, err := b.upsertNodesToConfig(saveReq, savedTargets)
+		msg, err := b.upsertNodesToConfig(context.Background(), saveReq, savedTargets)
 		if err != nil {
 			summary.ConfigMsg = "免密已完成，但写入 config.toml 失败: " + err.Error()
 		} else {
@@ -940,6 +1245,7 @@ func (b *desktopBackend) SetupSSHKeys(
 func (b *desktopBackend) provisionOneTarget(
 	ctx context.Context,
 	cfg *config,
+	explicitPorts map[string]int,
 	req desktop.SSHKeySetupRequest,
 	t desktop.SSHKeyTarget,
 	localSigner ssh.Signer,
@@ -963,14 +1269,22 @@ func (b *desktopBackend) provisionOneTarget(
 			host = t.Alias
 		}
 	}
-	port := t.Port
-	if port <= 0 {
-		if hasExisting && existing.Port > 0 {
-			port = int(existing.Port)
-		} else {
-			port = req.DefaultPort
+	existingVia := ""
+	existingPort := 0
+	existingExplicitPort := false
+	if hasExisting {
+		existingVia = existing.Via
+		existingPort = int(existing.Port)
+		if ep, ok := explicitPorts[t.Alias]; ok {
+			existingPort = ep
+			existingExplicitPort = true
+		} else if existing.Via == "hop" && existing.Port > 0 {
+			existingExplicitPort = true
+		} else if existing.Via != "hop" && existing.Port > 0 && existing.Port != 22 {
+			existingExplicitPort = true
 		}
 	}
+	port, explicitPort := resolveTargetPort(req.Mode, req.DefaultPort, t, existingVia, existingPort, existingExplicitPort)
 	user := strings.TrimSpace(req.User)
 	if user == "" {
 		user = strings.TrimSpace(t.User)
@@ -1052,7 +1366,7 @@ func (b *desktopBackend) provisionOneTarget(
 		return res
 
 	case sshModeBastionHop:
-		resolved := resolveBastionTarget(ctx, bastionLink, host, port, user)
+		resolved := resolveBastionTarget(ctx, bastionLink, host, port, explicitPort, user)
 		// First check if bastion already has passwordless access (and handle mismatch if any).
 		stderr, code, err := verifyBastionHopBatch(ctx, bastionLink, resolved)
 		if err == nil && code == 0 {
@@ -1233,9 +1547,71 @@ func formatTargetLabel(t desktop.SSHKeyTarget, defaultPort int) string {
 	return host
 }
 
-func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, items []resolvedSaveTarget) (string, error) {
+func resolveTargetPort(reqMode string, defaultPort int, t desktop.SSHKeyTarget, existingVia string, existingPort int, existingExplicitPort bool) (port int, explicit bool) {
+	if t.Port > 0 {
+		return t.Port, true
+	}
+	if existingExplicitPort && existingPort > 0 {
+		return existingPort, true
+	}
+	if existingVia != "" && existingVia != "hop" {
+		if reqMode == sshModeBastionHop {
+			if defaultPort > 0 && defaultPort != 22 {
+				return defaultPort, true
+			}
+			return 0, false
+		}
+		return 22, false
+	}
+	if existingVia == "hop" {
+		if reqMode == sshModeBastionHop {
+			return 0, false
+		}
+		if defaultPort > 0 && defaultPort != 22 {
+			return defaultPort, true
+		}
+		return 22, false
+	}
+	if defaultPort > 0 && defaultPort != 22 {
+		return defaultPort, true
+	}
+	if reqMode == sshModeBastionHop {
+		return 0, false
+	}
+	return 22, false
+}
+
+func loadExplicitHostPorts(configFile string) map[string]int {
+	raw, err := os.ReadFile(configFile)
+	if err != nil {
+		return nil
+	}
+	doc := map[string]any{}
+	if err := toml.Unmarshal(bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF}), &doc); err != nil {
+		return nil
+	}
+	hostsTable, ok := doc["host"].(map[string]any)
+	if !ok || hostsTable == nil {
+		return nil
+	}
+	out := make(map[string]int, len(hostsTable))
+	for alias, val := range hostsTable {
+		if entry, ok := val.(map[string]any); ok && entry != nil {
+			if p, hasPort := existingEntryPort(entry); hasPort {
+				out[alias] = p
+			}
+		}
+	}
+	return out
+}
+
+func (b *desktopBackend) upsertNodesToConfig(ctx context.Context, req desktop.SSHKeySetupRequest, items []resolvedSaveTarget) (string, error) {
 	b.saveMu.Lock()
 	defer b.saveMu.Unlock()
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	raw, err := os.ReadFile(b.configFile)
 	if errors.Is(err, os.ErrNotExist) {
@@ -1244,8 +1620,9 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 	if err != nil {
 		return "", fmt.Errorf("读取配置失败: %w", err)
 	}
+	trimmed := bytes.TrimPrefix(raw, []byte{0xEF, 0xBB, 0xBF})
 	doc := map[string]any{}
-	if err := toml.Unmarshal(raw, &doc); err != nil {
+	if err := toml.Unmarshal(trimmed, &doc); err != nil {
 		return "", fmt.Errorf("解析配置失败: %w", err)
 	}
 	hostsTable, ok := doc["host"].(map[string]any)
@@ -1262,17 +1639,30 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 		via = "hop"
 	}
 
-	var addedAliases []string
+	var savedAliases []string
+	var allowAliases []string
 	for _, item := range items {
 		t := item.target
 		alias := strings.TrimSpace(t.Alias)
 		if alias == "" {
 			continue
 		}
-		entry, ok := hostsTable[alias].(map[string]any)
+		rawEntry, existed := hostsTable[alias]
+		entry, ok := rawEntry.(map[string]any)
 		if !ok || entry == nil {
 			entry = map[string]any{}
+			existed = false
 		}
+		existingVia := ""
+		if existed {
+			if prevVia, _ := entry["via"].(string); prevVia != "" {
+				existingVia = prevVia
+			} else {
+				existingVia = "bastion"
+			}
+		}
+		prevPort, prevExplicitPort := existingEntryPort(entry)
+
 		entry["via"] = via
 		if via == "direct" {
 			delete(entry, "bastion")
@@ -1298,19 +1688,19 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 			delete(entry, "node")
 		}
 
-		port := t.Port
-		if port <= 0 {
-			// Preserve an existing node's custom port when it was selected from config without an override.
-			if prevPort, ok := existingEntryPort(entry); ok && t.FromCfg {
-				port = prevPort
+		port, explicitPort := resolveTargetPort(req.Mode, req.DefaultPort, t, existingVia, prevPort, prevExplicitPort)
+		if via == "hop" {
+			if explicitPort && port > 0 {
+				entry["port"] = port
 			} else {
-				port = req.DefaultPort
+				delete(entry, "port")
 			}
-		}
-		if port > 0 && port != 22 {
-			entry["port"] = port
 		} else {
-			delete(entry, "port")
+			if port > 0 && port != 22 {
+				entry["port"] = port
+			} else {
+				delete(entry, "port")
+			}
 		}
 
 		user := strings.TrimSpace(req.User)
@@ -1321,37 +1711,48 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 			entry["user"] = user
 		}
 
-		if req.ConfigAccess != "" {
+		if req.ConfigAccess != "" && req.ConfigAccess != "keep" && (!existed || req.OverwriteExistingPolicy) {
 			entry["access"] = req.ConfigAccess
 		}
 
 		if via == "hop" {
 			delete(entry, "auth")
 			delete(entry, "key")
+			delete(entry, "cert")
 			delete(entry, "password")
 		} else if req.ConfigAuth == "password" {
 			entry["auth"] = "password"
 			delete(entry, "key")
+			delete(entry, "cert")
 			if req.Password != "" {
 				entry["password"] = req.Password
 			}
 		} else {
 			entry["auth"] = "key"
 			delete(entry, "password")
+			prevKey, _ := entry["key"].(string)
 			kp := strings.TrimSpace(item.keyPath)
 			if kp == "" {
 				kp = strings.TrimSpace(req.KeyPath)
 			}
 			if kp != "" {
 				entry["key"] = kp
+				if !req.ConfigOnly || kp != prevKey {
+					delete(entry, "cert")
+				}
+			} else if !req.ConfigOnly {
+				delete(entry, "cert")
 			}
 		}
 
 		hostsTable[alias] = entry
-		addedAliases = append(addedAliases, alias)
+		savedAliases = append(savedAliases, alias)
+		if !existed || req.OverwriteExistingPolicy {
+			allowAliases = append(allowAliases, alias)
+		}
 	}
 
-	if req.AddToAllowlist && len(addedAliases) > 0 {
+	if req.AddToAllowlist && len(allowAliases) > 0 {
 		allowSection, ok := doc["hosts"].(map[string]any)
 		if !ok || allowSection == nil {
 			allowSection = map[string]any{}
@@ -1369,7 +1770,7 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 			allowed = append(allowed, vals...)
 		}
 		if !slices.Contains(allowed, "*") {
-			for _, alias := range addedAliases {
+			for _, alias := range allowAliases {
 				if !slices.Contains(allowed, alias) {
 					allowed = append(allowed, alias)
 				}
@@ -1385,6 +1786,9 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 	if _, err := parseConfig(b.configFile, nextBytes); err != nil {
 		return "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if _, statErr := os.Stat(b.configFile); statErr == nil {
 		if err := atomicConfigWrite(b.configFile+".bak", raw); err != nil {
 			return "", fmt.Errorf("备份配置失败: %w", err)
@@ -1396,11 +1800,11 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 	if service := b.current(); service != nil {
 		msg, reloadErr := service.tools.reload()
 		if reloadErr != nil {
-			return fmt.Sprintf("已写入 %d 个节点到 config.toml（热更新提示: %v）", len(addedAliases), reloadErr), nil
+			return fmt.Sprintf("已写入 %d 个节点到 config.toml（热更新提示: %v）", len(savedAliases), reloadErr), nil
 		}
-		return fmt.Sprintf("已写入 %d 个节点并热更新生效（%s）", len(addedAliases), msg), nil
+		return fmt.Sprintf("已写入 %d 个节点并热更新生效（%s）", len(savedAliases), msg), nil
 	}
-	return fmt.Sprintf("已写入 %d 个节点到 config.toml", len(addedAliases)), nil
+	return fmt.Sprintf("已写入 %d 个节点到 config.toml", len(savedAliases)), nil
 }
 
 func existingEntryPort(entry map[string]any) (int, bool) {

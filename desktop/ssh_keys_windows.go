@@ -213,32 +213,33 @@ func (a *application) openSSHKeySetup() {
 	}
 
 	var (
-		dlg              *walk.Dialog
-		nodesTable       *walk.TableView
-		targetsEdit      *walk.TextEdit
-		targetCountLabel *walk.Label
-		modeCombo        *walk.ComboBox
-		bastionCombo     *walk.ComboBox
-		userEdit         *walk.LineEdit
-		portEdit         *walk.LineEdit
-		passwordEdit     *walk.LineEdit
-		showPasswordBox  *walk.CheckBox
-		keyPathEdit      *walk.LineEdit
-		autoGenBox       *walk.CheckBox
-		saveConfigBox    *walk.CheckBox
-		authCombo        *walk.ComboBox
-		accessCombo      *walk.ComboBox
-		allowlistBox     *walk.CheckBox
-		outputEdit       *walk.TextEdit
-		runKeysBtn       *walk.PushButton
-		saveOnlyBtn      *walk.PushButton
-		stopBtn          *walk.PushButton
-		closeBtn         *walk.PushButton
-		browseKeyBtn     *walk.PushButton
-		importTxtBtn     *walk.PushButton
-		selectAllBtn     *walk.PushButton
-		clearSelBtn      *walk.PushButton
-		selectBastionBtn *walk.PushButton
+		dlg                *walk.Dialog
+		nodesTable         *walk.TableView
+		targetsEdit        *walk.TextEdit
+		targetCountLabel   *walk.Label
+		modeCombo          *walk.ComboBox
+		bastionCombo       *walk.ComboBox
+		userEdit           *walk.LineEdit
+		portEdit           *walk.LineEdit
+		passwordEdit       *walk.LineEdit
+		showPasswordBox    *walk.CheckBox
+		keyPathEdit        *walk.LineEdit
+		autoGenBox         *walk.CheckBox
+		saveConfigBox      *walk.CheckBox
+		authCombo          *walk.ComboBox
+		accessCombo        *walk.ComboBox
+		allowlistBox       *walk.CheckBox
+		overwritePolicyBox *walk.CheckBox
+		outputEdit         *walk.TextEdit
+		runKeysBtn         *walk.PushButton
+		saveOnlyBtn        *walk.PushButton
+		stopBtn            *walk.PushButton
+		closeBtn           *walk.PushButton
+		browseKeyBtn       *walk.PushButton
+		importTxtBtn       *walk.PushButton
+		selectAllBtn       *walk.PushButton
+		clearSelBtn        *walk.PushButton
+		selectBastionBtn   *walk.PushButton
 	)
 
 	var (
@@ -330,6 +331,9 @@ func (a *application) openSSHKeySetup() {
 		if allowlistBox != nil {
 			allowlistBox.SetEnabled(!busy && saveOn)
 		}
+		if overwritePolicyBox != nil {
+			overwritePolicyBox.SetEnabled(!busy && saveOn)
+		}
 		if modeCombo != nil {
 			modeCombo.SetEnabled(!busy)
 		}
@@ -416,7 +420,7 @@ func (a *application) openSSHKeySetup() {
 		}
 
 		authVal := "key"
-		if authCombo != nil && authCombo.CurrentIndex() == 1 {
+		if configOnly && authCombo != nil && authCombo.CurrentIndex() == 1 {
 			authVal = "password"
 		}
 		accessVal := "full"
@@ -425,19 +429,20 @@ func (a *application) openSSHKeySetup() {
 		}
 
 		req := SSHKeySetupRequest{
-			Mode:           mode,
-			Bastion:        bastion,
-			User:           strings.TrimSpace(userEdit.Text()),
-			DefaultPort:    defaultPort,
-			Password:       passwordEdit.Text(),
-			KeyPath:        strings.TrimSpace(keyPathEdit.Text()),
-			AutoGenKey:     autoGenBox.Checked(),
-			ConfigOnly:     configOnly,
-			SaveToConfig:   configOnly || saveConfigBox.Checked(),
-			ConfigAuth:     authVal,
-			ConfigAccess:   accessVal,
-			AddToAllowlist: allowlistBox.Checked(),
-			Targets:        targets,
+			Mode:                    mode,
+			Bastion:                 bastion,
+			User:                    strings.TrimSpace(userEdit.Text()),
+			DefaultPort:             defaultPort,
+			Password:                passwordEdit.Text(),
+			KeyPath:                 strings.TrimSpace(keyPathEdit.Text()),
+			AutoGenKey:              autoGenBox.Checked(),
+			ConfigOnly:              configOnly,
+			SaveToConfig:            configOnly || saveConfigBox.Checked(),
+			ConfigAuth:              authVal,
+			ConfigAccess:            accessVal,
+			AddToAllowlist:          allowlistBox.Checked(),
+			OverwriteExistingPolicy: overwritePolicyBox != nil && overwritePolicyBox.Checked(),
+			Targets:                 targets,
 		}
 
 		batchCtx, cancel := context.WithCancel(a.ctx)
@@ -667,20 +672,29 @@ func (a *application) openSSHKeySetup() {
 					CheckBox{
 						AssignTo:   &allowlistBox,
 						ColumnSpan: 2,
-						Text:       "自动加入 [hosts].allowed 白名单",
+						Text:       "将新节点加入 [hosts].allowed 白名单",
 						Checked:    true,
 					},
 					Label{Text: "配置认证方式:"},
 					ComboBox{
 						AssignTo:     &authCombo,
-						Model:        []string{"key（免密密钥）", "password（密码）"},
+						Model:        []string{"key（免密密钥）", "password（仅「仅批量写入配置」生效）"},
 						CurrentIndex: 0,
+						ToolTipText:  "「批量配置免密」始终写入 key 认证且不保存密码；password 仅在点击「仅批量写入配置」时生效。",
 					},
-					Label{Text: "AI 权限:"},
+					Label{Text: "新节点 AI 权限:"},
 					ComboBox{
 						AssignTo:     &accessCombo,
 						Model:        []string{"完整（读写执行）", "只读"},
 						CurrentIndex: 0,
+						ToolTipText:  "默认仅作用于新增节点；已有节点保持原权限不变。",
+					},
+					CheckBox{
+						AssignTo:    &overwritePolicyBox,
+						ColumnSpan:  4,
+						Text:        "同时覆盖已有节点的 AI 权限并加入白名单（默认保持已有节点权限与白名单不变）",
+						Checked:     false,
+						ToolTipText: "勾选后，已存在于 config.toml 中的节点也会被覆盖 access 权限并加入白名单。",
 					},
 				},
 			},

@@ -479,31 +479,52 @@ func (p *Pool) hasCachedPassword(authKey string) bool {
 	return p.passwords[authKey] != ""
 }
 
-func (p *Pool) setGPUStatus(alias string, status GPUStatus, children []string, probeElapsed time.Duration) {
+func (p *Pool) snapshotWithRevisions() (*config, map[string]uint64, uint64) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return copyConfig(p.cfg), maps.Clone(p.revisions), p.epoch
+}
+
+func (p *Pool) setGPUStatus(alias string, snapRev, snapEpoch uint64, status GPUStatus, childRevs map[string]uint64, probeElapsed time.Duration) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if _, ok := p.cfg.Nodes[alias]; ok {
+	if p.epoch != snapEpoch {
+		return false
+	}
+	aliasValid := false
+	if _, ok := p.cfg.Nodes[alias]; ok && p.revisions[alias] == snapRev {
+		aliasValid = true
 		p.gpuStatus[alias] = status
 		if status.Known {
 			p.probes[alias] = probeSuccess{at: status.UpdatedAt, elapsed: probeElapsed}
 			delete(p.errors, alias)
 		}
 	}
-	for _, child := range children {
-		if _, ok := p.cfg.Nodes[child]; ok {
-			inherited := status
-			inherited.FromHost = alias
-			p.gpuStatus[child] = inherited
+	if aliasValid {
+		for child, childRev := range childRevs {
+			if _, ok := p.cfg.Nodes[child]; ok && p.revisions[child] == childRev {
+				inherited := status
+				inherited.FromHost = alias
+				p.gpuStatus[child] = inherited
+			}
 		}
 	}
+	return aliasValid
 }
 
-func (p *Pool) clearGPUStatus(alias string, children []string) {
+func (p *Pool) clearGPUStatus(alias string, snapRev, snapEpoch uint64, childRevs map[string]uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.gpuStatus, alias)
-	for _, child := range children {
-		delete(p.gpuStatus, child)
+	if p.epoch != snapEpoch {
+		return
+	}
+	if p.revisions[alias] == snapRev {
+		delete(p.gpuStatus, alias)
+	}
+	for child, childRev := range childRevs {
+		if p.revisions[child] == childRev {
+			delete(p.gpuStatus, child)
+		}
 	}
 }
 
@@ -519,7 +540,7 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 	}
 	defer p.gpuPolling.Store(false)
 
-	cfg := p.Snapshot()
+	cfg, snapRevs, snapEpoch := p.snapshotWithRevisions()
 	ctrToHost := containerHostMap(cfg)
 	hostChildren := map[string][]string{}
 	for ctr, host := range ctrToHost {
@@ -527,6 +548,17 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 	}
 	for host := range hostChildren {
 		slices.Sort(hostChildren[host])
+	}
+	childRevsFor := func(host string) map[string]uint64 {
+		children := hostChildren[host]
+		if len(children) == 0 {
+			return nil
+		}
+		revs := make(map[string]uint64, len(children))
+		for _, child := range children {
+			revs[child] = snapRevs[child]
+		}
+		return revs
 	}
 
 	var targets []string
@@ -545,12 +577,12 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 		if n.Via != "direct" {
 			bName, err := cfg.routeBastion(n)
 			if err != nil || !p.bastionLive(bName) {
-				p.clearGPUStatus(alias, hostChildren[alias])
+				p.clearGPUStatus(alias, snapRevs[alias], snapEpoch, childRevsFor(alias))
 				summary.Skipped++
 				continue
 			}
 			if n.Via == "bastion" && n.Auth == "password" && n.Password == "" && !p.hasCachedPassword(nodeAuthKey(alias)) {
-				p.clearGPUStatus(alias, hostChildren[alias])
+				p.clearGPUStatus(alias, snapRevs[alias], snapEpoch, childRevsFor(alias))
 				summary.Skipped++
 				continue
 			}
@@ -559,7 +591,7 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 			}
 		} else {
 			if n.Auth == "password" && n.Password == "" && !p.hasCachedPassword(nodeAuthKey(alias)) {
-				p.clearGPUStatus(alias, hostChildren[alias])
+				p.clearGPUStatus(alias, snapRevs[alias], snapEpoch, childRevsFor(alias))
 				summary.Skipped++
 				continue
 			}
@@ -575,8 +607,10 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 			bName, _ := cfg.routeBastion(n)
 			sem = bastionSems[bName]
 		}
+		aliasRev := snapRevs[alias]
+		childRevs := childRevsFor(alias)
 		wg.Add(1)
-		go func(alias string, sem chan struct{}) {
+		go func(alias string, aliasRev uint64, childRevs map[string]uint64, sem chan struct{}) {
 			defer wg.Done()
 			if err := take(ctx, sem); err != nil {
 				return
@@ -590,27 +624,31 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 			now := time.Now()
 			elapsed := now.Sub(started)
 			if err != nil {
-				p.setGPUStatus(alias, GPUStatus{Known: false, UpdatedAt: now, Error: err.Error()}, hostChildren[alias], 0)
-				mu.Lock()
-				summary.Failed++
-				mu.Unlock()
+				if p.setGPUStatus(alias, aliasRev, snapEpoch, GPUStatus{Known: false, UpdatedAt: now, Error: err.Error()}, childRevs, 0) {
+					mu.Lock()
+					summary.Failed++
+					mu.Unlock()
+				}
 				return
 			}
 			avail, tot, vendor, parseErr := parseGPUOutput(res.Stdout, res.Code, res.Stderr)
 			if parseErr != nil {
-				p.setGPUStatus(alias, GPUStatus{Known: false, UpdatedAt: now, Error: parseErr.Error()}, hostChildren[alias], 0)
-				mu.Lock()
-				summary.Failed++
-				mu.Unlock()
+				if p.setGPUStatus(alias, aliasRev, snapEpoch, GPUStatus{Known: false, UpdatedAt: now, Error: parseErr.Error()}, childRevs, 0) {
+					mu.Lock()
+					summary.Failed++
+					mu.Unlock()
+				}
 				return
 			}
-			p.setGPUStatus(alias, GPUStatus{
+			if !p.setGPUStatus(alias, aliasRev, snapEpoch, GPUStatus{
 				Known:     true,
 				Vendor:    vendor,
 				Available: avail,
 				Total:     tot,
 				UpdatedAt: now,
-			}, hostChildren[alias], elapsed)
+			}, childRevs, elapsed) {
+				return
+			}
 			mu.Lock()
 			if tot > 0 {
 				summary.WithCards++
@@ -630,7 +668,7 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 				summary.NoCards++
 			}
 			mu.Unlock()
-		}(alias, sem)
+		}(alias, aliasRev, childRevs, sem)
 	}
 	wg.Wait()
 	if ctx.Err() != nil {

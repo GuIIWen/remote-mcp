@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -432,5 +433,125 @@ known_hosts = "` + filepath.ToSlash(directGPU.trust) + `"
 	}
 	if calls := gpuCmdCalls.Load(); calls != 1 {
 		t.Fatalf("expected 1 GPU probe after manual RefreshGPU, got %d", calls)
+	}
+}
+
+func TestPollGPUDiscardsStaleResultAfterHotReload(t *testing.T) {
+	oldStarted := make(chan struct{})
+	stableStarted := make(chan struct{})
+	releaseOld := make(chan struct{})
+	releaseStable := make(chan struct{})
+	var oldOnce, stableOnce sync.Once
+
+	jump := startAdminSSH(t, "", func(cmd string) testExecution {
+		if strings.Contains(cmd, "'worker-old'") {
+			oldOnce.Do(func() { close(oldStarted) })
+			<-releaseOld
+			return testExecution{
+				known:  true,
+				stdout: "__NV__\n0, 46068\n4, 46068\n",
+			}
+		}
+		if strings.Contains(cmd, "'worker-stable'") {
+			stableOnce.Do(func() { close(stableStarted) })
+			<-releaseStable
+			return testExecution{
+				known:  true,
+				stdout: "__NV__\n0, 46068\n4, 46068\n",
+			}
+		}
+		return testExecution{known: true}
+	})
+
+	jh, jpStr, err := net.SplitHostPort(jump.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jp, _ := strconv.ParseUint(jpStr, 10, 16)
+
+	cfg := &config{
+		Daemon: daemonConfig{Port: 8765, ConnectTimeout: 10, HeartbeatInterval: 60, GPUPollInterval: 300},
+		Bastions: map[string]bastionConfig{
+			"online": {Host: jh, Port: uint16(jp), User: "fixture", Auth: "key", Key: jump.key, KnownHosts: jump.trust},
+		},
+		Nodes: map[string]node{
+			"gpu-node":     {Via: "hop", Bastion: "online", Access: "full", Node: "worker-old"},
+			"gpu-ctr":      {Via: "hop", Bastion: "online", Access: "full", Node: "worker-old", Container: "box1"},
+			"stable-host":  {Via: "hop", Bastion: "online", Access: "full", Node: "worker-stable"},
+			"reloaded-ctr": {Via: "hop", Bastion: "online", Access: "full", Node: "worker-stable", Container: "box2"},
+		},
+	}
+	cfg.Hosts.Allowed = []string{"*"}
+
+	pool := newPool(cfg, nil)
+	defer pool.Reset()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, _, err := pool.getBastion(ctx, "online"); err != nil {
+		t.Fatalf("getBastion failed: %v", err)
+	}
+
+	pollDone := make(chan error, 1)
+	go func() {
+		_, err := pool.PollGPU(ctx)
+		pollDone <- err
+	}()
+
+	select {
+	case <-oldStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for worker-old GPU probe to start")
+	}
+	select {
+	case <-stableStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for worker-stable GPU probe to start")
+	}
+
+	// Hot-reload gpu-node to a different worker and reloaded-ctr to a different container
+	// while probes for worker-old and worker-stable are still in flight.
+	next := pool.Snapshot()
+	updatedHost := next.Nodes["gpu-node"]
+	updatedHost.Node = "worker-new"
+	next.Nodes["gpu-node"] = updatedHost
+	updatedCtr := next.Nodes["reloaded-ctr"]
+	updatedCtr.Container = "box2-new"
+	next.Nodes["reloaded-ctr"] = updatedCtr
+	if _, err := pool.Apply(next); err != nil {
+		t.Fatalf("Pool.Apply failed: %v", err)
+	}
+
+	close(releaseOld)
+	close(releaseStable)
+
+	if err := <-pollDone; err != nil {
+		t.Fatalf("PollGPU failed: %v", err)
+	}
+
+	byAlias := map[string]NodeStatus{}
+	for _, row := range pool.Status() {
+		if row.Kind == "node" {
+			byAlias[row.Alias] = row
+		}
+	}
+
+	if g := byAlias["gpu-node"].GPU; g.Known || g.Total != 0 || g.Error != "" {
+		t.Fatalf("hot-reloaded gpu-node received stale GPU status: %+v", g)
+	}
+	if !byAlias["gpu-node"].Probe.at.IsZero() {
+		t.Fatalf("hot-reloaded gpu-node should not be marked verified by stale probe: %+v", byAlias["gpu-node"].Probe)
+	}
+	if g := byAlias["gpu-ctr"].GPU; g.Known || g.Total != 0 || g.FromHost != "" {
+		t.Fatalf("gpu-ctr received stale inherited GPU status from hot-reloaded parent: %+v", g)
+	}
+	if g := byAlias["stable-host"].GPU; !g.Known || g.Vendor != gpuVendorNV || g.Available != 2 || g.Total != 2 {
+		t.Fatalf("unchanged stable-host did not receive its GPU status: %+v", g)
+	}
+	if byAlias["stable-host"].Probe.at.IsZero() {
+		t.Fatal("unchanged stable-host should record probe pass")
+	}
+	if g := byAlias["reloaded-ctr"].GPU; g.Known || g.Total != 0 || g.FromHost != "" {
+		t.Fatalf("hot-reloaded container received stale inherited GPU status: %+v", g)
 	}
 }

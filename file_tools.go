@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -72,6 +73,56 @@ func (k *keyedLocker) lock(ctx context.Context, key string) (func(), error) {
 
 func fileLockKey(host, canonicalPath string) string {
 	return host + "\x00" + canonicalPath
+}
+
+func normalizeLockHost(host string) string {
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	return strings.ToLower(h)
+}
+
+func fileLockHostKey(cfg *config, alias string, n node) string {
+	if n.Via == "direct" {
+		host := normalizeLockHost(n.Address)
+		if host == "" {
+			host = normalizeLockHost(alias)
+		}
+		port := n.Port
+		if port == 0 {
+			port = 22
+		}
+		return fmt.Sprintf("direct\x00%s\x00%d\x00%s", host, port, n.Container)
+	}
+	bastionID := ""
+	if cfg != nil {
+		if bName, err := cfg.routeBastion(n); err == nil {
+			if b, ok := cfg.Bastions[bName]; ok {
+				bPort := b.Port
+				if bPort == 0 {
+					bPort = 22
+				}
+				bastionID = fmt.Sprintf("%s:%d", normalizeLockHost(b.Host), bPort)
+			} else {
+				bastionID = bName
+			}
+		}
+	}
+	if bastionID == "" {
+		bastionID = n.Bastion
+	}
+	target := n.Node
+	if n.Via == "bastion" {
+		target = n.Address
+	}
+	if target == "" {
+		target = alias
+	}
+	port := n.Port
+	if port == 0 && n.Via != "hop" {
+		port = 22
+	}
+	return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%s", n.Via, bastionID, normalizeLockHost(target), port, n.Container)
 }
 
 func cleanTildePath(value string) string {
@@ -206,18 +257,26 @@ func checkedFilePath(c *sftp.Client, cwd, name string) (string, error) {
 	return remotePath(c, cwd, name)
 }
 
-func resolveWriteTarget(c *sftp.Client, path string) (string, error) {
-	info, err := c.Lstat(path)
+func resolveWriteTarget(c *sftp.Client, name string) (string, error) {
+	info, err := c.Lstat(name)
 	if errors.Is(err, os.ErrNotExist) {
-		return path, nil
+		if dir := path.Dir(name); dir != "" && dir != "." {
+			if realDir, derr := c.RealPath(dir); derr == nil && realDir != "" {
+				return path.Join(realDir, path.Base(name)), nil
+			}
+		}
+		return name, nil
 	}
 	if err != nil {
 		return "", err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return c.RealPath(path)
+		return c.RealPath(name)
 	}
-	return path, nil
+	if realPath, rerr := c.RealPath(name); rerr == nil && realPath != "" {
+		return realPath, nil
+	}
+	return name, nil
 }
 
 func fileMode(c *sftp.Client, name string) (os.FileMode, error) {
@@ -325,17 +384,54 @@ func (s *toolService) readHopRaw(ctx context.Context, n node, alias, filename st
 	return string(data), int(bits), nil
 }
 
-func (s *toolService) writeHopRaw(ctx context.Context, n node, alias, filename, content string, mode *int) error {
+var errHopCASConflict = errors.New("remote file was modified concurrently")
+
+func (s *toolService) resolveHopCanonicalPath(ctx context.Context, n node, alias, filename string) string {
+	fallback := normalizeHopLockPath(n.DefaultCWD, filename)
+	q := quotePath(filename)
+	cmd := changeDir(n.DefaultCWD) +
+		`if command -v readlink >/dev/null 2>&1 && p=$(readlink -f -- ` + q + ` 2>/dev/null) && [ -n "$p" ]; then printf '%s\n' "$p"; ` +
+		`elif command -v realpath >/dev/null 2>&1 && p=$(realpath -- ` + q + ` 2>/dev/null) && [ -n "$p" ]; then printf '%s\n' "$p"; ` +
+		`else p=` + q + `; case "$p" in /*) printf '%s\n' "$p";; *) printf '%s/%s\n' "$(pwd -P)" "$p";; esac; fi`
+	r, err := s.pool.Run(ctx, alias, cmd, "", s.timeout, false)
+	if err != nil || r.Code != 0 {
+		return fallback
+	}
+	resolved := strings.TrimSpace(r.Stdout)
+	if resolved == "" || strings.ContainsAny(resolved, "\r\n\x00") {
+		return fallback
+	}
+	return path.Clean(resolved)
+}
+
+func hopCASCheckScript(expectedSHA256 string) string {
+	if expectedSHA256 == "" {
+		return ""
+	}
+	return `if [ ! -f "$t" ]; then exit 42; fi; ` +
+		`__cur=""; ` +
+		`if command -v sha256sum >/dev/null 2>&1; then __cur=$(sha256sum -- "$t" | awk '{print $1}') || exit 1; ` +
+		`elif command -v shasum >/dev/null 2>&1; then __cur=$(shasum -a 256 -- "$t" | awk '{print $1}') || exit 1; ` +
+		`elif command -v openssl >/dev/null 2>&1; then __cur=$(openssl dgst -sha256 "$t" | awk '{print $NF}') || exit 1; fi; ` +
+		`if [ -n "$__cur" ] && [ "$__cur" != "` + expectedSHA256 + `" ]; then exit 42; fi; `
+}
+
+func (s *toolService) writeHopRaw(ctx context.Context, n node, alias, filename, content string, mode *int, expectedSHA256 string) error {
 	modeScript := `if [ -e "$t" ]; then m=$(stat -c %a -- "$t") || exit 1; else m=644; fi; `
 	if mode != nil {
 		modeScript = fmt.Sprintf("m=%o; ", *mode)
 	}
 	cmd := hopTarget(n.DefaultCWD, filename) + modeScript +
 		`d=$(dirname -- "$t") || exit 1; tmp=$(mktemp -- "$d/.mcp-XXXXXX") || exit 1; ` +
-		`trap 'rm -f -- "$tmp"' EXIT; base64 -d > "$tmp" && chmod "$m" "$tmp" || exit 1; [ ! -d "$t" ] || exit 1; mv -f -- "$tmp" "$t"`
+		`trap 'rm -f -- "$tmp"' EXIT; base64 -d > "$tmp" && chmod "$m" "$tmp" || exit 1; ` +
+		hopCASCheckScript(expectedSHA256) +
+		`[ ! -d "$t" ] || exit 1; mv -f -- "$tmp" "$t"`
 	r, err := s.pool.Run(ctx, alias, cmd, base64.StdEncoding.EncodeToString([]byte(content)), s.timeout, true)
 	if err != nil {
 		return err
+	}
+	if expectedSHA256 != "" && r.Code == 42 {
+		return errHopCASConflict
 	}
 	if r.Code != 0 {
 		return fmt.Errorf("hop write failed: %s", formatCommand(r))
@@ -352,17 +448,18 @@ func (s *toolService) writeFile(ctx context.Context, n node, a writeArgs) (strin
 	if n.Via == "hop" {
 		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
-		unlock, lockErr := s.fileLocks.lock(opCtx, fileLockKey(a.Host, normalizeHopLockPath(n.DefaultCWD, a.Path)))
+		hostKey := fileLockHostKey(s.pool.Snapshot(), a.Host, n)
+		unlock, lockErr := s.fileLocks.lock(opCtx, fileLockKey(hostKey, normalizeHopLockPath(n.DefaultCWD, a.Path)))
 		if lockErr != nil {
 			return "", lockErr
 		}
 		defer unlock()
-		err = s.writeHopRaw(opCtx, n, a.Host, a.Path, a.Content, nil)
+		err = s.writeHopRaw(opCtx, n, a.Host, a.Path, a.Content, nil, "")
 	} else {
 		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
-		err = s.pool.WithSFTP(opCtx, a.Host, true, func(ctx context.Context, c *sftp.Client, _ node) error {
-			name, e := checkedFilePath(c, n.DefaultCWD, a.Path)
+		err = s.pool.WithSFTP(opCtx, a.Host, true, func(ctx context.Context, c *sftp.Client, target node) error {
+			name, e := checkedFilePath(c, target.DefaultCWD, a.Path)
 			if e != nil {
 				return e
 			}
@@ -370,7 +467,8 @@ func (s *toolService) writeFile(ctx context.Context, n node, a writeArgs) (strin
 			if e != nil {
 				return e
 			}
-			unlock, e := s.fileLocks.lock(ctx, fileLockKey(a.Host, name))
+			hostKey := fileLockHostKey(s.pool.Snapshot(), a.Host, target)
+			unlock, e := s.fileLocks.lock(ctx, fileLockKey(hostKey, name))
 			if e != nil {
 				return e
 			}
@@ -416,28 +514,40 @@ func (s *toolService) editFile(ctx context.Context, n node, a editArgs) (string,
 	if n.Via == "hop" {
 		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
-		unlock, err := s.fileLocks.lock(opCtx, fileLockKey(a.Host, normalizeHopLockPath(n.DefaultCWD, a.Path)))
+		hostKey := fileLockHostKey(s.pool.Snapshot(), a.Host, n)
+		lockPath := s.resolveHopCanonicalPath(opCtx, n, a.Host, a.Path)
+		unlock, err := s.fileLocks.lock(opCtx, fileLockKey(hostKey, lockPath))
 		if err != nil {
 			return "", err
 		}
 		defer unlock()
-		original, mode, err := s.readHopRaw(opCtx, n, a.Host, a.Path)
-		if err != nil {
-			return "", err
+		const maxCASRetries = 3
+		for attempt := 0; attempt < maxCASRetries; attempt++ {
+			original, mode, err := s.readHopRaw(opCtx, n, a.Host, a.Path)
+			if err != nil {
+				return "", err
+			}
+			sum := sha256.Sum256([]byte(original))
+			expectedHash := hex.EncodeToString(sum[:])
+			updated, matched, err := replacedText(original, a)
+			if err != nil {
+				return "", err
+			}
+			err = s.writeHopRaw(opCtx, n, a.Host, a.Path, updated, &mode, expectedHash)
+			if errors.Is(err, errHopCASConflict) && attempt+1 < maxCASRetries {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			count = matched
+			break
 		}
-		updated, matched, err := replacedText(original, a)
-		if err != nil {
-			return "", err
-		}
-		if err = s.writeHopRaw(opCtx, n, a.Host, a.Path, updated, &mode); err != nil {
-			return "", err
-		}
-		count = matched
 	} else {
 		opCtx, cancel := context.WithTimeout(ctx, s.timeout)
 		defer cancel()
-		err := s.pool.WithSFTP(opCtx, a.Host, true, func(ctx context.Context, c *sftp.Client, _ node) error {
-			name, err := checkedFilePath(c, n.DefaultCWD, a.Path)
+		err := s.pool.WithSFTP(opCtx, a.Host, true, func(ctx context.Context, c *sftp.Client, target node) error {
+			name, err := checkedFilePath(c, target.DefaultCWD, a.Path)
 			if err != nil {
 				return err
 			}
@@ -445,7 +555,8 @@ func (s *toolService) editFile(ctx context.Context, n node, a editArgs) (string,
 			if err != nil {
 				return err
 			}
-			unlock, err := s.fileLocks.lock(ctx, fileLockKey(a.Host, name))
+			hostKey := fileLockHostKey(s.pool.Snapshot(), a.Host, target)
+			unlock, err := s.fileLocks.lock(ctx, fileLockKey(hostKey, name))
 			if err != nil {
 				return err
 			}

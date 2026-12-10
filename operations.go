@@ -383,41 +383,79 @@ func (s *toolService) globFiles(ctx context.Context, n node, a globArgs) (string
 		`{ __rc=$({ { find . -name .git -prune -o -regextype posix-extended -regex ` +
 		quoteShell(globRegex(a.Pattern)) +
 		` -print; printf '%s\n' "$?" >&3; } | head -n 201 3>&- >&4; } 3>&1); exit "${__rc:-1}"; } 4>&1`
-	r, err := s.pool.Run(ctx, a.Host, cmd, "", s.timeout, false)
+	r, err := s.pool.runWithLimits(ctx, a.Host, cmd, "", s.timeout, false, false, runOutputLimits{
+		stdoutBytes:    defaultMaxOutputBytes,
+		stdoutKeepTail: false,
+		stderrBytes:    defaultMaxOutputBytes,
+		stderrKeepTail: true,
+	})
 	if err != nil {
 		return "", err
 	}
+	rawStdout := r.Stdout
+	if r.StdoutTruncated {
+		if idx := strings.LastIndexByte(rawStdout, '\n'); idx >= 0 {
+			rawStdout = rawStdout[:idx]
+		} else {
+			rawStdout = ""
+		}
+	}
 	items := []string{}
-	for _, line := range strings.Split(r.Stdout, "\n") {
+	for _, line := range strings.Split(rawStdout, "\n") {
 		if line != "" {
 			items = append(items, strings.TrimPrefix(line, "./"))
 		}
 	}
-	truncated := len(items) > maxResults
+	countTruncated := len(items) > maxResults
+	if countTruncated {
+		items = items[:maxResults]
+	}
+	byteTruncated := r.StdoutTruncated
+	truncated := countTruncated || byteTruncated
 	// When find produces more than 200 matches, head -n 201 exits early and find
 	// may exit with SIGPIPE (141 or -13). Treat that as normal truncation.
 	sigpipeTruncation := truncated && (r.Code == 141 || r.Code == -13)
 	if r.Code != 0 && !sigpipeTruncation {
+		if r.StdoutTruncated {
+			r.Stdout = truncateOutput(r.Stdout)
+			r.StdoutTruncated = false
+		}
 		return formatCommand(r), nil
 	}
+	truncNotice := ""
+	switch {
+	case countTruncated:
+		truncNotice = "…[truncated to first 200 results]…"
+	case byteTruncated && len(items) > 0:
+		truncNotice = fmt.Sprintf("…[truncated to first %d results due to output size limit]…", len(items))
+	case byteTruncated:
+		truncNotice = "…[truncated due to output size limit]…"
+	}
 	if strings.TrimSpace(r.Stderr) != "" {
-		if len(items) == 0 {
+		if len(items) == 0 && !truncated {
 			return formatCommand(r), nil
 		}
 		stderr := r.Stderr
 		if !r.StderrTruncated {
 			stderr = truncateOutput(stderr)
 		}
-		if truncated {
-			return strings.Join(items[:maxResults], "\n") + "\n…[truncated to first 200 results]…\nstderr:\n" + stderr, nil
+		var parts []string
+		if len(items) > 0 {
+			parts = append(parts, strings.Join(items, "\n"))
 		}
-		return strings.Join(items, "\n") + "\nstderr:\n" + stderr, nil
+		if truncNotice != "" {
+			parts = append(parts, truncNotice)
+		}
+		parts = append(parts, "stderr:\n"+stderr)
+		return strings.Join(parts, "\n"), nil
 	}
 	switch {
-	case len(items) == 0:
+	case len(items) == 0 && !truncated:
 		return "(no matches)", nil
+	case len(items) == 0:
+		return truncNotice, nil
 	case truncated:
-		return strings.Join(items[:maxResults], "\n") + "\n…[truncated to first 200 results]…", nil
+		return strings.Join(items, "\n") + "\n" + truncNotice, nil
 	default:
 		return strings.Join(items, "\n"), nil
 	}

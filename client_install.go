@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -117,16 +118,390 @@ func tomlTablePath(header string) ([]string, bool) {
 	return segments, len(segments) > 0
 }
 
-func verifyTOMLSectionKey(raw, sectionHeader, key string, want any) error {
+type tomlMultilineState uint8
+
+const (
+	tomlStateNormal tomlMultilineState = iota
+	tomlStateBasicMultiline
+	tomlStateLiteralMultiline
+)
+
+// advanceTOMLMultilineState scans one TOML line and returns the resulting
+// multi-line string state (`"""..."""` or `”'...”'`) at end of line.
+func advanceTOMLMultilineState(line string, state tomlMultilineState) tomlMultilineState {
+	for i := 0; i < len(line); {
+		switch state {
+		case tomlStateBasicMultiline:
+			if line[i] == '\\' {
+				if i+1 < len(line) {
+					i += 2
+				} else {
+					return state
+				}
+				continue
+			}
+			if strings.HasPrefix(line[i:], `"""`) {
+				run := 3
+				for i+run < len(line) && line[i+run] == '"' && run < 5 {
+					run++
+				}
+				i += run
+				state = tomlStateNormal
+				continue
+			}
+			i++
+		case tomlStateLiteralMultiline:
+			if strings.HasPrefix(line[i:], "'''") {
+				run := 3
+				for i+run < len(line) && line[i+run] == '\'' && run < 5 {
+					run++
+				}
+				i += run
+				state = tomlStateNormal
+				continue
+			}
+			i++
+		default:
+			ch := line[i]
+			if ch == '#' {
+				return tomlStateNormal
+			}
+			if strings.HasPrefix(line[i:], `"""`) {
+				state = tomlStateBasicMultiline
+				i += 3
+				continue
+			}
+			if strings.HasPrefix(line[i:], "'''") {
+				state = tomlStateLiteralMultiline
+				i += 3
+				continue
+			}
+			if ch == '"' {
+				i++
+				for i < len(line) {
+					if line[i] == '\\' {
+						i += 2
+						continue
+					}
+					if line[i] == '"' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			if ch == '\'' {
+				i++
+				for i < len(line) {
+					if line[i] == '\'' {
+						i++
+						break
+					}
+					i++
+				}
+				continue
+			}
+			i++
+		}
+	}
+	return state
+}
+
+func splitTOMLKeyValue(line string) (lhs, rhs string, ok bool) {
+	var inQuote byte
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if inQuote != 0 {
+			if inQuote == '"' {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+			}
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			inQuote = ch
+		case '#':
+			return "", "", false
+		case '=':
+			return line[:i], line[i+1:], true
+		}
+	}
+	return "", "", false
+}
+
+func parseTOMLKeyPath(lhs string) ([]string, bool) {
+	trimmed := strings.TrimSpace(lhs)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "[") {
+		return nil, false
+	}
 	var doc map[string]any
-	if err := toml.Unmarshal([]byte(raw), &doc); err != nil {
+	if err := toml.Unmarshal([]byte(trimmed+" = 0\n"), &doc); err != nil {
+		return nil, false
+	}
+	var segments []string
+	cur := doc
+	for len(cur) == 1 {
+		var nextKey string
+		var nextVal any
+		for k, v := range cur {
+			nextKey, nextVal = k, v
+		}
+		segments = append(segments, nextKey)
+		sub, ok := nextVal.(map[string]any)
+		if !ok {
+			return segments, len(segments) > 0
+		}
+		cur = sub
+	}
+	return nil, false
+}
+
+func formatTOMLKeySegment(seg string) string {
+	for i := 0; i < len(seg); i++ {
+		ch := seg[i]
+		isBare := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
+		if !isBare {
+			return strconv.Quote(seg)
+		}
+	}
+	if seg == "" {
+		return `""`
+	}
+	return seg
+}
+
+func formatTOMLDottedKey(prefix []string, key string) string {
+	parts := make([]string, 0, len(prefix)+1)
+	for _, seg := range prefix {
+		parts = append(parts, formatTOMLKeySegment(seg))
+	}
+	parts = append(parts, formatTOMLKeySegment(key))
+	return strings.Join(parts, ".")
+}
+
+func leadingWhitespace(line string) string {
+	i := 0
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t') {
+		i++
+	}
+	return line[:i]
+}
+
+func extractTOMLTrailingComment(rhs string) string {
+	var inQuote byte
+	escaped := false
+	for i := 0; i < len(rhs); i++ {
+		ch := rhs[i]
+		if inQuote != 0 {
+			if inQuote == '"' {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+			}
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			inQuote = ch
+		case '#':
+			start := i
+			for start > 0 && (rhs[start-1] == ' ' || rhs[start-1] == '\t') {
+				start--
+			}
+			return rhs[start:]
+		}
+	}
+	return ""
+}
+
+func splitTOMLInlineTableEntries(inner string) []string {
+	var entries []string
+	var inQuote byte
+	escaped := false
+	braceDepth := 0
+	bracketDepth := 0
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		ch := inner[i]
+		if inQuote != 0 {
+			if inQuote == '"' {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+			}
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			inQuote = ch
+		case '{':
+			braceDepth++
+		case '}':
+			if braceDepth > 0 {
+				braceDepth--
+			}
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case ',':
+			if braceDepth == 0 && bracketDepth == 0 {
+				entries = append(entries, inner[start:i])
+				start = i + 1
+			}
+		}
+	}
+	entries = append(entries, inner[start:])
+	return entries
+}
+
+func updateTOMLInlineTableLine(line, key, formattedValue string) (string, bool) {
+	lhs, rhs, ok := splitTOMLKeyValue(line)
+	if !ok {
+		return "", false
+	}
+	openIdx := -1
+	for i := 0; i < len(rhs); i++ {
+		if rhs[i] == ' ' || rhs[i] == '\t' {
+			continue
+		}
+		if rhs[i] == '{' {
+			openIdx = i
+		}
+		break
+	}
+	if openIdx < 0 {
+		return "", false
+	}
+	var inQuote byte
+	escaped := false
+	depth := 0
+	closeIdx := -1
+	for i := openIdx; i < len(rhs); i++ {
+		ch := rhs[i]
+		if inQuote != 0 {
+			if inQuote == '"' {
+				if escaped {
+					escaped = false
+					continue
+				}
+				if ch == '\\' {
+					escaped = true
+					continue
+				}
+			}
+			if ch == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch ch {
+		case '"', '\'':
+			inQuote = ch
+		case '#':
+			return "", false
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				closeIdx = i
+			}
+		}
+		if closeIdx >= 0 {
+			break
+		}
+	}
+	if closeIdx < 0 {
+		return "", false
+	}
+	after := strings.TrimSpace(rhs[closeIdx+1:])
+	if after != "" && !strings.HasPrefix(after, "#") {
+		return "", false
+	}
+
+	inner := rhs[openIdx+1 : closeIdx]
+	if strings.TrimSpace(inner) == "" {
+		return lhs + "=" + rhs[:openIdx+1] + " " + formatTOMLKeySegment(key) + " = " + formattedValue + " " + rhs[closeIdx:], true
+	}
+	entries := splitTOMLInlineTableEntries(inner)
+	replaced := false
+	for i, entry := range entries {
+		eLHS, _, ok := splitTOMLKeyValue(entry)
+		if !ok {
+			continue
+		}
+		ePath, ok := parseTOMLKeyPath(eLHS)
+		if !ok || len(ePath) != 1 || ePath[0] != key {
+			continue
+		}
+		lead := leadingWhitespace(entry)
+		trail := ""
+		if strings.HasSuffix(entry, " ") || strings.HasSuffix(entry, "\t") {
+			trail = entry[len(strings.TrimRight(entry, " \t")):]
+		}
+		entries[i] = lead + strings.TrimSpace(eLHS) + " = " + formattedValue + trail
+		replaced = true
+		break
+	}
+	var newInner string
+	if replaced {
+		newInner = strings.Join(entries, ",")
+	} else {
+		trimmedRight := strings.TrimRight(inner, " \t")
+		trail := inner[len(trimmedRight):]
+		newInner = trimmedRight + ", " + formatTOMLKeySegment(key) + " = " + formattedValue + trail
+	}
+	return lhs + "=" + rhs[:openIdx+1] + newInner + rhs[closeIdx:], true
+}
+
+func verifyTOMLSectionKey(before, after, sectionHeader, key string, want any) error {
+	beforeTrimmed := strings.TrimPrefix(before, "\ufeff")
+	beforeDoc := map[string]any{}
+	if strings.TrimSpace(beforeTrimmed) != "" {
+		if err := toml.Unmarshal([]byte(beforeTrimmed), &beforeDoc); err != nil {
+			return fmt.Errorf("解析原 TOML 失败: %w", err)
+		}
+	}
+	var afterDoc map[string]any
+	if err := toml.Unmarshal([]byte(strings.TrimPrefix(after, "\ufeff")), &afterDoc); err != nil {
 		return err
 	}
 	segments, ok := tomlTablePath(sectionHeader)
 	if !ok {
 		return fmt.Errorf("无效的 TOML 节头 %q", sectionHeader)
 	}
-	cur := doc
+	cur := afterDoc
 	for _, seg := range segments {
 		sub, ok := cur[seg].(map[string]any)
 		if !ok {
@@ -140,6 +515,27 @@ func verifyTOMLSectionKey(raw, sectionHeader, key string, want any) error {
 	}
 	if got != want {
 		return fmt.Errorf("更新后的 TOML 中 %s.%s = %v，期望 %v", sectionHeader, key, got, want)
+	}
+
+	expectedDoc := beforeDoc
+	expCur := expectedDoc
+	for _, seg := range segments {
+		next, exists := expCur[seg]
+		if !exists {
+			sub := map[string]any{}
+			expCur[seg] = sub
+			expCur = sub
+			continue
+		}
+		sub, ok := next.(map[string]any)
+		if !ok {
+			return fmt.Errorf("原 TOML 中 %q 不是表结构", seg)
+		}
+		expCur = sub
+	}
+	expCur[key] = want
+	if !reflect.DeepEqual(expectedDoc, afterDoc) {
+		return fmt.Errorf("更新后的 TOML 意外修改了 %s.%s 之外的配置项", sectionHeader, key)
 	}
 	return nil
 }
@@ -164,13 +560,21 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 			targetPaths = append(targetPaths, segs)
 		}
 	}
-	matchesHeader := func(header string) bool {
-		if segs, ok := tomlTablePath(header); ok {
-			for _, target := range targetPaths {
-				if slices.Equal(segs, target) {
-					return true
-				}
+	var primaryTarget []string
+	if len(targetPaths) > 0 {
+		primaryTarget = targetPaths[0]
+	}
+	matchesTargetPath := func(segs []string) bool {
+		for _, target := range targetPaths {
+			if slices.Equal(segs, target) {
+				return true
 			}
+		}
+		return false
+	}
+	matchesHeader := func(header string) bool {
+		if segs, ok := tomlTablePath(header); ok && matchesTargetPath(segs) {
+			return true
 		}
 		for _, h := range headers {
 			if header == h {
@@ -179,16 +583,13 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 		}
 		return false
 	}
-	matchesKey := func(trimmed string) bool {
-		if strings.HasPrefix(trimmed, "#") {
-			return false
+	matchesFullKeyPath := func(absPath []string) bool {
+		for _, target := range targetPaths {
+			if len(absPath) == len(target)+1 && slices.Equal(absPath[:len(target)], target) && absPath[len(target)] == key {
+				return true
+			}
 		}
-		k, _, ok := strings.Cut(trimmed, "=")
-		if !ok {
-			return false
-		}
-		k = strings.TrimSpace(k)
-		return k == key || k == strconv.Quote(key) || k == "'"+key+"'"
+		return false
 	}
 
 	lineEnding := "\n"
@@ -205,10 +606,29 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 
 	out := make([]string, 0, len(lines)+3)
 	inSection := false
+	inArrayTable := false
 	sawSection := false
 	wroteKey := false
+	var currentSection []string
+	state := tomlStateNormal
+	skipMultilineValue := false
+	lastDottedIdx := -1
+	var dottedRelPrefix []string
+	dottedIndent := ""
 
 	for _, line := range lines {
+		nextState := advanceTOMLMultilineState(line, state)
+		if state != tomlStateNormal {
+			if !skipMultilineValue {
+				out = append(out, line)
+			}
+			state = nextState
+			if state == tomlStateNormal {
+				skipMultilineValue = false
+			}
+			continue
+		}
+
 		trimmed := strings.TrimSpace(line)
 		if header, isTable := parseTOMLTableHeader(trimmed); isTable {
 			if inSection && !wroteKey {
@@ -219,25 +639,86 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 			if inSection {
 				sawSection = true
 			}
+			if segs, ok := tomlTablePath(header); ok {
+				currentSection = segs
+				inArrayTable = false
+			} else {
+				currentSection = nil
+				inArrayTable = true
+			}
 			out = append(out, line)
+			state = nextState
 			continue
 		}
-		if inSection && !wroteKey && matchesKey(trimmed) {
-			out = append(out, key+" = "+formattedValue)
-			wroteKey = true
-			continue
+
+		if !inArrayTable && !wroteKey {
+			if lhs, rhs, ok := splitTOMLKeyValue(line); ok {
+				if relPath, ok := parseTOMLKeyPath(lhs); ok {
+					absPath := make([]string, 0, len(currentSection)+len(relPath))
+					absPath = append(absPath, currentSection...)
+					absPath = append(absPath, relPath...)
+
+					switch {
+					case inSection && len(relPath) == 1 && relPath[0] == key:
+						out = append(out, key+" = "+formattedValue)
+						wroteKey = true
+						if nextState != tomlStateNormal {
+							skipMultilineValue = true
+						}
+						state = nextState
+						continue
+					case matchesFullKeyPath(absPath):
+						comment := ""
+						if nextState == tomlStateNormal {
+							comment = extractTOMLTrailingComment(rhs)
+						}
+						out = append(out, strings.TrimRight(lhs, " \t")+" = "+formattedValue+comment)
+						wroteKey = true
+						sawSection = true
+						if nextState != tomlStateNormal {
+							skipMultilineValue = true
+						}
+						state = nextState
+						continue
+					case matchesTargetPath(absPath):
+						if updatedLine, updatedOK := updateTOMLInlineTableLine(line, key, formattedValue); updatedOK {
+							out = append(out, updatedLine)
+							wroteKey = true
+							sawSection = true
+							state = nextState
+							continue
+						}
+					case !inSection && len(primaryTarget) > 0 && len(absPath) > len(primaryTarget) &&
+						slices.Equal(absPath[:len(primaryTarget)], primaryTarget) &&
+						len(currentSection) < len(primaryTarget):
+						lastDottedIdx = len(out)
+						dottedRelPrefix = slices.Clone(relPath[:len(primaryTarget)-len(currentSection)])
+						dottedIndent = leadingWhitespace(line)
+					}
+				}
+			}
 		}
+
 		out = append(out, line)
+		state = nextState
 	}
 	if inSection && !wroteKey {
 		out = insertBeforeTrailingBlanks(out, key+" = "+formattedValue)
 		wroteKey = true
 	}
-	if !sawSection {
-		if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+	if !wroteKey && !sawSection {
+		if lastDottedIdx >= 0 {
+			entry := dottedIndent + formatTOMLDottedKey(dottedRelPrefix, key) + " = " + formattedValue
+			insertAt := lastDottedIdx + 1
 			out = append(out, "")
+			copy(out[insertAt+1:], out[insertAt:])
+			out[insertAt] = entry
+		} else {
+			if len(out) > 0 && strings.TrimSpace(out[len(out)-1]) != "" {
+				out = append(out, "")
+			}
+			out = append(out, sectionHeader, key+" = "+formattedValue)
 		}
-		out = append(out, sectionHeader, key+" = "+formattedValue)
 	}
 
 	result := strings.Join(out, lineEnding)
@@ -256,7 +737,7 @@ func updateConfigPort(configFile string, port int) error {
 		return fmt.Errorf("读取配置文件失败: %w", err)
 	}
 	updated := updateTOMLSectionKey(string(raw), "[daemon]", "port", strconv.Itoa(port))
-	if err := verifyTOMLSectionKey(updated, "[daemon]", "port", int64(port)); err != nil {
+	if err := verifyTOMLSectionKey(string(raw), updated, "[daemon]", "port", int64(port)); err != nil {
 		return fmt.Errorf("更新后的配置校验失败: %w", err)
 	}
 	if _, err := parseConfig(configFile, []byte(updated)); err != nil {
@@ -280,7 +761,7 @@ func updateConfigGPUPollInterval(configFile string, seconds int) error {
 		return fmt.Errorf("读取配置文件失败: %w", err)
 	}
 	updated := updateTOMLSectionKey(string(raw), "[daemon]", "gpu_poll_interval", strconv.Itoa(seconds))
-	if err := verifyTOMLSectionKey(updated, "[daemon]", "gpu_poll_interval", int64(seconds)); err != nil {
+	if err := verifyTOMLSectionKey(string(raw), updated, "[daemon]", "gpu_poll_interval", int64(seconds)); err != nil {
 		return fmt.Errorf("更新后的配置校验失败: %w", err)
 	}
 	if _, err := parseConfig(configFile, []byte(updated)); err != nil {
@@ -464,7 +945,7 @@ func installCodexMCPClient(path, mcpURL string) (string, error) {
 		`[mcp_servers."`+mcpServerName+`"]`,
 		`[mcp_servers.'`+mcpServerName+`']`,
 	)
-	if err := verifyTOMLSectionKey(updated, "[mcp_servers."+mcpServerName+"]", "url", mcpURL); err != nil {
+	if err := verifyTOMLSectionKey(existing, updated, "[mcp_servers."+mcpServerName+"]", "url", mcpURL); err != nil {
 		return "", fmt.Errorf("更新后的 Codex TOML 校验失败: %w", err)
 	}
 	if err := atomicConfigWrite(path, []byte(updated)); err != nil {

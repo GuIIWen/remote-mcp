@@ -329,7 +329,7 @@ func TestUpdateConfigPortWithTrailingHeaderComments(t *testing.T) {
 	if err := toml.Unmarshal([]byte(updated3), &doc3); err != nil {
 		t.Fatalf("updated TOML invalid: %v\n%s", err, updated3)
 	}
-	if err := verifyTOMLSectionKey(updated3, "[daemon]", "port", int64(9300)); err != nil {
+	if err := verifyTOMLSectionKey(raw3, updated3, "[daemon]", "port", int64(9300)); err != nil {
 		t.Fatalf("verifyTOMLSectionKey failed: %v\n%s", err, updated3)
 	}
 	extras, ok := doc3["extra"].([]any)
@@ -339,5 +339,171 @@ func TestUpdateConfigPortWithTrailingHeaderComments(t *testing.T) {
 	otherMap, ok := doc3["other"].(map[string]any)
 	if !ok || otherMap["a#b"].(map[string]any)["port"] != int64(33) {
 		t.Fatalf(`[other."a#b"].port was corrupted: %#v\n%s`, doc3["other"], updated3)
+	}
+}
+
+func TestInstallCodexPreservesMultilineStringsContainingFakeSection(t *testing.T) {
+	const devInstructions = "\n[mcp_servers.remote-linux]\nurl = \"http://example/mcp\"\n"
+	const litInstructions = "\n[mcp_servers.remote-linux]\nurl = \"http://literal-example/mcp\"\n"
+
+	makeCodexConfig := func(realURL string) string {
+		return "developer_instructions = \"\"\"" + devInstructions + "\"\"\"\n" +
+			"literal_notes = '''" + litInstructions + "'''\n\n" +
+			"[mcp_servers.remote-linux]\n" +
+			"url = \"" + realURL + "\"\n\n" +
+			"[mcp_servers.other]\n" +
+			"command = \"node\"\n"
+	}
+
+	// Case 1: real [mcp_servers.remote-linux] ALREADY matches target URL.
+	// The fake section inside developer_instructions must remain byte-for-byte unchanged.
+	home1 := t.TempDir()
+	codexDir1 := filepath.Join(home1, ".codex")
+	if err := os.MkdirAll(codexDir1, 0700); err != nil {
+		t.Fatal(err)
+	}
+	codexPath1 := filepath.Join(codexDir1, "config.toml")
+	initial1 := makeCodexConfig("http://127.0.0.1:8765/mcp")
+	if err := os.WriteFile(codexPath1, []byte(initial1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installMCPClient(home1, "codex", "http://127.0.0.1:8765/mcp"); err != nil {
+		t.Fatalf("installMCPClient codex (matching URL) failed: %v", err)
+	}
+	got1Bytes, err := os.ReadFile(codexPath1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc1 map[string]any
+	if err := toml.Unmarshal(got1Bytes, &doc1); err != nil {
+		t.Fatalf("invalid TOML after codex install: %v\n%s", err, string(got1Bytes))
+	}
+	if doc1["developer_instructions"] != strings.TrimPrefix(devInstructions, "\n") {
+		t.Fatalf("developer_instructions was mutated:\ngot:  %q\nwant: %q", doc1["developer_instructions"], strings.TrimPrefix(devInstructions, "\n"))
+	}
+	if doc1["literal_notes"] != strings.TrimPrefix(litInstructions, "\n") {
+		t.Fatalf("literal_notes was mutated:\ngot:  %q\nwant: %q", doc1["literal_notes"], strings.TrimPrefix(litInstructions, "\n"))
+	}
+	if doc1["mcp_servers"].(map[string]any)["remote-linux"].(map[string]any)["url"] != "http://127.0.0.1:8765/mcp" {
+		t.Fatalf("unexpected remote-linux url: %#v", doc1["mcp_servers"])
+	}
+
+	// Case 2: real [mcp_servers.remote-linux] has a DIFFERENT URL.
+	// Only the real table is updated; both multi-line strings stay byte-for-byte identical.
+	home2 := t.TempDir()
+	codexDir2 := filepath.Join(home2, ".codex")
+	if err := os.MkdirAll(codexDir2, 0700); err != nil {
+		t.Fatal(err)
+	}
+	codexPath2 := filepath.Join(codexDir2, "config.toml")
+	initial2 := makeCodexConfig("http://127.0.0.1:8765/mcp")
+	if err := os.WriteFile(codexPath2, []byte(initial2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := installMCPClient(home2, "codex", "http://127.0.0.1:9999/mcp"); err != nil {
+		t.Fatalf("installMCPClient codex (different URL) failed: %v", err)
+	}
+	got2Bytes, err := os.ReadFile(codexPath2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc2 map[string]any
+	if err := toml.Unmarshal(got2Bytes, &doc2); err != nil {
+		t.Fatalf("invalid TOML after codex install: %v\n%s", err, string(got2Bytes))
+	}
+	if doc2["developer_instructions"] != strings.TrimPrefix(devInstructions, "\n") {
+		t.Fatalf("developer_instructions was mutated:\ngot:  %q", doc2["developer_instructions"])
+	}
+	if doc2["literal_notes"] != strings.TrimPrefix(litInstructions, "\n") {
+		t.Fatalf("literal_notes was mutated:\ngot:  %q", doc2["literal_notes"])
+	}
+	if doc2["mcp_servers"].(map[string]any)["remote-linux"].(map[string]any)["url"] != "http://127.0.0.1:9999/mcp" {
+		t.Fatalf("real remote-linux url was not updated: %#v", doc2["mcp_servers"])
+	}
+	if !strings.Contains(string(got2Bytes), `url = "http://example/mcp"`) {
+		t.Fatalf("raw developer_instructions text was modified:\n%s", string(got2Bytes))
+	}
+
+	// Case 3: verifyTOMLSectionKey rejects any edit that accidentally alters another key.
+	corrupted := strings.Replace(initial1, "http://example/mcp", "http://127.0.0.1:8765/mcp", 1)
+	if err := verifyTOMLSectionKey(initial1, corrupted, "[mcp_servers.remote-linux]", "url", "http://127.0.0.1:8765/mcp"); err == nil {
+		t.Fatal("expected verifyTOMLSectionKey to reject unrelated mutation of developer_instructions")
+	}
+}
+
+func TestUpdateConfigPortDottedKeyAndInlineTable(t *testing.T) {
+	dir := t.TempDir()
+
+	// Case 1: top-level dotted key `daemon.port = 8765`.
+	cfg1 := filepath.Join(dir, "dotted.toml")
+	raw1 := "daemon.port = 8765 # default\n[hosts]\nallowed = [\"*\"]\n"
+	if err := os.WriteFile(cfg1, []byte(raw1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigPort(cfg1, 9000); err != nil {
+		t.Fatalf("updateConfigPort on dotted key failed: %v", err)
+	}
+	got1, err := os.ReadFile(cfg1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got1), "[daemon]") {
+		t.Fatalf("unexpected duplicate [daemon] section appended:\n%s", string(got1))
+	}
+	parsed1, err := loadConfig(cfg1)
+	if err != nil || parsed1.Daemon.Port != 9000 {
+		t.Fatalf("expected parsed port 9000, got %+v err=%v\n%s", parsed1, err, string(got1))
+	}
+
+	// Case 2: sibling dotted key `daemon.gpu_poll_interval = 60` without `daemon.port`.
+	cfg2 := filepath.Join(dir, "dotted_sibling.toml")
+	raw2 := "daemon.gpu_poll_interval = 60\n[hosts]\nallowed = [\"*\"]\n"
+	if err := os.WriteFile(cfg2, []byte(raw2), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigPort(cfg2, 9001); err != nil {
+		t.Fatalf("updateConfigPort on sibling dotted key failed: %v", err)
+	}
+	parsed2, err := loadConfig(cfg2)
+	if err != nil || parsed2.Daemon.Port != 9001 || parsed2.Daemon.GPUPollInterval != 60 {
+		t.Fatalf("unexpected parsed config for sibling dotted key: %+v err=%v", parsed2, err)
+	}
+
+	// Case 3: inline table `daemon = { host = "127.0.0.1", port = 8765 }`.
+	cfg3 := filepath.Join(dir, "inline.toml")
+	raw3 := "daemon = { host = \"127.0.0.1\", port = 8765 }\n[hosts]\nallowed = [\"*\"]\n"
+	if err := os.WriteFile(cfg3, []byte(raw3), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := updateConfigPort(cfg3, 9000); err != nil {
+		t.Fatalf("updateConfigPort on inline table failed: %v", err)
+	}
+	got3, err := os.ReadFile(cfg3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got3), "[daemon]") {
+		t.Fatalf("unexpected duplicate [daemon] section appended for inline table:\n%s", string(got3))
+	}
+	var doc3 map[string]any
+	if err := toml.Unmarshal(got3, &doc3); err != nil {
+		t.Fatalf("updated inline-table TOML invalid: %v\n%s", err, string(got3))
+	}
+	daemonMap := doc3["daemon"].(map[string]any)
+	if daemonMap["host"] != "127.0.0.1" || daemonMap["port"] != int64(9000) {
+		t.Fatalf("inline table not updated cleanly: %#v\n%s", daemonMap, string(got3))
+	}
+	parsed3, err := loadConfig(cfg3)
+	if err != nil || parsed3.Daemon.Port != 9000 {
+		t.Fatalf("loadConfig failed on updated inline table: %+v err=%v", parsed3, err)
+	}
+
+	// Case 4: inline table missing target key -> inserts key inside `{ ... }`.
+	if err := updateConfigGPUPollInterval(cfg3, 120); err != nil {
+		t.Fatalf("updateConfigGPUPollInterval on inline table failed: %v", err)
+	}
+	parsed4, err := loadConfig(cfg3)
+	if err != nil || parsed4.Daemon.Port != 9000 || parsed4.Daemon.GPUPollInterval != 120 {
+		t.Fatalf("unexpected parsed config after inline-table gpu_poll_interval insert: %+v err=%v", parsed4, err)
 	}
 }

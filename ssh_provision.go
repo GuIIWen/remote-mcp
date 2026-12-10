@@ -147,21 +147,24 @@ fi
 }
 
 type localKnownHostsManager struct {
-	mu      sync.Mutex
-	path    string
-	confirm desktop.HostKeyConfirmFunc
+	mu          sync.Mutex
+	path        string
+	confirm     desktop.HostKeyConfirmFunc
+	confirmSlot chan struct{}
 }
 
 type localKnownHostsPool struct {
-	mu      sync.Mutex
-	byPath  map[string]*localKnownHostsManager
-	confirm desktop.HostKeyConfirmFunc
+	mu          sync.Mutex
+	byPath      map[string]*localKnownHostsManager
+	confirm     desktop.HostKeyConfirmFunc
+	confirmSlot chan struct{}
 }
 
 func newLocalKnownHostsPool(confirm desktop.HostKeyConfirmFunc) *localKnownHostsPool {
 	return &localKnownHostsPool{
-		byPath:  map[string]*localKnownHostsManager{},
-		confirm: confirm,
+		byPath:      map[string]*localKnownHostsManager{},
+		confirm:     confirm,
+		confirmSlot: make(chan struct{}, 1),
 	}
 }
 
@@ -176,62 +179,147 @@ func (p *localKnownHostsPool) forPath(path string) *localKnownHostsManager {
 	if mgr, ok := p.byPath[path]; ok {
 		return mgr
 	}
-	mgr := &localKnownHostsManager{path: path, confirm: p.confirm}
+	mgr := &localKnownHostsManager{path: path, confirm: p.confirm, confirmSlot: p.confirmSlot}
 	p.byPath[path] = mgr
 	return mgr
 }
 
+func (m *localKnownHostsManager) ensureConfirmSlotLocked() chan struct{} {
+	if m.confirmSlot == nil {
+		m.confirmSlot = make(chan struct{}, 1)
+	}
+	return m.confirmSlot
+}
+
+func (m *localKnownHostsManager) checkLocked(hostname string, remote net.Addr, key ssh.PublicKey) (matched bool, mismatch *knownhosts.KeyError, err error) {
+	check, err := knownhosts.New(m.path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil, nil
+		}
+		return false, nil, fmt.Errorf("读取 known_hosts 失败: %w", err)
+	}
+	checkErr := check(hostname, remote, key)
+	if checkErr == nil {
+		return true, nil, nil
+	}
+	var keyErr *knownhosts.KeyError
+	if !errors.As(checkErr, &keyErr) {
+		return false, nil, fmt.Errorf("校验 known_hosts 失败: %w", checkErr)
+	}
+	if len(keyErr.Want) > 0 {
+		return false, keyErr, nil
+	}
+	return false, nil, nil
+}
+
 func (m *localKnownHostsManager) callback(ctx context.Context, targetLabel string, onPrompt func(waiting bool)) ssh.HostKeyCallback {
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
-		m.mu.Lock()
-		defer m.mu.Unlock()
-
 		endpoint := knownhosts.Normalize(hostname)
-		check, err := knownhosts.New(m.path)
-		if err == nil {
-			checkErr := check(hostname, remote, key)
-			if checkErr == nil {
-				return nil
+
+		m.mu.Lock()
+		slot := m.ensureConfirmSlotLocked()
+		matched, keyErr, err := m.checkLocked(hostname, remote, key)
+		if err != nil {
+			m.mu.Unlock()
+			return err
+		}
+		if matched {
+			m.mu.Unlock()
+			return nil
+		}
+		if keyErr == nil {
+			// accept-new: first-time host key is recorded automatically.
+			appendErr := m.appendKey(endpoint, key)
+			m.mu.Unlock()
+			if appendErr != nil {
+				return fmt.Errorf("写入 known_hosts 失败: %w", appendErr)
 			}
-			var keyErr *knownhosts.KeyError
-			if !errors.As(checkErr, &keyErr) {
-				return fmt.Errorf("校验 known_hosts 失败: %w", checkErr)
+			return nil
+		}
+		oldFP := ""
+		if keyErr.Want[0].Key != nil {
+			oldFP = ssh.FingerprintSHA256(keyErr.Want[0].Key)
+		}
+		m.mu.Unlock()
+
+		// Release m.mu and pause handshake timeout BEFORE waiting on the
+		// confirmation dialog slot so sibling nodes can check known_hosts
+		// immediately and queued dialogs do not exhaust handshake timeouts.
+		prompting := false
+		startPrompt := func() {
+			if !prompting && onPrompt != nil {
+				prompting = true
+				onPrompt(true)
 			}
-			if len(keyErr.Want) > 0 {
-				oldFP := ""
-				if keyErr.Want[0].Key != nil {
-					oldFP = ssh.FingerprintSHA256(keyErr.Want[0].Key)
-				}
-				newFP := ssh.FingerprintSHA256(key)
-				if onPrompt != nil {
-					onPrompt(true)
-					defer onPrompt(false)
-				}
-				if m.confirm == nil || !m.confirm(ctx, desktop.HostKeyMismatch{
-					Target:         targetLabel,
-					Endpoint:       endpoint,
-					Location:       m.path,
-					OldFingerprint: oldFP,
-					NewFingerprint: newFP,
-				}) {
-					return errors.New("主机指纹已变更，用户拒绝连接")
-				}
-				removeLines := make(map[int]bool, len(keyErr.Want))
-				for _, w := range keyErr.Want {
-					if w.Line > 0 {
-						removeLines[w.Line] = true
-					}
-				}
-				if err := m.replaceLines(removeLines, endpoint, remote, key); err != nil {
-					return fmt.Errorf("更新 known_hosts 指纹失败: %w", err)
-				}
-				return nil
+		}
+		stopPrompt := func() {
+			if prompting && onPrompt != nil {
+				prompting = false
+				onPrompt(false)
 			}
-		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("读取 known_hosts 失败: %w", err)
+		}
+		defer stopPrompt()
+
+		startPrompt()
+		if err := take(ctx, slot); err != nil {
+			return err
 		}
 
-		// accept-new: first-time host key is recorded automatically.
+		// Re-check under m.mu in case a sibling goroutine already approved this host.
+		m.mu.Lock()
+		matched, freshErr, checkErr := m.checkLocked(hostname, remote, key)
+		m.mu.Unlock()
+		if checkErr != nil {
+			<-slot
+			return checkErr
+		}
+		if matched {
+			<-slot
+			stopPrompt()
+			return nil
+		}
+		if freshErr != nil && len(freshErr.Want) > 0 && freshErr.Want[0].Key != nil {
+			oldFP = ssh.FingerprintSHA256(freshErr.Want[0].Key)
+		}
+		newFP := ssh.FingerprintSHA256(key)
+		accepted := m.confirm != nil && m.confirm(ctx, desktop.HostKeyMismatch{
+			Target:         targetLabel,
+			Endpoint:       endpoint,
+			Location:       m.path,
+			OldFingerprint: oldFP,
+			NewFingerprint: newFP,
+		})
+		<-slot
+		stopPrompt()
+
+		if !accepted {
+			return errors.New("主机指纹已变更，用户拒绝连接")
+		}
+
+		// Re-acquire m.mu and re-read known_hosts so line numbers reflect any
+		// concurrent updates performed while waiting for operator approval.
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		matched, finalErr, checkErr := m.checkLocked(hostname, remote, key)
+		if checkErr != nil {
+			return checkErr
+		}
+		if matched {
+			return nil
+		}
+		if finalErr != nil && len(finalErr.Want) > 0 {
+			removeLines := make(map[int]bool, len(finalErr.Want))
+			for _, w := range finalErr.Want {
+				if w.Line > 0 {
+					removeLines[w.Line] = true
+				}
+			}
+			if err := m.replaceLines(removeLines, endpoint, remote, key); err != nil {
+				return fmt.Errorf("更新 known_hosts 指纹失败: %w", err)
+			}
+			return nil
+		}
 		if err := m.appendKey(endpoint, key); err != nil {
 			return fmt.Errorf("写入 known_hosts 失败: %w", err)
 		}
@@ -268,64 +356,133 @@ func (m *localKnownHostsManager) replaceLines(remove map[int]bool, endpoint stri
 			candidates = append(candidates, r)
 		}
 	}
-	lines := strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+	out, err := replaceKnownHostsContent(string(raw), remove, candidates, []string{endpoint}, key)
+	if err != nil {
+		return err
+	}
+	return atomicConfigWrite(m.path, []byte(out))
+}
+
+// replaceKnownHostsContent removes conflicting host entries for candidates while
+// preserving sibling hosts on comma-separated lines, refuses to auto-delete
+// shared wildcard patterns, and appends the new host key line. When removeLines
+// is non-nil only those 1-based line numbers are processed; when nil all lines
+// matching candidates are processed.
+func replaceKnownHostsContent(raw string, removeLines map[int]bool, candidates, newSpecs []string, key ssh.PublicKey) (string, error) {
+	lines := strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n")
 	var kept []string
 	for i, line := range lines {
 		if i == len(lines)-1 && line == "" {
 			continue
 		}
-		if remove[i+1] {
-			if rebuilt, keep := stripKnownHostFromLine(line, candidates); keep {
+		if removeLines != nil {
+			if !removeLines[i+1] {
+				kept = append(kept, line)
+				continue
+			}
+			rebuilt, keep, err := stripKnownHostFromLine(line, candidates, true)
+			if err != nil {
+				return "", err
+			}
+			if keep {
 				kept = append(kept, rebuilt)
 			}
 			continue
 		}
-		kept = append(kept, line)
+		rebuilt, keep, err := stripKnownHostFromLine(line, candidates, false)
+		if err != nil {
+			return "", err
+		}
+		if keep {
+			kept = append(kept, rebuilt)
+		}
 	}
-	kept = append(kept, knownhosts.Line([]string{endpoint}, key))
-	out := strings.Join(kept, "\n") + "\n"
-	return atomicConfigWrite(m.path, []byte(out))
+	kept = append(kept, knownhosts.Line(newSpecs, key))
+	return strings.Join(kept, "\n") + "\n", nil
 }
 
-func stripKnownHostFromLine(line string, candidates []string) (string, bool) {
+func stripKnownHostFromLine(line string, candidates []string, explicitTarget bool) (string, bool, error) {
 	rest := strings.TrimLeft(line, " \t")
 	if rest == "" || strings.HasPrefix(rest, "#") {
-		return "", false
+		if explicitTarget {
+			return "", false, nil
+		}
+		return line, true, nil
 	}
 	marker := ""
 	if strings.HasPrefix(rest, "@") {
 		ws := strings.IndexAny(rest, " \t")
 		if ws < 0 {
-			return "", false
+			if explicitTarget {
+				return "", false, nil
+			}
+			return line, true, nil
 		}
 		marker = rest[:ws]
 		rest = strings.TrimLeft(rest[ws:], " \t")
 	}
 	ws := strings.IndexAny(rest, " \t")
 	if ws <= 0 {
-		return "", false
+		if explicitTarget {
+			return "", false, nil
+		}
+		return line, true, nil
 	}
 	hostsField := rest[:ws]
 	tail := rest[ws:]
 
 	tokens := strings.Split(hostsField, ",")
+	// Respect OpenSSH !pattern negations: a candidate negated on this line does
+	// not match this entry.
+	activeCandidates := make([]string, 0, len(candidates))
+	for _, cand := range candidates {
+		if cand == "" {
+			continue
+		}
+		negated := false
+		for _, rawTok := range tokens {
+			tok := strings.TrimSpace(rawTok)
+			if strings.HasPrefix(tok, "!") && knownHostTokenMatches(tok[1:], cand) {
+				negated = true
+				break
+			}
+		}
+		if !negated {
+			activeCandidates = append(activeCandidates, cand)
+		}
+	}
+
 	kept := make([]string, 0, len(tokens))
 	removedAny := false
+	hasPositiveKept := false
 	for _, tok := range tokens {
-		if knownHostTokenMatchesAny(tok, candidates) {
+		trimmedTok := strings.TrimSpace(tok)
+		if knownHostTokenMatchesAny(trimmedTok, activeCandidates) {
+			if strings.ContainsAny(trimmedTok, "*?") {
+				return "", false, fmt.Errorf("known_hosts 冲突条目包含共享通配符规则 %q，为避免误删其他主机指纹，请手动更新 known_hosts", trimmedTok)
+			}
 			removedAny = true
 			continue
 		}
 		kept = append(kept, tok)
+		if trimmedTok != "" && !strings.HasPrefix(trimmedTok, "!") {
+			hasPositiveKept = true
+		}
 	}
-	if !removedAny || len(kept) == 0 {
-		return "", false
+	if !removedAny {
+		if !explicitTarget {
+			return line, true, nil
+		}
+		return "", false, nil
+	}
+	if !hasPositiveKept {
+		return "", false, nil
 	}
 	hostPart := strings.Join(kept, ",")
 	if marker != "" {
-		return marker + " " + hostPart + tail, true
+		return marker + " " + hostPart + tail, true, nil
 	}
-	return hostPart + tail, true
+	return hostPart + tail, true, nil
 }
 
 func knownHostTokenMatchesAny(tok string, candidates []string) bool {
@@ -829,22 +986,29 @@ func checkBastionKnownHost(ctx context.Context, link *poolLink, target resolvedH
 
 func replaceBastionKnownHost(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKey ssh.PublicKey) error {
 	specs := bastionKnownHostSpecs(target)
-	var lines []string
-	lines = append(lines,
-		`set -e`,
-		`umask 077`,
-		`mkdir -p "$HOME/.ssh"`,
-		`f="$HOME/.ssh/known_hosts"`,
-		`touch "$f"`,
-		`chmod 600 "$f"`,
-	)
-	for _, spec := range specs {
-		lines = append(lines, fmt.Sprintf(`ssh-keygen -R %s -f "$f" >/dev/null 2>&1 || true`, shellQuote(spec)))
+	readCmd := `f="$HOME/.ssh/known_hosts"; if [ -f "$f" ]; then cat -- "$f"; fi`
+	existing, stderr, code, err := runOnBastionLink(ctx, link, readCmd, "", 10*time.Second)
+	if err != nil {
+		return err
 	}
-	lines = append(lines, `if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then printf '\n' >> "$f"; fi`)
-	keyLine := knownhosts.Line(specs, serverKey)
-	lines = append(lines, fmt.Sprintf(`printf '%%s\n' %s >> "$f"`, shellQuote(keyLine)))
-	_, stderr, code, err := runOnBastionLink(ctx, link, "sh -s", strings.Join(lines, "\n")+"\n", 10*time.Second)
+	if code != 0 {
+		return fmt.Errorf("读取跳板机 known_hosts 失败: %s", strings.TrimSpace(stderr))
+	}
+	updated, err := replaceKnownHostsContent(existing, nil, specs, specs, serverKey)
+	if err != nil {
+		return fmt.Errorf("更新跳板机 known_hosts 失败: %w", err)
+	}
+	writeScript := `set -e
+umask 077
+mkdir -p "$HOME/.ssh"
+f="$HOME/.ssh/known_hosts"
+tmp=$(mktemp "$HOME/.ssh/.known_hosts.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+cat > "$tmp"
+chmod 600 "$tmp"
+mv -f -- "$tmp" "$f"
+`
+	_, stderr, code, err = runOnBastionLink(ctx, link, "sh -c "+shellQuote(writeScript), updated, 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -1124,7 +1288,7 @@ func (b *desktopBackend) SetupSSHKeys(
 		bastionLink   *poolLink
 		bastionPubKey string
 		bastionName   string
-		bastionMu     sync.Mutex
+		bastionSync   = newBastionKnownHostsSync()
 	)
 
 	if req.Mode == sshModeLocalDirect || req.Mode == sshModeLocalBastion {
@@ -1197,7 +1361,7 @@ func (b *desktopBackend) SetupSSHKeys(
 			res := b.provisionOneTarget(
 				ctx, cfg, explicitPorts, req, t,
 				localSigner, localPubLine, localKHPool,
-				bastionName, bastionLink, bastionPubKey, &bastionMu, confirm,
+				bastionName, bastionLink, bastionPubKey, bastionSync, confirm,
 			)
 			mu.Lock()
 			if res.OK {
@@ -1254,7 +1418,7 @@ func (b *desktopBackend) provisionOneTarget(
 	bastionName string,
 	bastionLink *poolLink,
 	bastionPubKey string,
-	bastionMu *sync.Mutex,
+	bastionSync *bastionKnownHostsSync,
 	confirm desktop.HostKeyConfirmFunc,
 ) desktop.SSHKeyTargetResult {
 	existing, hasExisting := cfg.Nodes[t.Alias]
@@ -1375,9 +1539,7 @@ func (b *desktopBackend) provisionOneTarget(
 			return res
 		}
 		if strings.Contains(stderr, "REMOTE HOST IDENTIFICATION HAS CHANGED") {
-			bastionMu.Lock()
-			accepted, replaceErr := handleBastionHostKeyMismatch(ctx, bastionLink, bastionName, label, resolved, confirm)
-			bastionMu.Unlock()
+			accepted, replaceErr := handleBastionHostKeyMismatch(ctx, bastionSync, bastionLink, bastionName, label, resolved, confirm)
 			if replaceErr != nil {
 				res.Error = replaceErr.Error()
 				return res
@@ -1401,35 +1563,7 @@ func (b *desktopBackend) provisionOneTarget(
 		// Primary path: pure-Go SSH via bastion TCP tunnel, injecting bastion's public key.
 		endpoint := net.JoinHostPort(resolved.hostname, strconv.Itoa(resolved.port))
 		buildVerifyBastion := func(onPrompt func(waiting bool)) ssh.HostKeyCallback {
-			return func(_ string, _ net.Addr, key ssh.PublicKey) error {
-				bastionMu.Lock()
-				defer bastionMu.Unlock()
-				matched, oldFP, checkErr := checkBastionKnownHost(ctx, bastionLink, resolved, key)
-				if checkErr != nil {
-					return checkErr
-				}
-				if matched {
-					return nil
-				}
-				if oldFP != "" {
-					newFP := ssh.FingerprintSHA256(key)
-					if onPrompt != nil {
-						onPrompt(true)
-						defer onPrompt(false)
-					}
-					if confirm == nil || !confirm(ctx, desktop.HostKeyMismatch{
-						Target:         label,
-						Endpoint:       bastionKnownHostSpec(resolved.hostname, resolved.port),
-						Location:       "跳板机 " + bastionName + " (~/.ssh/known_hosts)",
-						OldFingerprint: oldFP,
-						NewFingerprint: newFP,
-					}) {
-						return errors.New("跳板机主机指纹已变更，用户拒绝连接")
-					}
-					return replaceBastionKnownHost(ctx, bastionLink, resolved, key)
-				}
-				return appendBastionKnownHost(ctx, bastionLink, resolved, key)
-			}
+			return bastionSync.callback(ctx, bastionLink, bastionName, label, resolved, confirm, onPrompt)
 		}
 
 		injectState := ""
@@ -1454,9 +1588,7 @@ func (b *desktopBackend) provisionOneTarget(
 			// run PTY injection directly on the bastion.
 			ptyState, ptyErr := injectBastionKeyViaPTY(ctx, bastionLink, resolved, password, bastionPubKey)
 			if ptyErr != nil && strings.Contains(ptyErr.Error(), "REMOTE HOST IDENTIFICATION HAS CHANGED") {
-				bastionMu.Lock()
-				accepted, replaceErr := handleBastionHostKeyMismatch(ctx, bastionLink, bastionName, label, resolved, confirm)
-				bastionMu.Unlock()
+				accepted, replaceErr := handleBastionHostKeyMismatch(ctx, bastionSync, bastionLink, bastionName, label, resolved, confirm)
 				if replaceErr != nil {
 					res.Error = replaceErr.Error()
 					return res
@@ -1493,8 +1625,115 @@ func (b *desktopBackend) provisionOneTarget(
 	return res
 }
 
+type bastionKnownHostsSync struct {
+	mu          sync.Mutex
+	confirmSlot chan struct{}
+}
+
+func newBastionKnownHostsSync() *bastionKnownHostsSync {
+	return &bastionKnownHostsSync{confirmSlot: make(chan struct{}, 1)}
+}
+
+func (s *bastionKnownHostsSync) ensureConfirmSlotLocked() chan struct{} {
+	if s.confirmSlot == nil {
+		s.confirmSlot = make(chan struct{}, 1)
+	}
+	return s.confirmSlot
+}
+
+func (s *bastionKnownHostsSync) callback(
+	ctx context.Context,
+	link *poolLink,
+	bastionName, label string,
+	resolved resolvedHopTarget,
+	confirm desktop.HostKeyConfirmFunc,
+	onPrompt func(waiting bool),
+) ssh.HostKeyCallback {
+	return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+		s.mu.Lock()
+		slot := s.ensureConfirmSlotLocked()
+		matched, oldFP, checkErr := checkBastionKnownHost(ctx, link, resolved, key)
+		if checkErr != nil {
+			s.mu.Unlock()
+			return checkErr
+		}
+		if matched {
+			s.mu.Unlock()
+			return nil
+		}
+		if oldFP == "" {
+			err := appendBastionKnownHost(ctx, link, resolved, key)
+			s.mu.Unlock()
+			return err
+		}
+		s.mu.Unlock()
+
+		prompting := false
+		startPrompt := func() {
+			if !prompting && onPrompt != nil {
+				prompting = true
+				onPrompt(true)
+			}
+		}
+		stopPrompt := func() {
+			if prompting && onPrompt != nil {
+				prompting = false
+				onPrompt(false)
+			}
+		}
+		defer stopPrompt()
+
+		startPrompt()
+		if err := take(ctx, slot); err != nil {
+			return err
+		}
+
+		s.mu.Lock()
+		matched, freshOldFP, checkErr := checkBastionKnownHost(ctx, link, resolved, key)
+		s.mu.Unlock()
+		if checkErr != nil {
+			<-slot
+			return checkErr
+		}
+		if matched {
+			<-slot
+			stopPrompt()
+			return nil
+		}
+		if freshOldFP != "" {
+			oldFP = freshOldFP
+		}
+		newFP := ssh.FingerprintSHA256(key)
+		accepted := confirm != nil && confirm(ctx, desktop.HostKeyMismatch{
+			Target:         label,
+			Endpoint:       bastionKnownHostSpec(resolved.hostname, resolved.port),
+			Location:       "跳板机 " + bastionName + " (~/.ssh/known_hosts)",
+			OldFingerprint: oldFP,
+			NewFingerprint: newFP,
+		})
+		<-slot
+		stopPrompt()
+
+		if !accepted {
+			return errors.New("跳板机主机指纹已变更，用户拒绝连接")
+		}
+
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		matched, _, checkErr = checkBastionKnownHost(ctx, link, resolved, key)
+		if checkErr != nil {
+			return checkErr
+		}
+		if matched {
+			return nil
+		}
+		return replaceBastionKnownHost(ctx, link, resolved, key)
+	}
+}
+
 func handleBastionHostKeyMismatch(
 	ctx context.Context,
+	bastionSync *bastionKnownHostsSync,
 	link *poolLink,
 	bastionName, label string,
 	target resolvedHopTarget,
@@ -1504,16 +1743,53 @@ func handleBastionHostKeyMismatch(
 	if err != nil {
 		return false, err
 	}
-	_, oldFP, _ := checkBastionKnownHost(ctx, link, target, newKey)
+	bastionSync.mu.Lock()
+	slot := bastionSync.ensureConfirmSlotLocked()
+	matched, oldFP, checkErr := checkBastionKnownHost(ctx, link, target, newKey)
+	bastionSync.mu.Unlock()
+	if checkErr != nil {
+		return false, checkErr
+	}
+	if matched {
+		return true, nil
+	}
+	if err := take(ctx, slot); err != nil {
+		return false, err
+	}
+	bastionSync.mu.Lock()
+	matched, freshOldFP, checkErr := checkBastionKnownHost(ctx, link, target, newKey)
+	bastionSync.mu.Unlock()
+	if checkErr != nil {
+		<-slot
+		return false, checkErr
+	}
+	if matched {
+		<-slot
+		return true, nil
+	}
+	if freshOldFP != "" {
+		oldFP = freshOldFP
+	}
 	newFP := ssh.FingerprintSHA256(newKey)
-	if confirm == nil || !confirm(ctx, desktop.HostKeyMismatch{
+	accepted := confirm != nil && confirm(ctx, desktop.HostKeyMismatch{
 		Target:         label,
 		Endpoint:       bastionKnownHostSpec(target.hostname, target.port),
 		Location:       "跳板机 " + bastionName + " (~/.ssh/known_hosts)",
 		OldFingerprint: oldFP,
 		NewFingerprint: newFP,
-	}) {
+	})
+	<-slot
+	if !accepted {
 		return false, nil
+	}
+	bastionSync.mu.Lock()
+	defer bastionSync.mu.Unlock()
+	matched, _, checkErr = checkBastionKnownHost(ctx, link, target, newKey)
+	if checkErr != nil {
+		return false, checkErr
+	}
+	if matched {
+		return true, nil
 	}
 	if err := replaceBastionKnownHost(ctx, link, target, newKey); err != nil {
 		return false, err

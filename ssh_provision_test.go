@@ -1035,3 +1035,367 @@ func TestRunOnBastionLinkNewSessionTimeoutAndPTYAcceptNewFallback(t *testing.T) 
 		}
 	})
 }
+
+func startMockSSHWithHostKey(t *testing.T, wantUser, wantPassword string) (addr string, hostKey ssh.PublicKey) {
+	t.Helper()
+	hostSigner := testGenerateSigner(t)
+	srvCfg := &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			if c.User() == wantUser && string(pass) == wantPassword {
+				return nil, nil
+			}
+			return nil, errors.New("unauthorized")
+		},
+	}
+	srvCfg.AddHostKey(hostSigner)
+	ln := loopbackListener(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				sConn, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sConn.Close()
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "session" {
+						_ = ch.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					go func(nc ssh.NewChannel) {
+						channel, creqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						defer channel.Close()
+						for req := range creqs {
+							if req.Type == "exec" {
+								_ = req.Reply(true, nil)
+								_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+								return
+							}
+							if req.WantReply {
+								_ = req.Reply(false, nil)
+							}
+						}
+					}(ch)
+				}
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), hostSigner.PublicKey()
+}
+
+func TestLocalKnownHostsConfirmDoesNotExhaustSiblingHandshakeTimeout(t *testing.T) {
+	addrA, keyA := startMockSSHWithHostKey(t, "tester", "pw")
+	addrB, keyB := startMockSSHWithHostKey(t, "tester", "pw")
+	wrongKeyA := testGenerateSigner(t).PublicKey()
+	wrongKeyB := testGenerateSigner(t).PublicKey()
+
+	t.Run("trusted sibling succeeds while peer waits on 350ms confirm", func(t *testing.T) {
+		khPath := filepath.Join(t.TempDir(), "known_hosts")
+		initial := knownhosts.Line([]string{knownhosts.Normalize(addrA)}, wrongKeyA) + "\n" +
+			knownhosts.Line([]string{knownhosts.Normalize(addrB)}, keyB) + "\n"
+		if err := os.WriteFile(khPath, []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		confirmStarted := make(chan struct{})
+		pool := newLocalKnownHostsPool(func(_ context.Context, _ desktop.HostKeyMismatch) bool {
+			close(confirmStarted)
+			time.Sleep(350 * time.Millisecond)
+			return true
+		})
+		mgr := pool.forPath(khPath)
+		dial := func(ctx context.Context, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", addr)
+		}
+
+		var wg sync.WaitGroup
+		var errA, errB error
+		var durB time.Duration
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, errA = dialAndRunSSH(
+				context.Background(), dial, addrA, "tester", oneShotPasswordAuth("pw"),
+				func(onPrompt func(bool)) ssh.HostKeyCallback {
+					return mgr.callback(context.Background(), "node-a", onPrompt)
+				},
+				"true", "", 150*time.Millisecond,
+			)
+		}()
+
+		<-confirmStarted
+		startB := time.Now()
+		_, errB = dialAndRunSSH(
+			context.Background(), dial, addrB, "tester", oneShotPasswordAuth("pw"),
+			func(onPrompt func(bool)) ssh.HostKeyCallback {
+				return mgr.callback(context.Background(), "node-b", onPrompt)
+			},
+			"true", "", 150*time.Millisecond,
+		)
+		durB = time.Since(startB)
+		wg.Wait()
+
+		if errA != nil {
+			t.Fatalf("node-a failed despite prompt pause: %v", errA)
+		}
+		if errB != nil {
+			t.Fatalf("trusted sibling node-b timed out/failed while node-a waited on confirm: %v", errB)
+		}
+		if durB >= 300*time.Millisecond {
+			t.Fatalf("trusted sibling node-b was blocked behind node-a's confirm dialog (%v)", durB)
+		}
+	})
+
+	t.Run("two mismatched siblings both pause handshake timers and succeed", func(t *testing.T) {
+		khPath := filepath.Join(t.TempDir(), "known_hosts")
+		initial := knownhosts.Line([]string{knownhosts.Normalize(addrA)}, wrongKeyA) + "\n" +
+			knownhosts.Line([]string{knownhosts.Normalize(addrB)}, wrongKeyB) + "\n"
+		if err := os.WriteFile(khPath, []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		var confirmMu sync.Mutex
+		var activeConfirms, maxConcurrentConfirms int
+		pool := newLocalKnownHostsPool(func(_ context.Context, _ desktop.HostKeyMismatch) bool {
+			confirmMu.Lock()
+			activeConfirms++
+			if activeConfirms > maxConcurrentConfirms {
+				maxConcurrentConfirms = activeConfirms
+			}
+			confirmMu.Unlock()
+			time.Sleep(350 * time.Millisecond)
+			confirmMu.Lock()
+			activeConfirms--
+			confirmMu.Unlock()
+			return true
+		})
+		mgr := pool.forPath(khPath)
+		dial := func(ctx context.Context, addr string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: time.Second}).DialContext(ctx, "tcp", addr)
+		}
+
+		var wg sync.WaitGroup
+		var errA, errB error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, errA = dialAndRunSSH(
+				context.Background(), dial, addrA, "tester", oneShotPasswordAuth("pw"),
+				func(onPrompt func(bool)) ssh.HostKeyCallback {
+					return mgr.callback(context.Background(), "node-a", onPrompt)
+				},
+				"true", "", 150*time.Millisecond,
+			)
+		}()
+		go func() {
+			defer wg.Done()
+			_, errB = dialAndRunSSH(
+				context.Background(), dial, addrB, "tester", oneShotPasswordAuth("pw"),
+				func(onPrompt func(bool)) ssh.HostKeyCallback {
+					return mgr.callback(context.Background(), "node-b", onPrompt)
+				},
+				"true", "", 150*time.Millisecond,
+			)
+		}()
+		wg.Wait()
+
+		if errA != nil || errB != nil {
+			t.Fatalf("concurrent mismatched nodes failed (timeout?): errA=%v errB=%v", errA, errB)
+		}
+		if maxConcurrentConfirms != 1 {
+			t.Fatalf("expected serialized confirm dialogs (max=1), got %d", maxConcurrentConfirms)
+		}
+		check, err := knownhosts.New(khPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := check(addrA, &net.TCPAddr{IP: net.ParseIP("127.0.0.1")}, keyA); err != nil {
+			t.Fatalf("srvA not updated in known_hosts: %v", err)
+		}
+		if err := check(addrB, &net.TCPAddr{IP: net.ParseIP("127.0.0.1")}, keyB); err != nil {
+			t.Fatalf("srvB not updated in known_hosts: %v", err)
+		}
+	})
+}
+
+func TestLocalKnownHostsRefusesWildcardDeletion(t *testing.T) {
+	dir := t.TempDir()
+	khPath := filepath.Join(dir, "known_hosts")
+	oldKey := testGenerateSigner(t).PublicKey()
+	newKey := testGenerateSigner(t).PublicKey()
+
+	initial := knownhosts.Line([]string{"*.example.com"}, oldKey) + "\n"
+	if err := os.WriteFile(khPath, []byte(initial), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := &localKnownHostsManager{
+		path:    khPath,
+		confirm: func(context.Context, desktop.HostKeyMismatch) bool { return true },
+	}
+	cb := mgr.callback(context.Background(), "app", nil)
+	err := cb("app.example.com:22", &net.TCPAddr{IP: net.ParseIP("10.20.30.40"), Port: 22}, newKey)
+	if err == nil || !strings.Contains(err.Error(), "通配符") {
+		t.Fatalf("expected wildcard refusal error, got: %v", err)
+	}
+	after, readErr := os.ReadFile(khPath)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if string(after) != initial {
+		t.Fatalf("known_hosts was modified despite wildcard refusal:\ngot:\n%s\nwant:\n%s", string(after), initial)
+	}
+}
+
+func TestBastionReplaceKnownHostPreservesSiblingsAndRefusesWildcards(t *testing.T) {
+	oldKey := testGenerateSigner(t).PublicKey()
+	newKey := testGenerateSigner(t).PublicKey()
+
+	var mu sync.Mutex
+	khContent := knownhosts.Line([]string{"hosta.local", "hostb.local"}, oldKey) + "\n" +
+		knownhosts.Line([]string{"other.local"}, oldKey) + "\n"
+	writeCount := 0
+	sawKeygenR := false
+
+	hostSigner := testGenerateSigner(t)
+	srvCfg := &ssh.ServerConfig{NoClientAuth: true}
+	srvCfg.AddHostKey(hostSigner)
+	ln := loopbackListener(t)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				sConn, chans, reqs, err := ssh.NewServerConn(conn, srvCfg)
+				if err != nil {
+					return
+				}
+				defer sConn.Close()
+				go ssh.DiscardRequests(reqs)
+				for ch := range chans {
+					if ch.ChannelType() != "session" {
+						_ = ch.Reject(ssh.UnknownChannelType, "unsupported")
+						continue
+					}
+					go func(nc ssh.NewChannel) {
+						channel, creqs, err := nc.Accept()
+						if err != nil {
+							return
+						}
+						defer channel.Close()
+						for req := range creqs {
+							if req.Type != "exec" {
+								if req.WantReply {
+									_ = req.Reply(false, nil)
+								}
+								continue
+							}
+							var p struct{ Command string }
+							_ = ssh.Unmarshal(req.Payload, &p)
+							_ = req.Reply(true, nil)
+							mu.Lock()
+							if strings.Contains(p.Command, "ssh-keygen -R") {
+								sawKeygenR = true
+							}
+							if strings.Contains(p.Command, "mktemp") {
+								mu.Unlock()
+								stdinData, _ := io.ReadAll(channel)
+								mu.Lock()
+								khContent = string(stdinData)
+								writeCount++
+								mu.Unlock()
+							} else {
+								out := khContent
+								mu.Unlock()
+								_, _ = io.WriteString(channel, out)
+							}
+							_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+							return
+						}
+					}(ch)
+				}
+			}(c)
+		}
+	}()
+
+	raw, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cc, chans, reqs, err := ssh.NewClientConn(raw, ln.Addr().String(), &ssh.ClientConfig{
+		User:            "bastion",
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := ssh.NewClient(cc, chans, reqs)
+	defer client.Close()
+	link := &poolLink{client: client, raw: raw, closed: make(chan struct{})}
+
+	// Case 1: comma-separated sibling hosta.local,hostb.local -> removes only hosta.local.
+	targetA := resolvedHopTarget{sshTarget: "hosta.local", hostname: "hosta.local", port: 22}
+	if err := replaceBastionKnownHost(context.Background(), link, targetA, newKey); err != nil {
+		t.Fatalf("replaceBastionKnownHost failed: %v", err)
+	}
+	mu.Lock()
+	afterCase1 := khContent
+	usedKeygenR := sawKeygenR
+	writesAfter1 := writeCount
+	mu.Unlock()
+
+	if usedKeygenR {
+		t.Fatal("replaceBastionKnownHost must not call ssh-keygen -R")
+	}
+	if writesAfter1 != 1 {
+		t.Fatalf("expected 1 atomic write, got %d", writesAfter1)
+	}
+	tmpKH := filepath.Join(t.TempDir(), "bastion_known_hosts")
+	if err := os.WriteFile(tmpKH, []byte(afterCase1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check, err := knownhosts.New(tmpKH)
+	if err != nil {
+		t.Fatalf("knownhosts.New failed on updated bastion known_hosts: %v\n%s", err, afterCase1)
+	}
+	if err := check("hosta.local:22", &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 22}, newKey); err != nil {
+		t.Fatalf("hosta.local should validate with newKey: %v", err)
+	}
+	if err := check("hostb.local:22", &net.TCPAddr{IP: net.ParseIP("10.0.0.2"), Port: 22}, oldKey); err != nil {
+		t.Fatalf("sibling hostb.local lost its oldKey entry: %v\n%s", err, afterCase1)
+	}
+	if err := check("other.local:22", &net.TCPAddr{IP: net.ParseIP("10.0.0.3"), Port: 22}, oldKey); err != nil {
+		t.Fatalf("other.local lost its entry: %v", err)
+	}
+
+	// Case 2: wildcard rule *.example.com -> refuses auto-deletion without modifying bastion file.
+	wildInitial := knownhosts.Line([]string{"*.example.com"}, oldKey) + "\n"
+	mu.Lock()
+	khContent = wildInitial
+	mu.Unlock()
+
+	targetWild := resolvedHopTarget{sshTarget: "app.example.com", hostname: "app.example.com", port: 22}
+	err = replaceBastionKnownHost(context.Background(), link, targetWild, newKey)
+	if err == nil || !strings.Contains(err.Error(), "通配符") {
+		t.Fatalf("expected wildcard refusal error on bastion, got: %v", err)
+	}
+	mu.Lock()
+	afterCase2 := khContent
+	writesAfter2 := writeCount
+	mu.Unlock()
+	if writesAfter2 != writesAfter1 || afterCase2 != wildInitial {
+		t.Fatalf("bastion known_hosts was modified despite wildcard refusal: writes=%d content=%q", writesAfter2, afterCase2)
+	}
+}

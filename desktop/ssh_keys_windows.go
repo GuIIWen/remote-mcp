@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
@@ -116,18 +117,6 @@ func defaultKeyDisplayPath() string {
 func (a *application) openSSHKeySetup() {
 	status := a.backend.Status()
 	selectedAlias := a.selectedNode()
-	selectedRoute := ""
-	selectedBastion := ""
-	if selectedAlias != "" {
-		for _, n := range status.Nodes {
-			if n.Alias == selectedAlias {
-				selectedRoute = n.Route
-				selectedBastion = n.Bastion
-				break
-			}
-		}
-	}
-
 	var bastionChoices []string
 	for _, b := range status.Bastions {
 		bastionChoices = append(bastionChoices, b.Name)
@@ -163,6 +152,18 @@ func (a *application) openSSHKeySetup() {
 						})
 					}
 				}
+			}
+		}
+	}
+
+	selectedRoute := ""
+	selectedBastion := ""
+	if selectedAlias != "" {
+		for _, n := range status.Nodes {
+			if n.Alias == selectedAlias {
+				selectedRoute = n.Route
+				selectedBastion = n.Bastion
+				break
 			}
 		}
 	}
@@ -244,7 +245,21 @@ func (a *application) openSSHKeySetup() {
 		runMu     sync.Mutex
 		running   bool
 		runCancel context.CancelFunc
+		dlgClosed atomic.Bool
 	)
+
+	safeSync := func(fn func()) bool {
+		if dlgClosed.Load() || dlg == nil || dlg.IsDisposed() {
+			return false
+		}
+		dlg.Synchronize(func() {
+			if dlgClosed.Load() || dlg.IsDisposed() {
+				return
+			}
+			fn()
+		})
+		return true
+	}
 
 	currentMode := func() string {
 		idx := 0
@@ -439,11 +454,11 @@ func (a *application) openSSHKeySetup() {
 		updateFieldStates()
 
 		confirm := func(c context.Context, mismatch HostKeyMismatch) bool {
-			if c.Err() != nil {
+			if c.Err() != nil || dlgClosed.Load() {
 				return false
 			}
 			done := make(chan bool, 1)
-			dlg.Synchronize(func() {
+			ok := safeSync(func() {
 				oldFP := mismatch.OldFingerprint
 				if oldFP == "" {
 					oldFP = "（未读取到旧指纹）"
@@ -455,16 +470,19 @@ func (a *application) openSSHKeySetup() {
 				ans := walk.MsgBox(dlg, "主机指纹变更确认", body, walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2)
 				done <- (ans == walk.DlgCmdYes)
 			})
+			if !ok {
+				return false
+			}
 			select {
-			case ok := <-done:
-				return ok
+			case approved := <-done:
+				return approved
 			case <-c.Done():
 				return false
 			}
 		}
 
 		progress := func(res SSHKeyTargetResult) {
-			dlg.Synchronize(func() {
+			safeSync(func() {
 				if res.OK {
 					appendOutput(fmt.Sprintf("[OK]   %s — %s", res.Target, res.Detail))
 				} else {
@@ -476,7 +494,7 @@ func (a *application) openSSHKeySetup() {
 		go func() {
 			summary, err := a.backend.SetupSSHKeys(batchCtx, req, confirm, progress)
 			cancel()
-			dlg.Synchronize(func() {
+			safeSync(func() {
 				runMu.Lock()
 				running = false
 				runCancel = nil
@@ -703,13 +721,17 @@ func (a *application) openSSHKeySetup() {
 				*cancel = true
 				return
 			}
+			dlgClosed.Store(true)
 			if stopFn != nil {
 				stopFn()
 			}
+			return
 		}
+		dlgClosed.Store(true)
 	})
 
 	updateTargetCount()
 	updateFieldStates()
 	dlg.Run()
+	dlgClosed.Store(true)
 }

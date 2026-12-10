@@ -9,7 +9,6 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -151,7 +150,36 @@ type localKnownHostsManager struct {
 	confirm desktop.HostKeyConfirmFunc
 }
 
-func (m *localKnownHostsManager) callback(ctx context.Context, targetLabel string) ssh.HostKeyCallback {
+type localKnownHostsPool struct {
+	mu      sync.Mutex
+	byPath  map[string]*localKnownHostsManager
+	confirm desktop.HostKeyConfirmFunc
+}
+
+func newLocalKnownHostsPool(confirm desktop.HostKeyConfirmFunc) *localKnownHostsPool {
+	return &localKnownHostsPool{
+		byPath:  map[string]*localKnownHostsManager{},
+		confirm: confirm,
+	}
+}
+
+func (p *localKnownHostsPool) forPath(path string) *localKnownHostsManager {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		path = defaultLocalKnownHostsPath()
+	}
+	path = filepath.Clean(path)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if mgr, ok := p.byPath[path]; ok {
+		return mgr
+	}
+	mgr := &localKnownHostsManager{path: path, confirm: p.confirm}
+	p.byPath[path] = mgr
+	return mgr
+}
+
+func (m *localKnownHostsManager) callback(ctx context.Context, targetLabel string, onPrompt func(waiting bool)) ssh.HostKeyCallback {
 	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -173,6 +201,10 @@ func (m *localKnownHostsManager) callback(ctx context.Context, targetLabel strin
 					oldFP = ssh.FingerprintSHA256(keyErr.Want[0].Key)
 				}
 				newFP := ssh.FingerprintSHA256(key)
+				if onPrompt != nil {
+					onPrompt(true)
+					defer onPrompt(false)
+				}
 				if m.confirm == nil || !m.confirm(ctx, desktop.HostKeyMismatch{
 					Target:         targetLabel,
 					Endpoint:       endpoint,
@@ -283,23 +315,30 @@ func dialAndRunSSH(
 	dial func(context.Context, string) (net.Conn, error),
 	endpoint, user string,
 	auth []ssh.AuthMethod,
-	verify ssh.HostKeyCallback,
+	buildVerify func(onPrompt func(waiting bool)) ssh.HostKeyCallback,
 	command, stdin string,
 	timeout time.Duration,
 ) (string, error) {
-	connCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	raw, err := dial(connCtx, endpoint)
+	dialCtx, dialCancel := context.WithTimeout(ctx, timeout)
+	raw, err := dial(dialCtx, endpoint)
+	dialCancel()
 	if err != nil {
 		return "", err
 	}
-	stop := context.AfterFunc(connCtx, func() { _ = raw.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
 	defer func() {
 		stop()
 		_ = raw.Close()
 	}()
 	_ = raw.SetDeadline(time.Now().Add(timeout))
+	verify := buildVerify(func(waiting bool) {
+		if waiting {
+			// Pause network deadline while operator reviews host-key mismatch dialog.
+			_ = raw.SetDeadline(time.Time{})
+		} else {
+			_ = raw.SetDeadline(time.Now().Add(timeout))
+		}
+	})
 	transport, chans, reqs, err := ssh.NewClientConn(raw, endpoint, &ssh.ClientConfig{
 		User:            user,
 		Auth:            auth,
@@ -308,6 +347,7 @@ func dialAndRunSSH(
 	if err != nil {
 		return "", err
 	}
+	_ = raw.SetDeadline(time.Now().Add(timeout))
 	client := ssh.NewClient(transport, chans, reqs)
 	defer client.Close()
 
@@ -463,15 +503,28 @@ func bastionKnownHostSpec(host string, port int) string {
 	return host
 }
 
-// checkBastionKnownHost verifies the server key against the bastion's ~/.ssh/known_hosts.
-// Returns (matched, oldFingerprint, error).
-func checkBastionKnownHost(ctx context.Context, link *poolLink, host string, port int, serverKey ssh.PublicKey) (bool, string, error) {
-	spec := bastionKnownHostSpec(host, port)
-	// Query existing host keys for this host on the bastion.
-	cmd := fmt.Sprintf(`f="$HOME/.ssh/known_hosts"
-[ -f "$f" ] || exit 0
-ssh-keygen -F %s -f "$f" 2>/dev/null || true`, shellQuote(spec))
-	stdout, _, _, err := runOnBastionLink(ctx, link, cmd, "", 8*time.Second)
+func bastionKnownHostSpecs(target resolvedHopTarget) []string {
+	primary := bastionKnownHostSpec(target.hostname, target.port)
+	specs := []string{primary}
+	if target.sshTarget != "" && target.sshTarget != target.hostname {
+		alt := bastionKnownHostSpec(target.sshTarget, target.port)
+		if alt != primary {
+			specs = append(specs, alt)
+		}
+	}
+	return specs
+}
+
+// checkBastionKnownHost verifies the server key against the bastion's ~/.ssh/known_hosts
+// across both resolved hostname and SSH alias when they differ.
+func checkBastionKnownHost(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKey ssh.PublicKey) (bool, string, error) {
+	specs := bastionKnownHostSpecs(target)
+	var cmds []string
+	cmds = append(cmds, `f="$HOME/.ssh/known_hosts"`, `[ -f "$f" ] || exit 0`)
+	for _, spec := range specs {
+		cmds = append(cmds, fmt.Sprintf(`ssh-keygen -F %s -f "$f" 2>/dev/null || true`, shellQuote(spec)))
+	}
+	stdout, _, _, err := runOnBastionLink(ctx, link, strings.Join(cmds, "\n"), "", 8*time.Second)
 	if err != nil {
 		return false, "", err
 	}
@@ -510,22 +563,24 @@ ssh-keygen -F %s -f "$f" 2>/dev/null || true`, shellQuote(spec))
 	return false, oldFP, nil
 }
 
-func replaceBastionKnownHost(ctx context.Context, link *poolLink, host string, port int, serverKey ssh.PublicKey) error {
-	spec := bastionKnownHostSpec(host, port)
-	keyLine := knownhosts.Line([]string{spec}, serverKey)
-	script := fmt.Sprintf(`set -e
-umask 077
-mkdir -p "$HOME/.ssh"
-f="$HOME/.ssh/known_hosts"
-touch "$f"
-chmod 600 "$f"
-ssh-keygen -R %s -f "$f" >/dev/null 2>&1 || true
-if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then
-  printf '\n' >> "$f"
-fi
-printf '%%s\n' %s >> "$f"
-`, shellQuote(spec), shellQuote(keyLine))
-	_, stderr, code, err := runOnBastionLink(ctx, link, "sh -s", script, 10*time.Second)
+func replaceBastionKnownHost(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKey ssh.PublicKey) error {
+	specs := bastionKnownHostSpecs(target)
+	var lines []string
+	lines = append(lines,
+		`set -e`,
+		`umask 077`,
+		`mkdir -p "$HOME/.ssh"`,
+		`f="$HOME/.ssh/known_hosts"`,
+		`touch "$f"`,
+		`chmod 600 "$f"`,
+	)
+	for _, spec := range specs {
+		lines = append(lines, fmt.Sprintf(`ssh-keygen -R %s -f "$f" >/dev/null 2>&1 || true`, shellQuote(spec)))
+	}
+	lines = append(lines, `if [ -s "$f" ] && [ -n "$(tail -c 1 "$f")" ]; then printf '\n' >> "$f"; fi`)
+	keyLine := knownhosts.Line(specs, serverKey)
+	lines = append(lines, fmt.Sprintf(`printf '%%s\n' %s >> "$f"`, shellQuote(keyLine)))
+	_, stderr, code, err := runOnBastionLink(ctx, link, "sh -s", strings.Join(lines, "\n")+"\n", 10*time.Second)
 	if err != nil {
 		return err
 	}
@@ -535,9 +590,9 @@ printf '%%s\n' %s >> "$f"
 	return nil
 }
 
-func appendBastionKnownHost(ctx context.Context, link *poolLink, host string, port int, serverKey ssh.PublicKey) error {
-	spec := bastionKnownHostSpec(host, port)
-	keyLine := knownhosts.Line([]string{spec}, serverKey)
+func appendBastionKnownHost(ctx context.Context, link *poolLink, target resolvedHopTarget, serverKey ssh.PublicKey) error {
+	specs := bastionKnownHostSpecs(target)
+	keyLine := knownhosts.Line(specs, serverKey)
 	script := fmt.Sprintf(`set -e
 umask 077
 mkdir -p "$HOME/.ssh"
@@ -560,28 +615,35 @@ printf '%%s\n' %s >> "$f"
 }
 
 func verifyBastionHopBatch(ctx context.Context, link *poolLink, target resolvedHopTarget) (string, int, error) {
-	args := []string{
-		"ssh",
-		"-o", "BatchMode=yes",
-		"-o", "ConnectTimeout=10",
-		"-o", "StrictHostKeyChecking=accept-new",
+	runWith := func(strictOpt string) (string, int, error) {
+		args := []string{
+			"ssh",
+			"-o", "BatchMode=yes",
+			"-o", "ConnectTimeout=10",
+			"-o", "StrictHostKeyChecking=" + strictOpt,
+		}
+		if target.port > 0 && target.port != 22 {
+			args = append(args, "-p", strconv.Itoa(target.port))
+		}
+		if target.user != "" {
+			args = append(args, "-l", shellQuote(target.user))
+		}
+		args = append(args, "--", shellQuote(target.sshTarget), "true")
+		_, stderr, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", sshProvisionTimeout)
+		return stderr, code, err
 	}
-	if target.port > 0 && target.port != 22 {
-		args = append(args, "-p", strconv.Itoa(target.port))
+	stderr, code, err := runWith("accept-new")
+	if err == nil && code != 0 && (strings.Contains(stderr, "Unsupported option") || strings.Contains(stderr, "Bad configuration option")) {
+		return runWith("yes")
 	}
-	if target.user != "" {
-		args = append(args, "-l", shellQuote(target.user))
-	}
-	args = append(args, "--", shellQuote(target.sshTarget), "true")
-	_, stderr, code, err := runOnBastionLink(ctx, link, strings.Join(args, " "), "", sshProvisionTimeout)
 	return stderr, code, err
 }
 
 func injectBastionKeyViaPTY(ctx context.Context, link *poolLink, target resolvedHopTarget, password, pubLine string) (string, error) {
-	// Fallback when bastion disables AllowTcpForwarding: pass password and pubkey via stdin (never argv).
-	pyScript := `import os, pty, select, subprocess, sys, time
-pw = sys.stdin.readline().rstrip("\r\n")
-pub = sys.stdin.readline().rstrip("\r\n")
+	// Fallback when bastion disables AllowTcpForwarding: pass base64-encoded password and pubkey via stdin (never argv).
+	pyScript := `import base64, os, pty, select, subprocess, sys, time
+pw = base64.b64decode(sys.stdin.readline().strip()).decode("utf-8")
+pub = base64.b64decode(sys.stdin.readline().strip()).decode("utf-8")
 host = sys.argv[1]
 port = sys.argv[2]
 user = sys.argv[3]
@@ -593,7 +655,14 @@ remote_cmd = (
     "else [ -s \"$f\" ] && [ -n \"$(tail -c 1 \"$f\")\" ] && printf '\\n' >> \"$f\"; "
     "printf '%s\\n' \"$k\" >> \"$f\"; echo __ADDED__; fi"
 )
-cmd = ["ssh", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new", "-o", "NumberOfPasswordPrompts=1"]
+cmd = [
+    "ssh",
+    "-o", "ConnectTimeout=10",
+    "-o", "StrictHostKeyChecking=accept-new",
+    "-o", "PubkeyAuthentication=no",
+    "-o", "PreferredAuthentications=password,keyboard-interactive",
+    "-o", "NumberOfPasswordPrompts=1",
+]
 if port and port != "22":
     cmd += ["-p", port]
 if user:
@@ -616,7 +685,7 @@ while time.time() < deadline:
             break
         buf += chunk
         low = buf.lower()
-        if not sent and (b"password:" in low or b"passphrase" in low):
+        if not sent and b"password:" in low:
             os.write(master, (pw + "\n").encode("utf-8"))
             sent = True
     if proc.poll() is not None:
@@ -633,7 +702,8 @@ sys.exit(rc)
 		shellQuote(strconv.Itoa(target.port)),
 		shellQuote(target.user),
 	)
-	stdin := password + "\n" + pubLine + "\n"
+	stdin := base64.StdEncoding.EncodeToString([]byte(password)) + "\n" +
+		base64.StdEncoding.EncodeToString([]byte(pubLine)) + "\n"
 	stdout, stderr, code, err := runOnBastionLink(ctx, link, cmd, stdin, sshProvisionTimeout)
 	if err != nil {
 		return "", err
@@ -791,10 +861,7 @@ func (b *desktopBackend) SetupSSHKeys(
 		}
 	}
 
-	localKH := &localKnownHostsManager{
-		path:    defaultLocalKnownHostsPath(),
-		confirm: confirm,
-	}
+	localKHPool := newLocalKnownHostsPool(confirm)
 
 	concurrency := 4
 	if req.Mode != sshModeLocalDirect {
@@ -824,7 +891,7 @@ func (b *desktopBackend) SetupSSHKeys(
 
 			res := b.provisionOneTarget(
 				ctx, cfg, req, t,
-				localSigner, localPubLine, localKH,
+				localSigner, localPubLine, localKHPool,
 				bastionName, bastionLink, bastionPubKey, &bastionMu, confirm,
 			)
 			mu.Lock()
@@ -847,7 +914,11 @@ func (b *desktopBackend) SetupSSHKeys(
 	wg.Wait()
 
 	if req.SaveToConfig && len(savedTargets) > 0 {
-		msg, err := b.upsertNodesToConfig(req, savedTargets)
+		saveReq := req
+		// Never write plaintext password during a passwordless key-provisioning run.
+		saveReq.ConfigAuth = "key"
+		saveReq.Password = ""
+		msg, err := b.upsertNodesToConfig(saveReq, savedTargets)
 		if err != nil {
 			summary.ConfigMsg = "免密已完成，但写入 config.toml 失败: " + err.Error()
 		} else {
@@ -873,7 +944,7 @@ func (b *desktopBackend) provisionOneTarget(
 	t desktop.SSHKeyTarget,
 	localSigner ssh.Signer,
 	localPubLine string,
-	localKH *localKnownHostsManager,
+	localKHPool *localKnownHostsPool,
 	bastionName string,
 	bastionLink *poolLink,
 	bastionPubKey string,
@@ -932,11 +1003,18 @@ func (b *desktopBackend) provisionOneTarget(
 			}
 			return (&net.Dialer{Timeout: sshProvisionTimeout}).DialContext(dialCtx, "tcp", addr)
 		}
-		verify := localKH.callback(ctx, label)
+		khPath := ""
+		if hasExisting && existing.KnownHosts != "" {
+			khPath = existing.KnownHosts
+		}
+		localKH := localKHPool.forPath(khPath)
+		buildVerify := func(onPrompt func(waiting bool)) ssh.HostKeyCallback {
+			return localKH.callback(ctx, label, onPrompt)
+		}
 
 		// If no password supplied, try verifying whether local key already works.
 		if password == "" {
-			if _, err := dialAndRunSSH(ctx, dial, endpoint, user, []ssh.AuthMethod{ssh.PublicKeys(localSigner)}, verify, "true", "", sshProvisionTimeout); err == nil {
+			if _, err := dialAndRunSSH(ctx, dial, endpoint, user, []ssh.AuthMethod{ssh.PublicKeys(localSigner)}, buildVerify, "true", "", sshProvisionTimeout); err == nil {
 				res.OK = true
 				res.Detail = "本机密钥免密已生效"
 				return res
@@ -946,7 +1024,7 @@ func (b *desktopBackend) provisionOneTarget(
 		}
 
 		// Connect with password and inject local public key.
-		out, err := dialAndRunSSH(ctx, dial, endpoint, user, oneShotPasswordAuth(password), verify, "sh -s", authorizedKeyScript(localPubLine), sshProvisionTimeout)
+		out, err := dialAndRunSSH(ctx, dial, endpoint, user, oneShotPasswordAuth(password), buildVerify, "sh -s", authorizedKeyScript(localPubLine), sshProvisionTimeout)
 		if err != nil {
 			res.Error = fmt.Sprintf("密码登录或写入公钥失败: %v", err)
 			return res
@@ -961,7 +1039,7 @@ func (b *desktopBackend) provisionOneTarget(
 			return res
 		}
 		// Verify key-only login works.
-		if _, err := dialAndRunSSH(ctx, dial, endpoint, user, []ssh.AuthMethod{ssh.PublicKeys(localSigner)}, verify, "true", "", sshProvisionTimeout); err != nil {
+		if _, err := dialAndRunSSH(ctx, dial, endpoint, user, []ssh.AuthMethod{ssh.PublicKeys(localSigner)}, buildVerify, "true", "", sshProvisionTimeout); err != nil {
 			res.Error = fmt.Sprintf("公钥已写入(%s)，但本机私钥回连验证失败: %v", state, err)
 			return res
 		}
@@ -997,7 +1075,7 @@ func (b *desktopBackend) provisionOneTarget(
 			// Retry batch verify after replacing host key.
 			if _, retryCode, retryErr := verifyBastionHopBatch(ctx, bastionLink, resolved); retryErr == nil && retryCode == 0 {
 				res.OK = true
-				res.Detail = fmt.Sprintf("已替换跳板机指纹，免密已生效")
+				res.Detail = "已替换跳板机指纹，免密已生效"
 				return res
 			}
 		}
@@ -1008,40 +1086,36 @@ func (b *desktopBackend) provisionOneTarget(
 
 		// Primary path: pure-Go SSH via bastion TCP tunnel, injecting bastion's public key.
 		endpoint := net.JoinHostPort(resolved.hostname, strconv.Itoa(resolved.port))
-		var tunnelHostKey ssh.PublicKey
-		verifyBastion := func(_ string, _ net.Addr, key ssh.PublicKey) error {
-			bastionMu.Lock()
-			defer bastionMu.Unlock()
-			matched, oldFP, checkErr := checkBastionKnownHost(ctx, bastionLink, resolved.hostname, resolved.port, key)
-			if checkErr != nil {
-				return checkErr
-			}
-			if matched {
-				tunnelHostKey = key
-				return nil
-			}
-			if oldFP != "" {
-				newFP := ssh.FingerprintSHA256(key)
-				if confirm == nil || !confirm(ctx, desktop.HostKeyMismatch{
-					Target:         label,
-					Endpoint:       bastionKnownHostSpec(resolved.hostname, resolved.port),
-					Location:       "跳板机 " + bastionName + " (~/.ssh/known_hosts)",
-					OldFingerprint: oldFP,
-					NewFingerprint: newFP,
-				}) {
-					return errors.New("跳板机主机指纹已变更，用户拒绝连接")
+		buildVerifyBastion := func(onPrompt func(waiting bool)) ssh.HostKeyCallback {
+			return func(_ string, _ net.Addr, key ssh.PublicKey) error {
+				bastionMu.Lock()
+				defer bastionMu.Unlock()
+				matched, oldFP, checkErr := checkBastionKnownHost(ctx, bastionLink, resolved, key)
+				if checkErr != nil {
+					return checkErr
 				}
-				if err := replaceBastionKnownHost(ctx, bastionLink, resolved.hostname, resolved.port, key); err != nil {
-					return err
+				if matched {
+					return nil
 				}
-				tunnelHostKey = key
-				return nil
+				if oldFP != "" {
+					newFP := ssh.FingerprintSHA256(key)
+					if onPrompt != nil {
+						onPrompt(true)
+						defer onPrompt(false)
+					}
+					if confirm == nil || !confirm(ctx, desktop.HostKeyMismatch{
+						Target:         label,
+						Endpoint:       bastionKnownHostSpec(resolved.hostname, resolved.port),
+						Location:       "跳板机 " + bastionName + " (~/.ssh/known_hosts)",
+						OldFingerprint: oldFP,
+						NewFingerprint: newFP,
+					}) {
+						return errors.New("跳板机主机指纹已变更，用户拒绝连接")
+					}
+					return replaceBastionKnownHost(ctx, bastionLink, resolved, key)
+				}
+				return appendBastionKnownHost(ctx, bastionLink, resolved, key)
 			}
-			if err := appendBastionKnownHost(ctx, bastionLink, resolved.hostname, resolved.port, key); err != nil {
-				return err
-			}
-			tunnelHostKey = key
-			return nil
 		}
 
 		injectState := ""
@@ -1052,13 +1126,12 @@ func (b *desktopBackend) provisionOneTarget(
 		dialViaBastion := func(dialCtx context.Context, addr string) (net.Conn, error) {
 			return bastionLink.client.DialContext(dialCtx, "tcp", addr)
 		}
-		tunnelOut, tunnelErr := dialAndRunSSH(ctx, dialViaBastion, endpoint, loginUser, oneShotPasswordAuth(password), verifyBastion, "sh -s", authorizedKeyScript(bastionPubKey), sshProvisionTimeout)
+		tunnelOut, tunnelErr := dialAndRunSSH(ctx, dialViaBastion, endpoint, loginUser, oneShotPasswordAuth(password), buildVerifyBastion, "sh -s", authorizedKeyScript(bastionPubKey), sshProvisionTimeout)
 		if tunnelErr == nil {
 			fields := strings.Fields(tunnelOut)
 			if len(fields) > 0 {
 				injectState = fields[len(fields)-1]
 			}
-			_ = tunnelHostKey
 		} else if strings.Contains(tunnelErr.Error(), "用户拒绝连接") {
 			res.Error = tunnelErr.Error()
 			return res
@@ -1117,7 +1190,7 @@ func handleBastionHostKeyMismatch(
 	if err != nil {
 		return false, err
 	}
-	_, oldFP, _ := checkBastionKnownHost(ctx, link, target.hostname, target.port, newKey)
+	_, oldFP, _ := checkBastionKnownHost(ctx, link, target, newKey)
 	newFP := ssh.FingerprintSHA256(newKey)
 	if confirm == nil || !confirm(ctx, desktop.HostKeyMismatch{
 		Target:         label,
@@ -1128,7 +1201,7 @@ func handleBastionHostKeyMismatch(
 	}) {
 		return false, nil
 	}
-	if err := replaceBastionKnownHost(ctx, link, target.hostname, target.port, newKey); err != nil {
+	if err := replaceBastionKnownHost(ctx, link, target, newKey); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -1227,7 +1300,12 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 
 		port := t.Port
 		if port <= 0 {
-			port = req.DefaultPort
+			// Preserve an existing node's custom port when it was selected from config without an override.
+			if prevPort, ok := existingEntryPort(entry); ok && t.FromCfg {
+				port = prevPort
+			} else {
+				port = req.DefaultPort
+			}
 		}
 		if port > 0 && port != 22 {
 			entry["port"] = port
@@ -1325,5 +1403,20 @@ func (b *desktopBackend) upsertNodesToConfig(req desktop.SSHKeySetupRequest, ite
 	return fmt.Sprintf("已写入 %d 个节点到 config.toml", len(addedAliases)), nil
 }
 
-// Keep io imported if needed by future helpers.
-var _ = io.EOF
+func existingEntryPort(entry map[string]any) (int, bool) {
+	switch v := entry["port"].(type) {
+	case int64:
+		if v > 0 && v <= 65535 {
+			return int(v), true
+		}
+	case int:
+		if v > 0 && v <= 65535 {
+			return v, true
+		}
+	case uint64:
+		if v > 0 && v <= 65535 {
+			return int(v), true
+		}
+	}
+	return 0, false
+}

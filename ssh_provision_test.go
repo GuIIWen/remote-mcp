@@ -75,7 +75,7 @@ func TestLocalKnownHostsAcceptNewAndMismatchReplace(t *testing.T) {
 			return allowReplace
 		},
 	}
-	cb := mgr.callback(context.Background(), "node-1")
+	cb := mgr.callback(context.Background(), "node-1", nil)
 
 	// First connect: accept-new records key1 without prompting.
 	if err := cb("127.0.0.1:2222", addr, key1); err != nil {
@@ -351,5 +351,61 @@ node = "old"
 	}
 	if !slices.Contains(reloaded.Hosts.Allowed, "10.1.1.10") || !slices.Contains(reloaded.Hosts.Allowed, "gpu-11") {
 		t.Fatalf("allowlist missing imported aliases: %v", reloaded.Hosts.Allowed)
+	}
+}
+
+func TestSetupSSHKeysPreservesExistingPortCustomKnownHostsAndNeverSavesPassword(t *testing.T) {
+	tmpHome := t.TempDir()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
+
+	h1, p1 := startProvisionTestSSH(t, "ops", "secret123")
+	customKH := filepath.Join(tmpHome, "custom_known_hosts")
+
+	cfgDir := t.TempDir()
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	initialCfg := "[daemon]\nport = 8765\n\n[hosts]\nallowed = [\"custom-node\"]\n\n[host.custom-node]\nvia = \"direct\"\naddress = \"" + h1 + "\"\nport = " + strconv.Itoa(p1) + "\nuser = \"ops\"\nauth = \"password\"\nknown_hosts = \"" + filepath.ToSlash(customKH) + "\"\n"
+	if err := os.WriteFile(cfgPath, []byte(initialCfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	b := newDesktopBackend(context.Background(), cfgPath, "", 30*time.Second, true, false)
+	keyPath := filepath.Join(tmpHome, ".ssh", "id_ed25519")
+	summary, err := b.SetupSSHKeys(context.Background(), desktop.SSHKeySetupRequest{
+		Mode:           sshModeLocalDirect,
+		DefaultPort:    22,
+		Password:       "secret123",
+		KeyPath:        keyPath,
+		AutoGenKey:     true,
+		SaveToConfig:   true,
+		ConfigAuth:     "password", // Must still force "key" and never store plaintext password during key setup.
+		ConfigAccess:   "full",
+		AddToAllowlist: true,
+		Targets:        []desktop.SSHKeyTarget{{Alias: "custom-node", FromCfg: true}},
+	}, nil, nil)
+	if err != nil {
+		t.Fatalf("SetupSSHKeys failed: %v", err)
+	}
+	if summary.Succeeded != 1 || summary.ConfigSaved != 1 {
+		t.Fatalf("unexpected summary: %+v", summary)
+	}
+	if _, err := os.Stat(customKH); err != nil {
+		t.Fatalf("expected custom known_hosts %s to be written: %v", customKH, err)
+	}
+	reloaded, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	n := reloaded.Nodes["custom-node"]
+	if int(n.Port) != p1 {
+		t.Fatalf("existing custom port lost: got %d, want %d", n.Port, p1)
+	}
+	if n.Auth != "key" || n.Password != "" {
+		t.Fatalf("expected key auth without saved password, got auth=%q password=%q", n.Auth, n.Password)
+	}
+
+	specs := bastionKnownHostSpecs(resolvedHopTarget{sshTarget: "nmz28", hostname: "10.20.30.28", port: 2222})
+	if len(specs) != 2 || specs[0] != "[10.20.30.28]:2222" || specs[1] != "[nmz28]:2222" {
+		t.Fatalf("unexpected bastionKnownHostSpecs: %v", specs)
 	}
 }

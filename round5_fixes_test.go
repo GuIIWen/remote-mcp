@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -442,34 +444,145 @@ sleep() { :; }
 		}
 	})
 
-	t.Run("stale-mtime-lockdir-with-unreadable-pid-is-not-stolen", func(t *testing.T) {
-		dir := t.TempDir()
-		shDir := toPOSIXShellPath(dir)
-		target := filepath.Join(dir, "target.txt")
-		if err := os.WriteFile(target, []byte("before\n"), 0o644); err != nil {
-			t.Fatal(err)
+	findBashForShim := func(t *testing.T) string {
+		t.Helper()
+		if p, err := exec.LookPath("bash"); err == nil {
+			return p
 		}
-		nameSum := sha256.Sum256([]byte("target.txt"))
-		staleLockDir := filepath.Join(dir, ".mcp-lock-"+hex.EncodeToString(nameSum[:])+".d")
-		if err := os.Mkdir(staleLockDir, 0o700); err != nil {
-			t.Fatal(err)
+		if runtime.GOOS == "windows" {
+			cand := filepath.Join(filepath.Dir(shPath), "bash.exe")
+			if _, err := os.Stat(cand); err == nil {
+				return cand
+			}
+			for _, p := range []string{`C:\Program Files\Git\bin\bash.exe`, `C:\Program Files\Git\usr\bin\bash.exe`} {
+				if _, err := os.Stat(p); err == nil {
+					return p
+				}
+			}
 		}
-		if err := os.WriteFile(filepath.Join(staleLockDir, "pid"), []byte("999999\n"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(staleLockDir, staleTime, staleTime); err != nil {
-			t.Fatal(err)
-		}
+		return ""
+	}
 
+	t.Run("stale-mtime-lockdir-non-traversable-and-unreadable-pid-are-not-stolen", func(t *testing.T) {
 		mode := 0o644
 		beforeSum := sha256.Sum256([]byte("before\n"))
-		writeCmd := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
-		// Simulate another user's 0600 pid file ([ -e "$1/pid" ] is true while [ -r "$1/pid" ] is false).
-		// Use builtin [ inside the wrapper to avoid recursive calls and assert empty stderr so
-		// no shell error can cause a false pass.
-		unreadableWrapper := fmt.Sprintf(`
-%s
-[() {
+
+		// Verify the generated lock script is valid pure POSIX sh syntax under generic sh.
+		syntaxCheckCmd := buildHopWriteCommand(toPOSIXShellPath(t.TempDir()), "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+		cmd := exec.Command(shPath, "-n", "-c", syntaxCheckCmd)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("generated hop write command failed POSIX sh -n syntax check (%s): %v\n%s", shPath, err, string(out))
+		}
+
+		// Probe whether real POSIX chmod 0000 blocks owner access on this host
+		// (true for non-root Unix; false on Windows NTFS or root).
+		probeDir := t.TempDir()
+		probeSub := filepath.Join(probeDir, "locked")
+		if err := os.Mkdir(probeSub, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(probeSub, 0o000)
+		_, _, permCode := runShellScript(shPath, fmt.Sprintf(`[ -x %s ]`, shellQuote(toPOSIXShellPath(probeSub))), "", nil)
+		_ = os.Chmod(probeSub, 0o700)
+		realChmodEnforced := permCode != 0
+
+		runLockProtectionCase := func(t *testing.T, name string, chmodTarget func(lockDir, pidPath string), bashShim string) {
+			t.Helper()
+			t.Run(name, func(t *testing.T) {
+				dir := t.TempDir()
+				shDir := toPOSIXShellPath(dir)
+				target := filepath.Join(dir, "target.txt")
+				if err := os.WriteFile(target, []byte("before\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				nameSum := sha256.Sum256([]byte("target.txt"))
+				staleLockDir := filepath.Join(dir, ".mcp-lock-"+hex.EncodeToString(nameSum[:])+".d")
+				if err := os.Mkdir(staleLockDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				pidPath := filepath.Join(staleLockDir, "pid")
+				if err := os.WriteFile(pidPath, []byte("999999\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(staleLockDir, staleTime, staleTime); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() {
+					_ = os.Chmod(staleLockDir, 0o700)
+					_ = os.Chmod(pidPath, 0o600)
+				})
+
+				writeCmd := buildHopWriteCommand(shDir, "target.txt", &mode, hex.EncodeToString(beforeSum[:]))
+				var stderr string
+				var code int
+				if realChmodEnforced {
+					chmodTarget(staleLockDir, pidPath)
+					script := fmt.Sprintf("%s\nsleep() { :; }\n%s\n", noFlockPrefix, writeCmd)
+					_, stderr, code = runShellScript(shPath, script, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+					_ = os.Chmod(staleLockDir, 0o700)
+					_ = os.Chmod(pidPath, 0o600)
+				} else {
+					bashPath := findBashForShim(t)
+					if bashPath == "" {
+						t.Skip("host does not enforce chmod 0000 and bash is unavailable for shim")
+					}
+					script := fmt.Sprintf("%s\n%s\nsleep() { :; }\n%s\n", noFlockPrefix, bashShim, writeCmd)
+					_, stderr, code = runShellScript(bashPath, script, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+				}
+
+				if code == 0 || strings.TrimSpace(stderr) != "" {
+					t.Fatalf("expected hop write to cleanly refuse stealing protected lockdir (code!=0, empty stderr), got code=%d stderr=%q", code, stderr)
+				}
+				got, err := os.ReadFile(target)
+				if err != nil || string(got) != "before\n" {
+					t.Fatalf("expected target file untouched when lockdir/pid is inaccessible: got=%q err=%v", string(got), err)
+				}
+				if _, err := os.Stat(staleLockDir); err != nil {
+					t.Fatalf("expected protected lockdir to remain intact, stat err=%v", err)
+				}
+
+				// Control check: once readable/traversable, the exact same lockdir (dead PID 999999) IS reclaimed.
+				readableWrapper := fmt.Sprintf("%s\nsleep() { :; }\n%s\n", noFlockPrefix, writeCmd)
+				_, stderr, code = runShellScript(shPath, readableWrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
+				if code != 0 {
+					t.Fatalf("expected accessible dead-PID control check to reclaim stale lockdir, got code=%d stderr=%q", code, stderr)
+				}
+				got, err = os.ReadFile(target)
+				if err != nil || string(got) != "after\n" {
+					t.Fatalf("expected target file updated after accessible dead-PID control check: got=%q err=%v", string(got), err)
+				}
+			})
+		}
+
+		// Case 1: Lockdir itself is non-traversable (chmod 0000 / another user's 0700),
+		// so [ -r/-w/-x "$1" ] AND [ -e "$1/pid" ] all fail.
+		runLockProtectionCase(
+			t,
+			"non-traversable-lockdir",
+			func(lockDir, _ string) {
+				if err := os.Chmod(lockDir, 0o000); err != nil {
+					t.Fatal(err)
+				}
+			},
+			`[() {
+  case "$1:$2" in
+    -r:*.d|-w:*.d|-x:*.d|-e:*/pid|-r:*/pid) return 1;;
+  esac
+  builtin [ "$@"
+}`,
+		)
+
+		// Case 2: Lockdir is traversable, but $1/pid is unreadable (0600 owned by another user),
+		// so [ -e "$1/pid" ] is true while [ -r "$1/pid" ] is false.
+		runLockProtectionCase(
+			t,
+			"unreadable-pid-file",
+			func(_, pidPath string) {
+				if err := os.Chmod(pidPath, 0o000); err != nil {
+					t.Fatal(err)
+				}
+			},
+			`[() {
   if builtin [ "$1" = "!" ] && builtin [ "$2" = "-r" ]; then
     case "$3" in */pid) return 0;; esac
   fi
@@ -477,33 +590,8 @@ sleep() { :; }
     case "$2" in */pid) return 1;; esac
   fi
   builtin [ "$@"
-}
-sleep() { :; }
-%s
-`, noFlockPrefix, writeCmd)
-
-		_, stderr, code := runShellScript(shPath, unreadableWrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
-		if code == 0 || strings.TrimSpace(stderr) != "" {
-			t.Fatalf("expected hop write to cleanly refuse stealing lock when pid file is unreadable (code!=0, empty stderr), got code=%d stderr=%q", code, stderr)
-		}
-		got, err := os.ReadFile(target)
-		if err != nil || string(got) != "before\n" {
-			t.Fatalf("expected target file untouched when pid file is unreadable: got=%q err=%v", string(got), err)
-		}
-		if _, err := os.Stat(staleLockDir); err != nil {
-			t.Fatalf("expected lockdir with unreadable pid file to remain intact, stat err=%v", err)
-		}
-
-		// Control check: without the unreadable-pid override, the exact same lockdir (dead PID 999999) IS reclaimed.
-		readableWrapper := fmt.Sprintf("%s\nsleep() { :; }\n%s\n", noFlockPrefix, writeCmd)
-		_, stderr, code = runShellScript(shPath, readableWrapper, base64.StdEncoding.EncodeToString([]byte("after\n")), nil)
-		if code != 0 {
-			t.Fatalf("expected readable dead-PID control check to reclaim stale lockdir, got code=%d stderr=%q", code, stderr)
-		}
-		got, err = os.ReadFile(target)
-		if err != nil || string(got) != "after\n" {
-			t.Fatalf("expected target file updated after readable dead-PID control check: got=%q err=%v", string(got), err)
-		}
+}`,
+		)
 	})
 
 	t.Run("hop-write-fails-closed-on-stale-reclaim", func(t *testing.T) {

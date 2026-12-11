@@ -446,6 +446,7 @@ func shellMkdirLockLoopScript() string {
 	return `__lk_path="$__lkf.d"; __lk_reclaim_path="$__lk_path.reclaim"; __n=0; ` +
 		`__lk_is_stale() { ` +
 		`[ -d "$1" ] || return 1; ` +
+		`[ -r "$1" ] && [ -w "$1" ] && [ -x "$1" ] || return 1; ` +
 		`__now=$(date +%s 2>/dev/null || true); ` +
 		`__mt=$(stat -c %Y -- "$1" 2>/dev/null || stat -f %m -- "$1" 2>/dev/null || true); ` +
 		`case "$__now" in ''|*[!0-9]*) __now="";; esac; ` +

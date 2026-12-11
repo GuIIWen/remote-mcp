@@ -992,6 +992,7 @@ type resolvedHopTarget struct {
 	knownHostsFiles []string
 	knownHostsErr   error
 	hostKeyAlgos    []string
+	caSigAlgos      []string
 }
 
 func shouldPassBastionSSHPort(port int, explicitPort bool) bool {
@@ -1073,24 +1074,30 @@ func resolveBastionTarget(ctx context.Context, link *poolLink, targetHost string
 			if len(algos) > 0 {
 				out.hostKeyAlgos = algos
 			}
+		case "casignaturealgorithms":
+			var algos []string
+			for _, a := range strings.Split(fields[1], ",") {
+				a = strings.TrimSpace(a)
+				if a != "" {
+					algos = append(algos, a)
+				}
+			}
+			if len(algos) > 0 {
+				out.caSigAlgos = algos
+			}
 		}
 	}
 	return out
-}
-
-func isNewUserKnownHostsPathStart(tok string) bool {
-	if tok == "~" || strings.HasPrefix(tok, "~/") || strings.HasPrefix(tok, "/") ||
-		strings.HasPrefix(tok, "./") || strings.HasPrefix(tok, "../") ||
-		strings.HasPrefix(tok, "%") || strings.EqualFold(tok, "none") {
-		return true
-	}
-	return false
 }
 
 type parsedKnownHostsEntry struct {
 	text           string
 	ambiguousMerge bool
 	split          []string
+}
+
+func isDefaultOpenSSHUserKnownHostsSpans(tokens []string) bool {
+	return len(tokens) == 2 && tokens[0] == "~/.ssh/known_hosts" && tokens[1] == "~/.ssh/known_hosts2"
 }
 
 func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
@@ -1122,10 +1129,12 @@ func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
 				i++
 			}
 			text := s[valStart:i]
+			closed := false
 			if i < len(s) && s[i] == q {
 				i++
+				closed = true
 			}
-			spans = append(spans, tokenSpan{start: start, end: i, text: text, quoted: true})
+			spans = append(spans, tokenSpan{start: start, end: i, text: text, quoted: closed})
 			continue
 		}
 		for i < len(s) && s[i] != ' ' && s[i] != '\t' {
@@ -1136,50 +1145,50 @@ func parseSSHUserKnownHostsEntries(rawValue string) []parsedKnownHostsEntry {
 	if len(spans) == 0 {
 		return nil
 	}
+
 	var rawEntries []parsedKnownHostsEntry
-	flush := func(text string, quoted bool, tokens []string) {
+	appendEntry := func(text string) {
 		text = strings.TrimSpace(text)
 		if text == "" || strings.EqualFold(text, "none") || text == "/dev/null" {
 			return
 		}
-		var split []string
-		ambiguousMerge := !quoted && len(tokens) > 1
-		if ambiguousMerge {
-			for _, tok := range tokens {
-				tok = strings.TrimSpace(tok)
-				if tok == "" || strings.EqualFold(tok, "none") || tok == "/dev/null" {
-					continue
-				}
-				split = append(split, tok)
-			}
-			if len(split) < 2 {
-				ambiguousMerge = false
-				split = nil
-			}
-		}
-		rawEntries = append(rawEntries, parsedKnownHostsEntry{
-			text:           text,
-			ambiguousMerge: ambiguousMerge,
-			split:          split,
-		})
+		rawEntries = append(rawEntries, parsedKnownHostsEntry{text: text})
 	}
-	cur := spans[0].text
-	curQuoted := spans[0].quoted
-	curTokens := []string{spans[0].text}
-	for idx := 1; idx < len(spans); idx++ {
-		sp := spans[idx]
-		if curQuoted || sp.quoted || strings.EqualFold(cur, "none") || isNewUserKnownHostsPathStart(sp.text) {
-			flush(cur, curQuoted, curTokens)
-			cur = sp.text
-			curQuoted = sp.quoted
-			curTokens = []string{sp.text}
-			continue
-		}
-		cur += s[spans[idx-1].end:sp.start] + sp.text
-		curTokens = append(curTokens, sp.text)
+
+	if len(spans) == 1 {
+		appendEntry(spans[0].text)
+		return rawEntries
 	}
-	flush(cur, curQuoted, curTokens)
-	return rawEntries
+
+	allQuoted := true
+	allUnquoted := true
+	tokenTexts := make([]string, 0, len(spans))
+	for _, sp := range spans {
+		if sp.quoted {
+			allUnquoted = false
+		} else {
+			allQuoted = false
+		}
+		tokenTexts = append(tokenTexts, sp.text)
+	}
+
+	// OpenSSH `ssh -G` strips quotes when printing UserKnownHostsFile, making
+	// a single quoted path containing spaces (e.g. `"/tmp/cache /trust"`)
+	// byte-for-byte identical to multiple paths (`/tmp/cache /trust`).
+	// Only accept multi-token values when every token is explicitly quoted or
+	// when the unquoted output is OpenSSH's exact built-in default pair.
+	if allQuoted || (allUnquoted && isDefaultOpenSSHUserKnownHostsSpans(tokenTexts)) {
+		for _, tok := range tokenTexts {
+			appendEntry(tok)
+		}
+		return rawEntries
+	}
+
+	return []parsedKnownHostsEntry{{
+		text:           s,
+		ambiguousMerge: true,
+		split:          tokenTexts,
+	}}
 }
 
 // normalizeBastionKnownHostsPath removes only redundant '/' and '.' segments
@@ -1482,6 +1491,16 @@ func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resol
 			if isRevoked(cert) || isRevoked(cert.Key) || isRevoked(cert.SignatureKey) {
 				return false, "", errors.New("目标主机密钥已被跳板机 known_hosts 吊销 (@revoked)")
 			}
+			if len(target.caSigAlgos) > 0 {
+				if cert.Signature == nil || !slices.Contains(target.caSigAlgos, cert.Signature.Format) {
+					sigAlg := ""
+					if cert.Signature != nil {
+						sigAlg = cert.Signature.Format
+					}
+					lastCertErr = fmt.Errorf("主机证书的 CA 签名算法 (%s) 不在跳板机 CASignatureAlgorithms 允许列表中", sigAlg)
+					continue
+				}
+			}
 			checker := &ssh.CertChecker{
 				IsHostAuthority: func(auth ssh.PublicKey, _ string) bool {
 					if auth == nil {
@@ -1548,6 +1567,22 @@ func checkBastionKnownHostKeys(ctx context.Context, link *poolLink, target resol
 	return false, oldFP, nil
 }
 
+func caKeyAllowedBySigAlgos(pk ssh.PublicKey, caSigAlgos []string) bool {
+	if pk == nil {
+		return false
+	}
+	if len(caSigAlgos) == 0 {
+		return true
+	}
+	kt := pk.Type()
+	if kt == ssh.KeyAlgoRSA {
+		return slices.Contains(caSigAlgos, ssh.KeyAlgoRSASHA512) ||
+			slices.Contains(caSigAlgos, ssh.KeyAlgoRSASHA256) ||
+			slices.Contains(caSigAlgos, ssh.KeyAlgoRSA)
+	}
+	return slices.Contains(caSigAlgos, kt)
+}
+
 func bastionKnownHostKeyTypes(ctx context.Context, link *poolLink, target resolvedHopTarget) []string {
 	if target.knownHostsErr != nil {
 		return nil
@@ -1568,7 +1603,7 @@ func bastionKnownHostKeyTypes(ctx context.Context, link *poolLink, target resolv
 			fields := strings.Fields(line)
 			if len(fields) >= 4 && strings.EqualFold(fields[0], knownHostCertAuthorityMarker) && knownHostLineMatchesCandidates(fields[1], certSpecs) {
 				if keyBytes, decErr := base64.StdEncoding.DecodeString(fields[3]); decErr == nil {
-					if _, parseErr := ssh.ParsePublicKey(keyBytes); parseErr == nil {
+					if pk, parseErr := ssh.ParsePublicKey(keyBytes); parseErr == nil && caKeyAllowedBySigAlgos(pk, target.caSigAlgos) {
 						hasCertAuthority = true
 					}
 				}
@@ -2549,8 +2584,16 @@ func (b *desktopBackend) provisionOneTarget(
 
 		// Primary path: pure-Go SSH via bastion TCP tunnel, injecting bastion's public key.
 		endpoint := net.JoinHostPort(resolved.hostname, strconv.Itoa(resolved.port))
+		var hostKeyRejectErr error
 		buildVerifyBastion := func(onPrompt func(waiting bool)) ssh.HostKeyCallback {
-			return bastionSync.callback(ctx, bastionLink, bastionName, label, resolved, confirm, onPrompt)
+			cb := bastionSync.callback(ctx, bastionLink, bastionName, label, resolved, confirm, onPrompt)
+			return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+				cbErr := cb(hostname, remote, key)
+				if cbErr != nil {
+					hostKeyRejectErr = cbErr
+				}
+				return cbErr
+			}
 		}
 
 		injectState := ""
@@ -2572,6 +2615,11 @@ func (b *desktopBackend) provisionOneTarget(
 			if len(fields) > 0 {
 				injectState = fields[len(fields)-1]
 			}
+		} else if hostKeyRejectErr != nil {
+			// Host-key / certificate / known_hosts policy rejections must fail closed
+			// rather than falling back to PTY password injection.
+			res.Error = hostKeyRejectErr.Error()
+			return res
 		} else if strings.Contains(tunnelErr.Error(), "用户拒绝连接") {
 			res.Error = tunnelErr.Error()
 			return res

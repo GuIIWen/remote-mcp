@@ -105,6 +105,9 @@ func TestConcurrentEditFileHopMultipleAliasesSymlinkAndCAS(t *testing.T) {
 	fileContent := "line1=old1\nline2=old2\nline3=old3\nline4=old4\n"
 	var casConflicts atomic.Int32
 	var casChecks atomic.Int32
+	var casBarrierEnabled atomic.Bool
+	var casBarrierCount atomic.Int32
+	casBarrierDone := make(chan struct{})
 	expectedHashRe := regexp.MustCompile(`"\$__cur" != "([0-9a-f]{64})"`)
 
 	srvCfg := &ssh.ServerConfig{
@@ -160,7 +163,18 @@ func TestConcurrentEditFileHopMultipleAliasesSymlinkAndCAS(t *testing.T) {
 								// Both link.txt and real.txt resolve to /srv/app/real.txt.
 								_, _ = io.WriteString(channel, "/srv/app/real.txt\n")
 							case strings.Contains(payload.Command, "stat -c %a") && !strings.Contains(payload.Command, "mktemp"):
-								time.Sleep(80 * time.Millisecond)
+								if casBarrierEnabled.Load() {
+									if n := casBarrierCount.Add(1); n == 2 {
+										close(casBarrierDone)
+									} else if n == 1 {
+										select {
+										case <-casBarrierDone:
+										case <-time.After(5 * time.Second):
+										}
+									}
+								} else {
+									time.Sleep(80 * time.Millisecond)
+								}
 								storeMu.Lock()
 								encoded := base64.StdEncoding.EncodeToString([]byte(fileContent))
 								storeMu.Unlock()
@@ -261,6 +275,10 @@ access = "full"
 
 	// Sub-scenario 2: different host spellings (worker1 vs 10.0.0.1) pointing to the
 	// same underlying file still preserve both edits via SHA-256 CAS + retry.
+	// Synchronize the initial reads so both goroutines observe the same pre-write
+	// content deterministically and exercise CAS conflict + retry without load flakes.
+	casBarrierEnabled.Store(true)
+	defer casBarrierEnabled.Store(false)
 	errs = make([]string, 2)
 	wg.Add(2)
 	go func() {

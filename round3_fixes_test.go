@@ -164,6 +164,9 @@ func TestConcurrentEditFileHopMultipleAliasesSymlinkAndCAS(t *testing.T) {
 								_, _ = io.WriteString(channel, "/srv/app/real.txt\n")
 							case strings.Contains(payload.Command, "stat -c %a") && !strings.Contains(payload.Command, "mktemp"):
 								if casBarrierEnabled.Load() {
+									storeMu.Lock()
+									encoded := base64.StdEncoding.EncodeToString([]byte(fileContent))
+									storeMu.Unlock()
 									if n := casBarrierCount.Add(1); n == 2 {
 										close(casBarrierDone)
 									} else if n == 1 {
@@ -172,13 +175,14 @@ func TestConcurrentEditFileHopMultipleAliasesSymlinkAndCAS(t *testing.T) {
 										case <-time.After(5 * time.Second):
 										}
 									}
+									_, _ = io.WriteString(channel, "644\n"+encoded)
 								} else {
 									time.Sleep(80 * time.Millisecond)
+									storeMu.Lock()
+									encoded := base64.StdEncoding.EncodeToString([]byte(fileContent))
+									storeMu.Unlock()
+									_, _ = io.WriteString(channel, "644\n"+encoded)
 								}
-								storeMu.Lock()
-								encoded := base64.StdEncoding.EncodeToString([]byte(fileContent))
-								storeMu.Unlock()
-								_, _ = io.WriteString(channel, "644\n"+encoded)
 							case strings.Contains(payload.Command, "mktemp"):
 								stdinData, _ := io.ReadAll(channel)
 								decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(stdinData)))

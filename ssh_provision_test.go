@@ -2395,6 +2395,26 @@ func TestParseSSHUserKnownHostsFiles(t *testing.T) {
 			want: []string{"~/.ssh/known_hosts", "~/.ssh/known_hosts2"},
 		},
 		{
+			name: "default dual paths tilde-expanded on linux",
+			raw:  "/home/alice/.ssh/known_hosts /home/alice/.ssh/known_hosts2",
+			want: []string{"/home/alice/.ssh/known_hosts", "/home/alice/.ssh/known_hosts2"},
+		},
+		{
+			name: "default dual paths tilde-expanded with spaces in home",
+			raw:  "/Users/John Doe/.ssh/known_hosts /Users/John Doe/.ssh/known_hosts2",
+			want: []string{"/Users/John Doe/.ssh/known_hosts", "/Users/John Doe/.ssh/known_hosts2"},
+		},
+		{
+			name: "default dual paths tilde-expanded on windows",
+			raw:  `C:\Users\alice/.ssh/known_hosts C:\Users\alice/.ssh/known_hosts2`,
+			want: []string{`C:\Users\alice/.ssh/known_hosts`, `C:\Users\alice/.ssh/known_hosts2`},
+		},
+		{
+			name:    "relative known_hosts pair still fails closed",
+			raw:     "foo/.ssh/known_hosts foo/.ssh/known_hosts2",
+			wantErr: true,
+		},
+		{
 			name:    "unquoted two absolute paths indistinguishable from quoted spaced path",
 			raw:     "/tmp/cache /trust",
 			wantErr: true,
@@ -3688,6 +3708,78 @@ func TestBastionTunnelHostCertificateVerification(t *testing.T) {
 		allowedTarget.caSigAlgos = []string{"ecdsa-sha2-nistp256", "ssh-ed25519"}
 		if matched, _, err := checkBastionKnownHost(context.Background(), link, allowedTarget, cert); err != nil || !matched {
 			t.Fatalf("expected host cert to match when ssh-ed25519 is in CASignatureAlgorithms, got matched=%v err=%v", matched, err)
+		}
+	})
+
+	t.Run("empty-casignaturealgorithms-rejects-all-host-certs", func(t *testing.T) {
+		bastionPubLine := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(testGenerateSigner(t).PublicKey())))
+		var mu sync.Mutex
+		ptyCalls := 0
+		writeCalls := 0
+
+		// OpenSSH emits `casignaturealgorithms ` (empty value) for `CASignatureAlgorithms=-*`.
+		link := startMockBastionTunnelServer(t, func(cmd, _ string) (string, string, uint32) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case strings.HasPrefix(cmd, "ssh -G "):
+				return fmt.Sprintf("hostname %s\nport %d\nuser ops\ncasignaturealgorithms \n", host, port), "", 0
+			case strings.HasPrefix(cmd, "ssh -o BatchMode=yes "):
+				return "", "Permission denied (publickey).\n", 255
+			case strings.Contains(cmd, "ssh-keygen -F "):
+				return caLine + "\n", "", 0
+			case strings.HasPrefix(cmd, "python3 -c "):
+				ptyCalls++
+				return "__ADDED__\n", "", 0
+			case cmd == "sh -s" || strings.HasPrefix(cmd, "sh -c "):
+				writeCalls++
+				return "", "", 0
+			}
+			return "", "", 0
+		})
+
+		resolved := resolveBastionTarget(context.Background(), link, host, port, true, "ops")
+		if !resolved.caSigAlgosSet || len(resolved.caSigAlgos) != 0 {
+			t.Fatalf("expected caSigAlgosSet=true and empty caSigAlgos, got set=%v algos=%v", resolved.caSigAlgosSet, resolved.caSigAlgos)
+		}
+		if types := bastionKnownHostKeyTypes(context.Background(), link, resolved); slices.Contains(types, knownHostCertAuthorityMarker) {
+			t.Fatalf("expected empty CASignatureAlgorithms not to prioritize cert auth, got %v", types)
+		}
+
+		var confirmCalls atomic.Int32
+		confirm := func(_ context.Context, _ desktop.HostKeyMismatch) bool {
+			confirmCalls.Add(1)
+			return true
+		}
+		b := newDesktopBackend(context.Background(), filepath.Join(t.TempDir(), "config.toml"), "", 10*time.Second, true, false)
+		res := b.provisionOneTarget(
+			context.Background(),
+			&config{Nodes: map[string]node{}},
+			nil,
+			desktop.SSHKeySetupRequest{
+				Mode:        sshModeBastionHop,
+				DefaultPort: 22,
+				Bastion:     "jump",
+				Password:    "secret",
+			},
+			desktop.SSHKeyTarget{Alias: "cert-ca-sig-empty", Host: host, Port: port, User: "ops"},
+			nil, "", nil,
+			"jump", link, bastionPubLine, newBastionKnownHostsSync(), confirm,
+		)
+		if res.OK {
+			t.Fatalf("expected empty CASignatureAlgorithms to reject all host certs, got %+v", res)
+		}
+		if !strings.Contains(res.Error, "CASignatureAlgorithms") {
+			t.Fatalf("expected error to mention CASignatureAlgorithms, got %q", res.Error)
+		}
+		if confirmCalls.Load() != 0 {
+			t.Fatalf("expected 0 confirm prompts on empty CASignatureAlgorithms rejection, got %d", confirmCalls.Load())
+		}
+		mu.Lock()
+		gotPTY, gotWrites := ptyCalls, writeCalls
+		mu.Unlock()
+		if gotPTY != 0 || gotWrites != 0 {
+			t.Fatalf("expected 0 PTY calls and 0 writes on empty CASignatureAlgorithms rejection, got pty=%d writes=%d", gotPTY, gotWrites)
 		}
 	})
 }

@@ -42,8 +42,10 @@ set "stage=%build_dir%\remote-mcp-desktop-%RANDOM%-%RANDOM%.exe"
 
 pushd "%~dp0"
 if errorlevel 1 exit /b 1
+echo [Remote MCP] Building desktop app, please wait...
 "%go_exe%" build -mod=readonly -trimpath -ldflags "-H=windowsgui" -o "%stage%" .
 if errorlevel 1 (
+    >&2 echo [Remote MCP] Build failed.
     del /f /q "%stage%" >nul 2>&1
     popd
     exit /b 1
@@ -57,5 +59,6 @@ if errorlevel 1 (
     set "launch_exe=%target%"
 )
 
+echo [Remote MCP] Build complete. Launching desktop app...
 start "" "%launch_exe%" -desktop -config "%config%" %listen_args%%extra%
 exit /b 0

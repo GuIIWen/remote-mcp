@@ -1,8 +1,8 @@
 # Remote MCP Go
 
-Windows 上的 Remote MCP 服务，通过现有 TOML 配置访问已授权的 Linux 节点。支持 SSH 直连、跳板隧道和 `hop` 路由。
+Windows 与 Linux 上的 Remote MCP 服务，通过现有 TOML 配置访问已授权的 Linux 节点。支持 SSH 直连、跳板隧道和 `hop` 路由（Windows 提供无黑窗桌面应用，Linux 提供无头 CLI / `systemd --user` 常驻守护进程）。
 
-## 启动
+## 启动（Windows）
 
 从仓库根目录双击或运行 `start-app.bat`。脚本接受可选的配置路径和监听地址：省略配置路径时优先读取根目录的 `config.toml`（找不到时回退到 `config.example.toml`），省略监听地址时直接使用配置中的 `[daemon].port`（默认 `8765`）。
 
@@ -34,6 +34,73 @@ go run -mod=readonly . -config 'D:\work\note\remote-mcp\config.toml' -listen 127
 ```
 
 直接执行 EXE 时，省略 `-listen` 会使用 TOML 的 `[daemon].port`，缺省为 8765。桌面窗口默认开启 `-autostart=true` 自动启动服务（传 `-autostart=false` 可仅打开窗口）；`-lazy` 可关闭启动及热更后的后台连接，适合单独核对配置和 MCP 协议。若以同一配置文件并行运行，只应通过其中一个实例编辑配置或本地 Skills。
+
+## 启动与常驻运行（Linux）
+
+Linux 下直接以无头守护进程 / CLI 模式运行（不依赖 CGO 或 `libc6-dev`），推荐使用 `CGO_ENABLED=0` 构建静态二进制，或直接运行仓库根目录的 `start-linux.sh`：
+
+```bash
+# 一键静态编译到 .build/remote-mcp-go 并启动（默认读取 config.toml）
+./start-linux.sh
+./start-linux.sh /path/to/config.toml 127.0.0.1:8765 -log-file ~/.local/state/remote-mcp/daemon.log
+
+# 手动静态编译与检查
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test -count=1 ./...
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o .build/remote-mcp-go .
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o .build/setup-ssh-keys ./cmd/setup-ssh-keys
+
+# 查看版本 / 快捷安装 MCP 客户端配置
+./.build/remote-mcp-go -version
+./.build/remote-mcp-go -config config.toml -install-client all
+```
+
+### Linux 守护进程参数、信号与健康检查
+
+- **运维参数**：
+  - `-version`：打印 `remote-mcp-go <version> (<GOOS>/<GOARCH>)` 并退出。
+  - `-log-file <path>`：在输出到 `stderr` 的同时追加写入指定日志文件（自动创建父目录，权限 `0600`）。
+  - `-remote-auth`：即使在交互终端（TTY）下也强制开启远程认证模式。
+  - `-gpu-poll`：CLI 模式下默认关闭后台 GPU 状态轮询（无头模式无 UI 展示卡状态，避免无谓轮询），传入 `-gpu-poll` 时按 `[daemon].gpu_poll_interval` 开启。
+- **Unix 信号**：
+  - `SIGTERM` / `SIGINT`：优雅关闭 HTTP 服务与 SSH 连接池并以退出码 `0` 退出（`setup-ssh-keys` 同样捕获 `SIGTERM`）。
+  - `SIGHUP`：触发配置热重载（等价于 `reload_config`），不中断现有正常 SSH 会话并输出重载与告警日志。
+- **健康检查**：`GET` / `HEAD` `http://127.0.0.1:<port>/healthz` 返回 `200 OK` 与 `{"status":"ok","version":"0.3.0"}`（保留 `Host` / `Origin` 回环校验，不泄露任何节点或凭据信息；非 `GET`/`HEAD` 返回 `405`）。
+
+### 无头（非 TTY）认证策略与 `ssh-agent`
+
+在 Linux 后台进程、`systemd`、`nohup` 或容器等非 TTY 环境下运行（或显式传入 `-remote-auth`）时，服务不会尝试从本地终端读取密码或验证码：
+
+- **自动强制远程认证**：启动时检测到标准输入非 TTY，自动开启 `remote_auth = true`，并在 `reload_config` / `SIGHUP` 热重载后保持 `remote_auth = true`（即使 `config.toml` 未显式设置）。跳板机 MFA 一次性动态码通过 MCP 工具 `authenticate_bastion` 远程提交。
+- **静态凭据必须由配置或密钥提供**：
+  - 推荐使用无口令 SSH 私钥、OpenSSH 证书（`cert`）或 `ssh-agent`（`auth = "key"`）。
+  - 若节点使用 `auth = "password"`（非 `hop`），必须在 `config.toml` 中配置明文 `password`，否则连接时立即快速失败（`ErrStaticPasswordRequired`）；启动及热重载时也会对白名单内缺少明文密码的节点和跳板机输出告警日志（不会阻塞其他正常节点）。
+  - 跳板机静态凭据同样需通过 SSH 密钥/证书/`ssh-agent` 或 `[bastion] password` 配置，MFA 动态码走 `authenticate_bastion`。
+- **Linux `ssh-agent`（`SSH_AUTH_SOCK`）支持**：
+  - 配置了显式 `key` 且私钥带口令时，自动通过 `SSH_AUTH_SOCK` 向 `ssh-agent` 查找匹配 `key + ".pub"`（或配置 `cert` 时匹配证书公钥）的 signer，支持复用 agent 中已加载的证书 signer 或用 `ssh.NewCertSigner` 包装；未加载时提示使用 `ssh-add` 或改用无口令私钥。
+  - 未配置 `key`（默认发现）时，除 `~/.ssh/id_{ed25519,ecdsa,rsa,dsa}`（含 `-cert.pub`）外，也纳入 `ssh-agent` 中的 signer（按公钥字节去重）；存在 `-cert.pub` 且私钥加密时同样支持从 `ssh-agent` 包装证书。
+
+### `systemd --user` 常驻部署
+
+仓库提供模板 [deploy/systemd/remote-mcp.service](deploy/systemd/remote-mcp.service)（含 `ExecStart`、`ExecReload=/bin/kill -HUP $MAINPID`、`KillSignal=SIGTERM`、`Restart=on-failure`）：
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.local/state/remote-mcp
+cp deploy/systemd/remote-mcp.service ~/.config/systemd/user/remote-mcp.service
+# 按实际仓库与配置路径编辑 ~/.config/systemd/user/remote-mcp.service 后：
+systemctl --user daemon-reload
+systemctl --user enable --now remote-mcp.service
+
+# 无头服务器/SSH 退出后保持常驻并开机自启：
+loginctl enable-linger "$USER"
+
+# 热重载配置 / 查看日志 / 健康检查：
+systemctl --user reload remote-mcp.service
+journalctl --user -u remote-mcp.service -f
+curl -sf http://127.0.0.1:8765/healthz
+```
+
+若私钥带口令，可在 unit 中配置 `Environment=SSH_AUTH_SOCK=...` 或运行 `systemctl --user import-environment SSH_AUTH_SOCK`。
 
 ## MCP 功能
 

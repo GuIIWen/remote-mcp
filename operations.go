@@ -204,6 +204,9 @@ func (s *toolService) reload() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w\n配置未改动，仍在使用旧配置", err)
 	}
+	if s.pool.ForceRemoteAuth() {
+		s.pool.logHeadlessAuthWarnings()
+	}
 	if s.background != nil {
 		var hosts []string
 		for _, host := range append(slices.Clone(r.Added), r.Changed...) {
@@ -230,7 +233,11 @@ func (s *toolService) reload() (string, error) {
 		out = append(out, fmt.Sprintf("[%s] 有变化，未应用，需要重启 daemon 才生效", field))
 	}
 	for _, alias := range r.NeedPassword {
-		out = append(out, fmt.Sprintf("[host.%s] 凭据等待输入", alias))
+		if s.pool.ForceRemoteAuth() {
+			out = append(out, fmt.Sprintf("[host.%s] 未配置明文 password（无头/远程认证模式不支持交互输入密码）", alias))
+		} else {
+			out = append(out, fmt.Sprintf("[host.%s] 凭据等待输入", alias))
+		}
 	}
 	value := strings.Join(out, "\n")
 	s.audit("-", "reload_config", strings.Join(out, " | "))

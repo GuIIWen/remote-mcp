@@ -1,11 +1,11 @@
 ---
 name: remote-linux-mcp
-description: 安装、配置并使用 Remote MCP Go（Windows 本机桌面应用与 MCP daemon，通过直连、跳板隧道或 hop 访问远端 Linux 节点与容器）。当用户要启动服务、编辑 config.toml、增改节点或白名单、接入 Claude Code / Codex、管理服务端 Skills 或排查连接故障时使用。
+description: 安装、配置并使用 Remote MCP Go（Windows 桌面应用与 Linux 无头/systemd MCP 守护进程，通过直连、跳板隧道或 hop 访问远端 Linux 节点与容器）。当用户要启动服务、部署 Linux daemon、编辑 config.toml、增改节点或白名单、配置 ssh-agent/远程认证、接入 Claude Code / Codex / Antigravity、管理服务端 Skills 或排查连接故障时使用。
 ---
 
 # Remote MCP Go：部署、配置与使用指南
 
-Remote MCP Go 是运行在 **Windows 本机**的 MCP 服务端与桌面应用（Go 原生构建，单文件零运行时依赖），在回环地址（默认 `http://127.0.0.1:8765/mcp`，通过 `start-app.bat` 并行验收时默认 `http://127.0.0.1:8766/mcp`）通过 Streamable HTTP 为 Claude Code / Codex 提供远端 Linux 操作工具与 MCP Skills 扩展。
+Remote MCP Go 是可运行在 **Windows 本机（桌面应用/CLI）** 与 **Linux 本机（无头守护进程 / `systemd --user` / CLI）** 的 MCP 服务端（Go 原生构建，Linux 下 `CGO_ENABLED=0` 静态单文件零运行时依赖），在回环地址（默认 `http://127.0.0.1:8765/mcp`，通过 `start-app.bat` 并行验收时默认 `http://127.0.0.1:8766/mcp`，健康检查 `http://127.0.0.1:<port>/healthz`）通过 Streamable HTTP 为 Claude Code / Codex / Antigravity 提供远端 Linux 操作工具与 MCP Skills 扩展。
 
 ## 架构与三种路由模式
 
@@ -17,8 +17,8 @@ Remote MCP Go 是运行在 **Windows 本机**的 MCP 服务端与桌面应用（
 ## 必须遵守的安全规则
 
 - `config.toml` 包含真实账号、密钥路径或密码，已被 `.gitignore` 排除。**严禁提交 `config.toml`，严禁在对话、日志或命令参数中回显密码**。
-- `default_cwd` 及所有远端工具路径均为 Linux 路径（容器节点为容器内路径）；仅 `key`、`cert`、`known_hosts`、`audit_log`、`skills.dirs` 为本机 Windows 路径（建议统一使用正斜杠 `/`）。
-- 跳板机 TOTP / 密码以及未写入配置的节点密码默认在本地桌面弹窗或本地终端交互输入；仅当用户主动开启**远程认证模式**（`[daemon] remote_auth = true` 或桌面端勾选「远程认证模式」）时，才允许向用户索取实时一次性动态码并通过 `authenticate_bastion` 提交（严禁通过对话传输静态密码）。
+- `default_cwd` 及所有远端工具路径均为 Linux 路径（容器节点为容器内路径）；仅 `key`、`cert`、`known_hosts`、`audit_log`、`skills.dirs` 为服务端本机路径（Windows 建议统一使用正斜杠 `/`，Linux 使用标准路径或 `~/`）。
+- 跳板机 TOTP / 密码以及未写入配置的节点密码在 Windows 桌面或交互终端下默认通过本地弹窗/终端输入；在 **Linux 无头（非 TTY）环境**（如 `systemd`、`nohup`、容器）或传入 `-remote-auth` 时，服务会自动强制开启 `remote_auth = true`（并在 `reload_config` / `SIGHUP` 后保持开启）且禁止本地交互输入：跳板机 MFA 一次性动态码通过 `authenticate_bastion` 提交，静态凭据必须由 `config.toml` 或密钥提供（免密私钥、OpenSSH 证书、`ssh-agent` 或明文 `password`，严禁通过对话传输静态密码）。
 - 当工具返回 **结果未知**（例如命令执行中途断线或取消）时，**不要盲目重试写入或变更命令**，先使用只读命令核查远端实际状态。
 
 ## 1. 启动与构建
@@ -49,7 +49,40 @@ go build -mod=readonly -trimpath -ldflags "-H=windowsgui" -o remote-mcp-go.exe .
 go run -mod=readonly . -config config.toml -listen 127.0.0.1:8765
 ```
 
-常用启动参数：`-config`（配置文件）、`-listen`（`127.0.0.1:PORT`）、`-desktop`（桌面窗口）、`-autostart`（打开桌面后自动启动服务，默认 `true`，传 `-autostart=false` 关闭）、`-lazy`（按需建连，跳过启动预热）、`-timeout`（默认远端超时，默认 `60s`）。
+常用启动参数：`-config`（配置文件）、`-listen`（`127.0.0.1:PORT`）、`-desktop`（Windows 桌面窗口）、`-autostart`（打开桌面后自动启动服务，默认 `true`，传 `-autostart=false` 关闭）、`-lazy`（按需建连，跳过启动预热）、`-timeout`（默认远端超时，默认 `60s`）、`-version`（打印版本与平台信息）、`-log-file`（在 stderr 之外追加日志到 `0600` 文件）、`-remote-auth`（即使在 TTY 下也强制开启远程认证模式）、`-gpu-poll`（CLI 模式默认关闭后台 GPU 轮询，传入该参数开启）。
+
+### Linux 静态构建、CLI 与 `systemd --user` 常驻运行
+
+Linux 环境无桌面界面且可能未安装 `libc6-dev`，使用 `CGO_ENABLED=0` 编译静态二进制，或运行 `start-linux.sh`：
+
+```bash
+# 一键编译到 .build/remote-mcp-go 并启动
+./start-linux.sh
+./start-linux.sh /path/to/config.toml 127.0.0.1:8765 -log-file ~/.local/state/remote-mcp/daemon.log
+
+# 手动静态编译与版本校验
+CGO_ENABLED=0 go build -mod=readonly -trimpath -o .build/remote-mcp-go .
+./.build/remote-mcp-go -version
+```
+
+- **Unix 信号与健康检查**：
+  - `SIGTERM` / `SIGINT`：优雅关闭 HTTP 服务与 SSH 连接池并以退出码 `0` 退出。
+  - `SIGHUP`：热重载 `config.toml`（等价于 `reload_config`，强制 `remote_auth` 模式下保持开启并重新检查告警）。
+  - `GET` / `HEAD` `http://127.0.0.1:<port>/healthz`：返回 `200 OK` 与 `{"status":"ok","version":"0.3.0"}`（保留 `Host` / `Origin` 校验，不暴露任何节点或凭据；其他方法返回 `405`）。
+- **无头（非 TTY）认证与 `ssh-agent`**：
+  - 非 TTY 环境自动启用强制 `remote_auth = true` 且禁用终端交互；未配置明文 `password` 的 `auth = "password"` 非 `hop` 节点连接时立即返回 `ErrStaticPasswordRequired` 快速失败，并在启动与热重载日志中打印告警（不影响其余正常节点）。
+  - Linux 原生支持 `SSH_AUTH_SOCK`（`ssh-agent`）：显式 `key` 带口令时按 `key + ".pub"` 或 `cert` 公钥从 `ssh-agent` 查找 signer（支持证书 signer 复用与 `ssh.NewCertSigner` 包装）；未配置 `key` 时在 `~/.ssh/id_{ed25519,ecdsa,rsa,dsa}`（含 `-cert.pub`）之外自动纳入 `ssh-agent` 中所有不重复 signer。
+- **`systemd --user` 常驻模板**：使用 [deploy/systemd/remote-mcp.service](deploy/systemd/remote-mcp.service)：
+
+```bash
+mkdir -p ~/.config/systemd/user ~/.local/state/remote-mcp
+cp deploy/systemd/remote-mcp.service ~/.config/systemd/user/remote-mcp.service
+systemctl --user daemon-reload
+systemctl --user enable --now remote-mcp.service
+loginctl enable-linger "$USER"                    # 退出 SSH 后保持常驻
+systemctl --user reload remote-mcp.service        # 发送 SIGHUP 热重载
+curl -sf http://127.0.0.1:8765/healthz
+```
 
 ## 2. 配置 `config.toml`
 
@@ -165,4 +198,6 @@ codex mcp add remote-linux --url http://127.0.0.1:8765/mcp
 | `not in the allowed list` | 将节点加入 `[hosts] allowed`（或关闭白名单）后调用 `reload_config` |
 | `hop` 节点报 `ssh to <节点> on the bastion failed` | 在跳板机手动运行 `ssh -o BatchMode=yes <节点> hostname`，检查跳板机私钥、`authorized_keys` 及 `known_hosts` |
 | 连接空闲后断线或需要重新验证 | 查看桌面日志中的 `SSH 连接已断开 (存活 ..., 空闲 ...)` 与断线原因提示；系统已对目标机与跳板机同时启用 keepalive，并在空闲超过 120 秒复用前做存活探测 |
-| 批量配置 SSH 公钥 | 使用独立工具 `go run ./cmd/setup-ssh-keys nodes.yaml --only <节点>` 安装公钥并校验 SHA-256 主机密钥指纹 |
+| 批量配置 SSH 公钥 | 使用独立工具 `go run ./cmd/setup-ssh-keys nodes.yaml --only <节点>`（Linux 无 `libc6-dev` 时加 `CGO_ENABLED=0`）安装公钥并校验 SHA-256 主机密钥指纹 |
+| 无头 Linux 报 `static SSH password required` | 非 TTY 或 `-remote-auth` 模式不支持交互输密码：目标节点请改用 `auth = "key"`（免密密钥/证书/`ssh-agent`）或在 `config.toml` 配置明文 `password`；跳板机静态凭据同样配置在 `config.toml` 或 `ssh-agent`，MFA 动态码用 `authenticate_bastion` 提交 |
+| 带口令私钥在 Linux 上无法加载 | 先启动 `ssh-agent`、运行 `ssh-add <私钥>` 并确保服务进程继承 `SSH_AUTH_SOCK`（`systemd --user` 中配置 `Environment=SSH_AUTH_SOCK=...` 或 `systemctl --user import-environment SSH_AUTH_SOCK`），或改用无口令私钥 |

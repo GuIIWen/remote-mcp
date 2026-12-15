@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -199,8 +200,13 @@ func (p *Pool) AuthenticateBastion(ctx context.Context, name, code string) (stri
 	return fmt.Sprintf("ok: bastion %s authenticated and connected", name), nil
 }
 
+func staticNodePasswordError(label string) error {
+	return fmt.Errorf("%w: host %q uses auth=\"password\" without a configured password; headless/non-interactive mode does not support interactive password input — configure SSH key/certificate/ssh-agent (auth=\"key\") or plaintext password in config.toml", ErrStaticPasswordRequired, label)
+}
+
 func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 	otp, hasOTP := parent.Value(oneTimeOTPKey{}).(*oneTimeOTP)
+	forceRemote := p.forceRemoteAuth.Load()
 	remoteMode := ep.bastion && (hasOTP || p.RemoteAuth())
 
 	p.mu.RLock()
@@ -219,14 +225,19 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 	epoch := p.epoch
 	p.mu.RUnlock()
 
+	if !ep.bastion && ep.auth == "password" && password == "" && (p.prompt == nil || forceRemote) {
+		return nil, staticNodePasswordError(ep.label)
+	}
+
 	ctx, cancel := context.WithTimeout(parent, ep.timeout)
 	defer cancel()
 	var auth []ssh.AuthMethod
 	if ep.auth != "password" {
-		signers, err := endpointSigners(ep.key, ep.cert)
+		signers, cleanupSigners, err := endpointSigners(ep.key, ep.cert)
 		if err != nil {
 			return nil, err
 		}
+		defer cleanupSigners()
 		if len(signers) > 0 {
 			auth = append(auth, ssh.PublicKeys(signers...))
 		}
@@ -279,7 +290,7 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 			if name == "" {
 				name = ep.label
 			}
-			return fmt.Errorf("%w: bastion %q requires a static password (not configured or rejected); static passwords cannot be submitted via MCP — configure [bastion] password in config.toml or authenticate locally", ErrStaticPasswordRequired, name)
+			return fmt.Errorf("%w: bastion %q requires a static password (not configured or rejected); static passwords cannot be submitted via MCP — configure SSH key/certificate/ssh-agent or [bastion] password in config.toml (one-time MFA codes use authenticate_bastion)", ErrStaticPasswordRequired, name)
 		}
 		auth = append(auth, ssh.KeyboardInteractive(func(_, _ string, questions []string, echo []bool) ([]string, error) {
 			sentThisChallenge := false
@@ -301,6 +312,9 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 					if remoteMode {
 						promptErr = staticPasswordUnavailable()
 						return nil, promptErr
+					}
+					if !ep.bastion && passwordSentCount > 0 && (p.prompt == nil || forceRemote) {
+						return nil, errors.New("no unused SSH password available")
 					}
 				} else {
 					challengeHadNonPassword = true
@@ -364,7 +378,7 @@ func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 			return answer, err
 		}))
 	} else if len(auth) == 0 {
-		return nil, errors.New("no configured or default SSH private key is available")
+		return nil, errors.New("no configured or default SSH private key is available (load a key into ssh-agent with ssh-add, configure key in config.toml, or use a passphrase-less private key)")
 	}
 
 	// Preserve the Python application's explicit configuration contract. When
@@ -499,46 +513,91 @@ func passwordPrompt(question string) bool {
 	return strings.Contains(q, "password") || strings.Contains(q, "passwd") || strings.Contains(q, "密码") || strings.Contains(q, "口令")
 }
 
-func endpointSigners(filename, certFile string) ([]ssh.Signer, error) {
-	if filename != "" {
-		signer, err := loadSigner(filename, certFile)
-		if err != nil {
-			return nil, err
+func endpointSigners(filename, certFile string) ([]ssh.Signer, func(), error) {
+	noop := func() {}
+	var (
+		agentOnce    sync.Once
+		agentSigners []ssh.Signer
+		agentCleanup func()
+		agentErr     error
+	)
+	getAgent := func() ([]ssh.Signer, error) {
+		agentOnce.Do(func() {
+			agentSigners, agentCleanup, agentErr = dialSSHAgentSigners()
+		})
+		return agentSigners, agentErr
+	}
+	closeAgent := func() {
+		if agentCleanup != nil {
+			agentCleanup()
+			agentCleanup = nil
 		}
-		return []ssh.Signer{signer}, nil
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, nil
+
+	if filename != "" {
+		signer, fromAgent, err := loadSignerWithAgent(filename, certFile, getAgent)
+		if err != nil {
+			closeAgent()
+			return nil, noop, err
+		}
+		if fromAgent && agentCleanup != nil {
+			return []ssh.Signer{signer}, closeAgent, nil
+		}
+		closeAgent()
+		return []ssh.Signer{signer}, noop, nil
 	}
+
 	var keys []ssh.Signer
-	for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa", "id_dsa"} {
-		filename = filepath.Join(home, ".ssh", name)
-		certPath := filename + "-cert.pub"
-		if _, err := os.Stat(certPath); err == nil {
-			if signer, err := loadSigner(filename, certPath); err == nil {
-				keys = append(keys, signer)
+	seen := make(map[string]struct{})
+	usedAgent := false
+	addSigner := func(s ssh.Signer, fromAgent bool) {
+		if s == nil || s.PublicKey() == nil {
+			return
+		}
+		blob := string(s.PublicKey().Marshal())
+		if _, dup := seen[blob]; dup {
+			return
+		}
+		seen[blob] = struct{}{}
+		keys = append(keys, s)
+		if fromAgent {
+			usedAgent = true
+		}
+	}
+
+	if home, err := os.UserHomeDir(); err == nil {
+		for _, name := range []string{"id_ed25519", "id_ecdsa", "id_rsa", "id_dsa"} {
+			keyPath := filepath.Join(home, ".ssh", name)
+			certPath := keyPath + "-cert.pub"
+			if _, err := os.Stat(certPath); err == nil {
+				if signer, fromAgent, err := loadSignerWithAgent(keyPath, certPath, getAgent); err == nil {
+					addSigner(signer, fromAgent)
+				} else if _, statErr := os.Stat(keyPath); errors.Is(statErr, os.ErrNotExist) {
+					if signer, err := loadCertFromAgent(certPath, getAgent); err == nil {
+						addSigner(signer, true)
+					}
+				}
+			}
+			if signer, fromAgent, err := loadSignerWithAgent(keyPath, "", getAgent); err == nil {
+				addSigner(signer, fromAgent)
 			}
 		}
-		if signer, err := loadSigner(filename, ""); err == nil {
-			keys = append(keys, signer)
+	}
+
+	if signers, err := getAgent(); err == nil {
+		for _, s := range signers {
+			addSigner(s, true)
 		}
 	}
-	return keys, nil
+
+	if usedAgent && agentCleanup != nil {
+		return keys, closeAgent, nil
+	}
+	closeAgent()
+	return keys, noop, nil
 }
 
-func loadSigner(filename, certFile string) (ssh.Signer, error) {
-	key, err := os.ReadFile(filename)
-	if err != nil {
-		return nil, errors.New("cannot read configured SSH private key")
-	}
-	signer, err := ssh.ParsePrivateKey(key)
-	if err != nil {
-		return nil, errors.New("invalid SSH private key or key requires a passphrase")
-	}
-	if certFile == "" {
-		return signer, nil
-	}
+func loadCertificate(certFile string) (*ssh.Certificate, error) {
 	raw, err := os.ReadFile(certFile)
 	if err != nil {
 		return nil, errors.New("cannot read configured SSH certificate")
@@ -551,9 +610,125 @@ func loadSigner(filename, certFile string) (ssh.Signer, error) {
 	if !ok {
 		return nil, errors.New("configured SSH certificate is not a certificate")
 	}
-	signer, err = ssh.NewCertSigner(cert, signer)
+	return cert, nil
+}
+
+func matchCertInAgent(cert *ssh.Certificate, agentSigners []ssh.Signer) (ssh.Signer, bool, error) {
+	certBlob := cert.Marshal()
+	for _, s := range agentSigners {
+		if s != nil && s.PublicKey() != nil && bytes.Equal(s.PublicKey().Marshal(), certBlob) {
+			return s, true, nil
+		}
+	}
+	keyBlob := cert.Key.Marshal()
+	for _, s := range agentSigners {
+		if s != nil && s.PublicKey() != nil && bytes.Equal(s.PublicKey().Marshal(), keyBlob) {
+			wrapped, err := ssh.NewCertSigner(cert, s)
+			if err != nil {
+				return nil, false, errors.New("configured SSH certificate does not match the private key")
+			}
+			return wrapped, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func loadCertFromAgent(certFile string, getAgent func() ([]ssh.Signer, error)) (ssh.Signer, error) {
+	cert, err := loadCertificate(certFile)
 	if err != nil {
-		return nil, fmt.Errorf("configured SSH certificate does not match the private key")
+		return nil, err
+	}
+	agentSigners, err := getAgent()
+	if err != nil {
+		return nil, err
+	}
+	signer, ok, err := matchCertInAgent(cert, agentSigners)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, errors.New("certificate key not loaded in ssh-agent")
 	}
 	return signer, nil
+}
+
+func agentPassphraseError(agentErr error) error {
+	if errors.Is(agentErr, errSSHAgentNotConfigured) {
+		return errors.New("configured SSH private key requires a passphrase; load it into ssh-agent with ssh-add (SSH_AUTH_SOCK) or use a passphrase-less private key")
+	}
+	return errors.New("configured SSH private key requires a passphrase and ssh-agent (SSH_AUTH_SOCK) is unavailable; load it with ssh-add or use a passphrase-less private key")
+}
+
+func loadSignerWithAgent(filename, certFile string, getAgent func() ([]ssh.Signer, error)) (ssh.Signer, bool, error) {
+	key, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, false, errors.New("cannot read configured SSH private key")
+	}
+	signer, err := ssh.ParsePrivateKey(key)
+	if err == nil {
+		if certFile == "" {
+			return signer, false, nil
+		}
+		cert, certErr := loadCertificate(certFile)
+		if certErr != nil {
+			return nil, false, certErr
+		}
+		certSigner, wrapErr := ssh.NewCertSigner(cert, signer)
+		if wrapErr != nil {
+			return nil, false, errors.New("configured SSH certificate does not match the private key")
+		}
+		return certSigner, false, nil
+	}
+
+	var missing *ssh.PassphraseMissingError
+	if !errors.As(err, &missing) {
+		return nil, false, errors.New("invalid SSH private key")
+	}
+
+	if certFile != "" {
+		cert, certErr := loadCertificate(certFile)
+		if certErr != nil {
+			return nil, false, certErr
+		}
+		if missing.PublicKey != nil && !bytes.Equal(missing.PublicKey.Marshal(), cert.Key.Marshal()) {
+			return nil, false, errors.New("configured SSH certificate does not match the private key")
+		}
+		agentSigners, agentErr := getAgent()
+		if agentErr != nil {
+			return nil, false, agentPassphraseError(agentErr)
+		}
+		certSigner, ok, wrapErr := matchCertInAgent(cert, agentSigners)
+		if wrapErr != nil {
+			return nil, false, wrapErr
+		}
+		if ok {
+			return certSigner, true, nil
+		}
+		return nil, false, errors.New("configured SSH private key requires a passphrase and is not loaded in ssh-agent; run ssh-add to load it or use a passphrase-less private key")
+	}
+
+	var pubKey ssh.PublicKey
+	if pubRaw, pubErr := os.ReadFile(filename + ".pub"); pubErr == nil {
+		if parsed, _, _, _, parseErr := ssh.ParseAuthorizedKey(pubRaw); parseErr == nil {
+			pubKey = parsed
+		}
+	}
+	if pubKey == nil {
+		pubKey = missing.PublicKey
+	}
+
+	agentSigners, agentErr := getAgent()
+	if agentErr != nil {
+		return nil, false, agentPassphraseError(agentErr)
+	}
+	if pubKey == nil {
+		return nil, false, errors.New("configured SSH private key requires a passphrase and no matching .pub file was found for ssh-agent lookup; run ssh-add (with a .pub file) or use a passphrase-less private key")
+	}
+	wantBlob := pubKey.Marshal()
+	for _, s := range agentSigners {
+		if s != nil && s.PublicKey() != nil && bytes.Equal(s.PublicKey().Marshal(), wantBlob) {
+			return s, true, nil
+		}
+	}
+	return nil, false, errors.New("configured SSH private key requires a passphrase and is not loaded in ssh-agent; run ssh-add to load it or use a passphrase-less private key")
 }

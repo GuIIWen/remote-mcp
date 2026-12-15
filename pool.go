@@ -114,6 +114,7 @@ type Pool struct {
 	promptSlot       chan struct{}
 	log              func(string)
 	remoteAuth       atomic.Bool
+	forceRemoteAuth  atomic.Bool
 	idleProbeAfter   time.Duration
 	idleProbeWait    time.Duration
 	heartbeatTimeout time.Duration
@@ -145,11 +146,67 @@ func (p *Pool) RemoteAuth() bool {
 	return p.remoteAuth.Load()
 }
 
-func (p *Pool) SetRemoteAuth(enabled bool) {
-	p.remoteAuth.Store(enabled)
+func (p *Pool) ForceRemoteAuth() bool {
+	return p.forceRemoteAuth.Load()
+}
+
+func (p *Pool) SetForceRemoteAuth(forced bool) {
 	p.mu.Lock()
+	p.forceRemoteAuth.Store(forced)
+	if forced {
+		p.remoteAuth.Store(true)
+		p.cfg.Daemon.RemoteAuth = true
+	}
+	p.mu.Unlock()
+}
+
+func (p *Pool) SetRemoteAuth(enabled bool) {
+	p.mu.Lock()
+	if !enabled && p.forceRemoteAuth.Load() {
+		enabled = true
+	}
+	p.remoteAuth.Store(enabled)
 	p.cfg.Daemon.RemoteAuth = enabled
 	p.mu.Unlock()
+}
+
+func headlessAuthWarnings(cfg *config) []string {
+	if cfg == nil {
+		return nil
+	}
+	var warnings []string
+	for _, name := range slices.Sorted(maps.Keys(cfg.Bastions)) {
+		b := cfg.Bastions[name]
+		if b.Auth == "password" && b.Password == "" {
+			label := "[bastion]"
+			if name != defaultBastionName {
+				label = fmt.Sprintf("[bastion.%s]", name)
+			}
+			warnings = append(warnings, fmt.Sprintf(
+				"警告: 跳板机 %s 配置了 auth=\"password\" 但未配置明文 password；无头/远程认证模式不支持本地交互输入静态密码，请改用 SSH 密钥/证书/ssh-agent 或在 config.toml 中配置 password（MFA 动态码通过 authenticate_bastion 提交）",
+				label,
+			))
+		}
+	}
+	for _, alias := range slices.Sorted(maps.Keys(cfg.Nodes)) {
+		if !cfg.allowed(alias) {
+			continue
+		}
+		n := cfg.Nodes[alias]
+		if n.Via != "hop" && n.Auth == "password" && n.Password == "" {
+			warnings = append(warnings, fmt.Sprintf(
+				"警告: 白名单节点 [host.%s] 配置了 auth=\"password\" 但未配置明文 password；无头/远程认证模式不支持本地交互输入密码，连接时将快速失败，请在 config.toml 中改用密钥/证书/ssh-agent (auth=\"key\") 或配置明文 password",
+				alias,
+			))
+		}
+	}
+	return warnings
+}
+
+func (p *Pool) logHeadlessAuthWarnings() {
+	for _, warning := range headlessAuthWarnings(p.Snapshot()) {
+		p.logf("%s", warning)
+	}
 }
 
 func (p *Pool) logf(format string, args ...any) {
@@ -223,6 +280,9 @@ func (p *Pool) Apply(next *config) (ReloadResult, error) {
 	p.mu.Lock()
 	old := p.cfg
 	merged := copyConfig(next)
+	if p.forceRemoteAuth.Load() {
+		merged.Daemon.RemoteAuth = true
+	}
 	var result ReloadResult
 	oldDaemon, nextDaemon := old.Daemon, merged.Daemon
 	oldDaemon.RemoteAuth, nextDaemon.RemoteAuth = false, false
@@ -431,6 +491,12 @@ func (p *Pool) transport(ctx context.Context, host string, n node) (*poolLink, *
 		p.invalidate(slot, link)
 	} else if link != nil {
 		p.invalidate(slot, link)
+	}
+
+	if n.Auth == "password" && n.Password == "" && !p.hasCachedPassword(nodeAuthKey(host)) && (p.prompt == nil || p.forceRemoteAuth.Load()) {
+		err := staticNodePasswordError(host)
+		p.noteNode(ctx, host, err, probeSuccess{})
+		return nil, slot, err
 	}
 
 	var via *poolLink

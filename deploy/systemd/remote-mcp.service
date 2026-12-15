@@ -1,0 +1,47 @@
+# Remote MCP Go systemd user service template
+#
+# Install:
+#   mkdir -p ~/.config/systemd/user ~/.local/state/remote-mcp
+#   cp deploy/systemd/remote-mcp.service ~/.config/systemd/user/remote-mcp.service
+#   # Adjust WorkingDirectory and ExecStart paths below if your checkout is elsewhere.
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now remote-mcp.service
+#
+# Keep the user daemon running after SSH logout / across reboots (headless servers):
+#   loginctl enable-linger "$USER"
+#
+# Hot-reload config.toml (nodes, allowlist, skills) via SIGHUP without dropping live SSH sessions:
+#   systemctl --user reload remote-mcp.service
+#
+# Inspect logs and health endpoint:
+#   journalctl --user -u remote-mcp.service -f
+#   curl -sf http://127.0.0.1:8765/healthz
+#
+# Authentication note (headless / non-TTY):
+#   Under systemd (no TTY), remote-mcp-go automatically enforces remote_auth = true
+#   (preserved across reload_config / SIGHUP) and disables interactive terminal prompts:
+#   - Bastion MFA one-time codes are submitted remotely via the MCP tool authenticate_bastion.
+#   - Static credentials must come from config.toml (SSH key / OpenSSH cert / ssh-agent,
+#     or plaintext password). Passphrase-protected keys require SSH_AUTH_SOCK below.
+#   - If using ssh-agent, either uncomment Environment=SSH_AUTH_SOCK=... or run:
+#       systemctl --user import-environment SSH_AUTH_SOCK
+
+[Unit]
+Description=Remote MCP Go Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/remote-mcp
+# Uncomment if using ssh-agent for passphrase-protected SSH keys:
+# Environment=SSH_AUTH_SOCK=%t/ssh-agent.socket
+ExecStart=%h/remote-mcp/.build/remote-mcp-go -config %h/remote-mcp/config.toml -log-file %h/.local/state/remote-mcp/daemon.log
+ExecReload=/bin/kill -HUP $MAINPID
+KillSignal=SIGTERM
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

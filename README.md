@@ -82,7 +82,24 @@ CGO_ENABLED=0 go build -mod=readonly -trimpath -o .build/setup-ssh-keys ./cmd/se
 
 ### `systemd --user` 常驻部署
 
-仓库提供模板 [deploy/systemd/remote-mcp.service](deploy/systemd/remote-mcp.service)（含 `ExecStart`、`ExecReload=/bin/kill -HUP $MAINPID`、`KillSignal=SIGTERM`、`Restart=on-failure`）：
+推荐使用一键安装管理脚本 `install-linux.sh`（自动 `CGO_ENABLED=0` 静态编译、按当前仓库实际路径生成并安装 `systemd --user` 单元、尝试开启 `loginctl linger`、探测 `/healthz` 并可选注册本机客户端）：
+
+```bash
+# 一键编译、安装并启动 systemd --user 常驻服务，同时接入 Claude Code / Codex / Antigravity
+./install-linux.sh install --config ./config.toml --install-client all
+
+# 带 ssh-agent 环境变量安装（适合带口令私钥）
+./install-linux.sh install --config ./config.toml --ssh-auth-sock auto
+
+# 日常管理：查看状态与健康检查 / SIGHUP 热重载 / 重新编译重启 / 查看日志 / 卸载
+./install-linux.sh status
+./install-linux.sh reload
+./install-linux.sh restart
+./install-linux.sh logs -f
+./install-linux.sh uninstall
+```
+
+也可以手动基于模板 [deploy/systemd/remote-mcp.service](deploy/systemd/remote-mcp.service)（含 `ExecStart`、`ExecReload=/bin/kill -HUP $MAINPID`、`KillSignal=SIGTERM`、`Restart=on-failure`）部署：
 
 ```bash
 mkdir -p ~/.config/systemd/user ~/.local/state/remote-mcp
@@ -100,7 +117,7 @@ journalctl --user -u remote-mcp.service -f
 curl -sf http://127.0.0.1:8765/healthz
 ```
 
-若私钥带口令，可在 unit 中配置 `Environment=SSH_AUTH_SOCK=...` 或运行 `systemctl --user import-environment SSH_AUTH_SOCK`。
+若私钥带口令，可在 unit 中配置 `Environment=SSH_AUTH_SOCK=...`、在 `install-linux.sh` 传入 `--ssh-auth-sock auto`，或运行 `systemctl --user import-environment SSH_AUTH_SOCK`。
 
 ## MCP 功能
 

@@ -72,16 +72,16 @@ CGO_ENABLED=0 go build -mod=readonly -trimpath -o .build/remote-mcp-go .
 - **无头（非 TTY）认证与 `ssh-agent`**：
   - 非 TTY 环境自动启用强制 `remote_auth = true` 且禁用终端交互；未配置明文 `password` 的 `auth = "password"` 非 `hop` 节点连接时立即返回 `ErrStaticPasswordRequired` 快速失败，并在启动与热重载日志中打印告警（不影响其余正常节点）。
   - Linux 原生支持 `SSH_AUTH_SOCK`（`ssh-agent`）：显式 `key` 带口令时按 `key + ".pub"` 或 `cert` 公钥从 `ssh-agent` 查找 signer（支持证书 signer 复用与 `ssh.NewCertSigner` 包装）；未配置 `key` 时在 `~/.ssh/id_{ed25519,ecdsa,rsa,dsa}`（含 `-cert.pub`）之外自动纳入 `ssh-agent` 中所有不重复 signer。
-- **`systemd --user` 常驻模板**：使用 [deploy/systemd/remote-mcp.service](deploy/systemd/remote-mcp.service)：
+- **`systemd --user` 一键安装与常驻管理**：优先使用 `install-linux.sh`（也可手动使用模板 [deploy/systemd/remote-mcp.service](deploy/systemd/remote-mcp.service)）：
 
 ```bash
-mkdir -p ~/.config/systemd/user ~/.local/state/remote-mcp
-cp deploy/systemd/remote-mcp.service ~/.config/systemd/user/remote-mcp.service
-systemctl --user daemon-reload
-systemctl --user enable --now remote-mcp.service
-loginctl enable-linger "$USER"                    # 退出 SSH 后保持常驻
-systemctl --user reload remote-mcp.service        # 发送 SIGHUP 热重载
-curl -sf http://127.0.0.1:8765/healthz
+# 一键静态编译、安装启动 systemd --user 服务、探测 /healthz 并注册本机客户端
+./install-linux.sh install --config ./config.toml --install-client all
+./install-linux.sh status          # 查看服务状态并探测 /healthz
+./install-linux.sh reload          # 发送 SIGHUP 热重载 config.toml
+./install-linux.sh restart         # 重新编译并重启服务
+./install-linux.sh logs -f         # 实时查看 journalctl 日志
+./install-linux.sh uninstall       # 停止并卸载 user unit
 ```
 
 ## 2. 配置 `config.toml`

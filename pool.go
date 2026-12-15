@@ -97,6 +97,7 @@ type Pool struct {
 	mu               sync.RWMutex
 	cfg              *config
 	nodes, bastions  map[string]*poolSlot
+	borrowed         map[*poolLink]bool
 	revisions        map[string]uint64
 	epoch            uint64
 	errors           map[string]string
@@ -126,6 +127,7 @@ func newPool(cfg *config, prompt PromptFunc, logf ...func(string)) *Pool {
 	p := &Pool{
 		cfg: copyConfig(cfg), prompt: prompt, log: sink,
 		nodes: make(map[string]*poolSlot), bastions: make(map[string]*poolSlot),
+		borrowed:  make(map[*poolLink]bool),
 		revisions: make(map[string]uint64), errors: make(map[string]string), probes: make(map[string]probeSuccess),
 		gpuStatus: make(map[string]GPUStatus), gpuIntervalWake: make(chan struct{}, 1),
 		bastionErrors: make(map[string]string), passwords: make(map[string]string),
@@ -352,13 +354,35 @@ func linkLive(link *poolLink) bool {
 	return false
 }
 
+func (p *Pool) borrowBastion(name string, src *poolLink) {
+	if src == nil {
+		return
+	}
+	clone := &poolLink{
+		label:       src.label,
+		client:      src.client,
+		parent:      src.parent,
+		raw:         src.raw,
+		serverKeyFP: src.serverKeyFP,
+		closed:      src.closed,
+		createdAt:   src.createdAt,
+		lastUsed:    time.Now(),
+	}
+	slot := p.slotFor(name, true)
+	p.mu.Lock()
+	p.borrowed[clone] = true
+	slot.link = clone
+	p.mu.Unlock()
+}
+
 func (p *Pool) invalidate(slot *poolSlot, old *poolLink) {
 	p.mu.Lock()
 	if slot.link == old {
 		slot.link = nil
 	}
+	isBorrowed := p.borrowed[old]
 	p.mu.Unlock()
-	if old != nil {
+	if old != nil && !isBorrowed {
 		old.close()
 	}
 }
@@ -707,13 +731,14 @@ func (p *Pool) Reset() {
 	links := make([]*poolLink, 0, len(p.nodes)+len(p.bastions))
 	for _, group := range []map[string]*poolSlot{p.nodes, p.bastions} {
 		for _, slot := range group {
-			if slot.link != nil {
+			if slot.link != nil && !p.borrowed[slot.link] {
 				links = append(links, slot.link)
 			}
 		}
 	}
 	clear(p.nodes)
 	clear(p.bastions)
+	clear(p.borrowed)
 	clear(p.errors)
 	clear(p.probes)
 	clear(p.gpuStatus)

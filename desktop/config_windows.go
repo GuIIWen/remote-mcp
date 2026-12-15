@@ -3,8 +3,12 @@
 package desktop
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
@@ -76,6 +80,14 @@ type configurationEditor struct {
 	hostDefaultCWD    *walk.LineEdit
 	hostViaHint       *walk.Label
 
+	testButton *walk.PushButton
+	testStatus *walk.Label
+	testMu     sync.Mutex
+	testing    bool
+	testCancel context.CancelFunc
+	testGen    uint64
+	closed     atomic.Bool
+
 	draft           configDraft
 	entries         []configEntry
 	entriesModel    rows
@@ -92,6 +104,8 @@ var (
 	cacheScopeChoices = []string{"private", "public"}
 	hintGray          = walk.RGB(108, 117, 125)
 	hintAmber         = walk.RGB(154, 103, 0)
+	statusOK          = walk.RGB(21, 128, 61)
+	statusFail        = walk.RGB(185, 28, 28)
 )
 
 func (a *application) openConfig() {
@@ -122,9 +136,16 @@ func (a *application) openConfig() {
 	editor.loading = false
 	editor.loadEntries(configEntry{section: "daemon"})
 	editor.window.Closing().Attach(func(cancel *bool, _ walk.CloseReason) {
-		*cancel = !editor.allowClose()
+		if !editor.allowClose() {
+			*cancel = true
+			return
+		}
+		editor.closed.Store(true)
+		editor.cancelActiveTest()
 	})
 	editor.window.Run()
+	editor.closed.Store(true)
+	editor.cancelActiveTest()
 }
 
 func (e *configurationEditor) markDirty() {
@@ -344,10 +365,12 @@ func (e *configurationEditor) build() error {
 					},
 				}},
 			}},
+			Label{AssignTo: &e.testStatus, MinSize: Size{Height: 18}, TextColor: hintGray},
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 				PushButton{Text: "编辑原始 TOML…", OnClicked: e.editRaw},
 				Label{Text: "保存会重写 config.toml（注释不保留，旧版备份为 config.toml.bak）", TextColor: hintGray},
 				HSpacer{},
+				PushButton{AssignTo: &e.testButton, Text: "测试此节点", Visible: false, OnClicked: e.testCurrent},
 				PushButton{Text: "保存并应用", OnClicked: e.save},
 				PushButton{Text: "关闭", OnClicked: func() { e.window.Cancel() }},
 			}},
@@ -526,6 +549,213 @@ func (e *configurationEditor) showEntry(entry configEntry) {
 		_ = e.hostContainerUser.SetText(configFieldValue(data["container_user"]))
 		_ = e.hostDefaultCWD.SetText(configFieldValue(data["default_cwd"]))
 		e.updateHostViaLayout()
+	}
+	e.updateTestButton()
+}
+
+func (e *configurationEditor) updateTestButton() {
+	if e.testButton == nil {
+		return
+	}
+	e.testMu.Lock()
+	busy := e.testing
+	e.testMu.Unlock()
+	if busy {
+		_ = e.testButton.SetText("取消测试")
+		e.testButton.SetVisible(true)
+		return
+	}
+	switch e.activeSelection.section {
+	case "host":
+		_ = e.testButton.SetText("测试此节点")
+		e.testButton.SetVisible(true)
+	case "bastion":
+		_ = e.testButton.SetText("测试此跳板机")
+		e.testButton.SetVisible(true)
+	default:
+		e.testButton.SetVisible(false)
+	}
+}
+
+func (e *configurationEditor) setTestStatus(text string, color walk.Color) {
+	if e.testStatus == nil {
+		return
+	}
+	e.testStatus.SetTextColor(color)
+	_ = e.testStatus.SetText(text)
+}
+
+func (e *configurationEditor) cancelActiveTest() {
+	e.testMu.Lock()
+	cancel := e.testCancel
+	e.testMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (e *configurationEditor) testCurrent() {
+	e.testMu.Lock()
+	if e.testing {
+		cancel := e.testCancel
+		e.testMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		e.setTestStatus("正在取消连接测试…", hintAmber)
+		return
+	}
+	e.testMu.Unlock()
+
+	entry := e.activeSelection
+	if entry.section != "host" && entry.section != "bastion" {
+		return
+	}
+	if !e.commitActive() {
+		return
+	}
+	rawTOML, err := e.draft.serialize()
+	if err != nil {
+		e.report("校验配置", err)
+		return
+	}
+	targetLabel := "节点 " + entry.name
+	if entry.section == "bastion" {
+		targetLabel = "跳板机 " + entry.name
+	}
+	testCtx, cancel := context.WithCancel(e.app.ctx)
+	e.testMu.Lock()
+	e.testing = true
+	e.testCancel = cancel
+	e.testGen++
+	gen := e.testGen
+	e.testMu.Unlock()
+
+	e.updateTestButton()
+	e.setTestStatus("正在测试 "+targetLabel+" …", hintAmber)
+
+	go func() {
+		defer cancel()
+		msg, testErr := e.app.backend.TestDraftConnection(testCtx, rawTOML, entry.section, entry.name, e.promptInDialog)
+		if e.closed.Load() {
+			return
+		}
+		e.window.Synchronize(func() {
+			if e.closed.Load() {
+				return
+			}
+			e.testMu.Lock()
+			if e.testGen == gen {
+				e.testing = false
+				e.testCancel = nil
+			}
+			e.testMu.Unlock()
+			e.updateTestButton()
+
+			if testErr != nil {
+				if errors.Is(testErr, context.Canceled) || errors.Is(testErr, ErrPromptCanceled) {
+					e.setTestStatus("已取消测试 "+targetLabel, hintGray)
+					return
+				}
+				firstLine := strings.SplitN(strings.TrimSpace(testErr.Error()), "\n", 2)[0]
+				e.setTestStatus("测试失败（"+targetLabel+"）："+firstLine, statusFail)
+				e.app.log("配置测试 " + targetLabel + " 失败: " + testErr.Error())
+				walk.MsgBox(e.window, "测试连接失败："+targetLabel, testErr.Error(), walk.MsgBoxOK|walk.MsgBoxIconError)
+				return
+			}
+			firstLine := strings.SplitN(strings.TrimSpace(msg), "\n", 2)[0]
+			e.setTestStatus("测试通过（"+targetLabel+"）："+firstLine, statusOK)
+			e.app.log("配置测试 " + targetLabel + ": " + msg)
+			walk.MsgBox(e.window, "测试连接成功："+targetLabel, msg, walk.MsgBoxOK|walk.MsgBoxIconInformation)
+		})
+	}()
+}
+
+func (e *configurationEditor) promptInDialog(ctx context.Context, prompt string, echo bool) (string, error) {
+	if e.closed.Load() {
+		return "", ErrPromptCanceled
+	}
+	type reply struct {
+		value string
+		err   error
+	}
+	answer := make(chan reply, 1)
+	var finish sync.Once
+	send := func(val string, err error) {
+		finish.Do(func() {
+			answer <- reply{value: val, err: err}
+		})
+	}
+	var dlgMu sync.Mutex
+	var dlg *walk.Dialog
+
+	e.window.Synchronize(func() {
+		if e.closed.Load() || ctx.Err() != nil {
+			send("", ErrPromptCanceled)
+			return
+		}
+		var input *walk.LineEdit
+		var okBtn, cancelBtn *walk.PushButton
+		var entered string
+		var localDlg *walk.Dialog
+		err := (Dialog{
+			AssignTo:      &localDlg,
+			Title:         "连接认证",
+			MinSize:       Size{Width: 420},
+			Layout:        VBox{},
+			DefaultButton: &okBtn,
+			CancelButton:  &cancelBtn,
+			Children: []Widget{
+				Label{Text: prompt},
+				LineEdit{AssignTo: &input, PasswordMode: !echo},
+				Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+					HSpacer{},
+					PushButton{AssignTo: &okBtn, Text: "确定", OnClicked: func() {
+						entered = input.Text()
+						localDlg.Accept()
+					}},
+					PushButton{AssignTo: &cancelBtn, Text: "取消", OnClicked: func() { localDlg.Cancel() }},
+				}},
+			},
+		}).Create(e.window)
+		if err != nil {
+			send("", err)
+			return
+		}
+		dlgMu.Lock()
+		dlg = localDlg
+		dlgMu.Unlock()
+		if ctx.Err() != nil {
+			localDlg.Cancel()
+			send("", ctx.Err())
+			return
+		}
+		res := localDlg.Run()
+		dlgMu.Lock()
+		dlg = nil
+		dlgMu.Unlock()
+		if res == walk.DlgCmdOK {
+			send(entered, nil)
+		} else {
+			send("", ErrPromptCanceled)
+		}
+	})
+
+	select {
+	case resp := <-answer:
+		return resp.value, resp.err
+	case <-ctx.Done():
+		if !e.closed.Load() {
+			e.window.Synchronize(func() {
+				dlgMu.Lock()
+				d := dlg
+				dlgMu.Unlock()
+				if d != nil {
+					d.Cancel()
+				}
+			})
+		}
+		return "", ctx.Err()
 	}
 }
 

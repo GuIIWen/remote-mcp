@@ -346,6 +346,91 @@ func (b *desktopBackend) TestNode(ctx context.Context, alias string) (string, er
 	return service.tools.pool.Probe(ctx, alias)
 }
 
+func sameBastionLogin(a, b bastionConfig) bool {
+	return a.Host == b.Host && a.Port == b.Port && a.User == b.User &&
+		a.Auth == b.Auth && a.Key == b.Key && a.KnownHosts == b.KnownHosts && a.Password == b.Password
+}
+
+func (b *desktopBackend) TestDraftConnection(ctx context.Context, rawTOML, section, name string, prompt desktop.PromptFunc) (string, error) {
+	name = strings.TrimSpace(name)
+	if (section != "host" && section != "bastion") || name == "" {
+		return "", errors.New("请先选择要测试的节点或跳板机")
+	}
+	cfg, err := parseConfig(b.configFile, []byte(rawTOML))
+	if err != nil {
+		return "", err
+	}
+	testCfg := copyConfig(cfg)
+	// Always allow interactive local prompt during config-editor tests even if
+	// the main service is currently in remote-auth mode.
+	testCfg.Daemon.RemoteAuth = false
+
+	switch section {
+	case "bastion":
+		if _, ok := testCfg.Bastions[name]; !ok {
+			return "", fmt.Errorf("草稿中不存在跳板机 %s", name)
+		}
+		testPool := newPool(testCfg, PromptFunc(prompt))
+		defer testPool.Reset()
+		start := time.Now()
+		if _, _, err := testPool.getBastion(ctx, name); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("跳板机连接成功（%.1fs）", time.Since(start).Seconds()), nil
+
+	case "host":
+		n, ok := testCfg.Nodes[name]
+		if !ok {
+			return "", fmt.Errorf("草稿中不存在节点 %s", name)
+		}
+		inAllowlist := cfg.allowed(name)
+		// Allow probing newly added nodes before the user adds them to [hosts].allowed.
+		testCfg.Hosts.Allowed = []string{"*"}
+		testCfg.patterns = compileAllowed(testCfg.Hosts.Allowed)
+
+		testPool := newPool(testCfg, PromptFunc(prompt))
+		defer testPool.Reset()
+
+		reusedBastion := ""
+		if n.Via != "direct" {
+			bName, routeErr := testCfg.routeBastion(n)
+			if routeErr != nil {
+				return "", routeErr
+			}
+			if service := b.current(); service != nil {
+				livePool := service.tools.pool
+				livePool.mu.RLock()
+				liveCfg, ok := livePool.cfg.Bastions[bName]
+				var liveLink *poolLink
+				if ok && sameBastionLogin(liveCfg, testCfg.Bastions[bName]) {
+					if slot := livePool.bastions[bName]; slot != nil && linkLive(slot.link) {
+						liveLink = slot.link
+					}
+				}
+				livePool.mu.RUnlock()
+				if liveLink != nil {
+					testPool.borrowBastion(bName, liveLink)
+					reusedBastion = bName
+				}
+			}
+		}
+
+		elapsed, err := testPool.Probe(ctx, name)
+		if err != nil {
+			return "", err
+		}
+		msg := fmt.Sprintf("连接成功（%s）", elapsed)
+		if reusedBastion != "" {
+			msg = fmt.Sprintf("连接成功（%s，已复用跳板机 %s）", elapsed, reusedBastion)
+		}
+		if !inAllowlist {
+			msg += "\n提示：该节点尚未加入 [hosts].allowed 白名单，如需允许 AI 访问请添加到白名单。"
+		}
+		return msg, nil
+	}
+	return "", errors.New("不支持的测试项")
+}
+
 func (b *desktopBackend) ReconnectNode(ctx context.Context, alias string) (string, error) {
 	service := b.current()
 	if service == nil {

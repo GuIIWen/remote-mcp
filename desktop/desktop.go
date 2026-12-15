@@ -145,6 +145,7 @@ type Backend interface {
 	SetupSSHKeys(ctx context.Context, req SSHKeySetupRequest, confirm HostKeyConfirmFunc, progress func(SSHKeyTargetResult)) (SSHKeySetupSummary, error)
 	InstallClient(target string) (string, error)
 	TestNode(context.Context, string) (string, error)
+	TestDraftConnection(ctx context.Context, rawTOML, section, name string, prompt PromptFunc) (string, error)
 	TestAll(context.Context) (string, error)
 	ReconnectNode(context.Context, string) (string, error)
 	DeleteNode(context.Context, string) (string, error)

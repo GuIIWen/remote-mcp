@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -124,5 +126,184 @@ func TestDesktopBatchSharesFailedBastionAuthentication(t *testing.T) {
 	msg, err := backend.TestAll(ctx)
 	if err != nil || !strings.Contains(msg, "通过 0 · 失败 3") || passwords.Load() != 1 || len(jump.seen) != 0 {
 		t.Fatalf("batch = %q, %v, passwords = %d, execs = %d", msg, err, passwords.Load(), len(jump.seen))
+	}
+}
+
+func TestDraftConnectionTestsUnsavedNodeBastionAndReusesLiveBastion(t *testing.T) {
+	direct := startAdminSSH(t, "", func(string) testExecution { return testExecution{known: true} })
+	jump := startAdminSSH(t, "", func(string) testExecution { return testExecution{known: true} })
+
+	splitAddr := func(ln net.Listener) (string, uint16) {
+		t.Helper()
+		h, pStr, err := net.SplitHostPort(ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := strconv.ParseUint(pStr, 10, 16)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h, uint16(p)
+	}
+	directHost, directPort := splitAddr(direct.listener)
+	jumpHost, jumpPort := splitAddr(jump.listener)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	origDisk := "[hosts]\nallowed = [\"existing\"]\n"
+	if err := os.WriteFile(cfgPath, []byte(origDisk), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate live pool with an already-connected bastion.
+	liveCfg := &config{
+		Nodes: map[string]node{
+			"existing": {Via: "hop", Access: "full", Node: "existing"},
+		},
+		Bastions: map[string]bastionConfig{
+			"corp": {
+				Host: jumpHost, Port: jumpPort, User: "fixture",
+				Auth: "key", Key: jump.key, KnownHosts: jump.trust,
+			},
+		},
+	}
+	liveCfg.Hosts.Allowed = []string{"existing"}
+	livePool := newPool(liveCfg, nil)
+	defer livePool.Reset()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err := livePool.Probe(ctx, "existing"); err != nil {
+		t.Fatalf("live bastion warmup failed: %v", err)
+	}
+	if jump.accepted.Load() != 1 {
+		t.Fatalf("expected 1 bastion connection after warmup, got %d", jump.accepted.Load())
+	}
+
+	backend := &desktopBackend{
+		parent:     ctx,
+		configFile: cfgPath,
+		service: &runningService{
+			ctx: ctx, tools: &toolService{pool: livePool}, done: make(chan struct{}),
+		},
+	}
+
+	draftTOML := fmt.Sprintf(`[daemon]
+port = 8765
+remote_auth = true
+
+[hosts]
+allowed = ["existing"]
+
+[bastion.corp]
+host = %q
+port = %d
+user = "fixture"
+key = %q
+known_hosts = %q
+
+[host.existing]
+via = "hop"
+bastion = "corp"
+access = "full"
+
+[host.new-direct]
+via = "direct"
+address = %q
+port = %d
+user = "fixture"
+key = %q
+known_hosts = %q
+access = "full"
+
+[host.new-hop]
+via = "hop"
+bastion = "corp"
+node = "worker-99"
+access = "full"
+`, jumpHost, jumpPort, filepath.ToSlash(jump.key), filepath.ToSlash(jump.trust),
+		directHost, directPort, filepath.ToSlash(direct.key), filepath.ToSlash(direct.trust))
+
+	// 1. Unsaved direct node succeeds even before being added to [hosts].allowed,
+	//    includes allowlist hint, and does not touch config.toml on disk.
+	msg, err := backend.TestDraftConnection(ctx, draftTOML, "host", "new-direct", nil)
+	if err != nil {
+		t.Fatalf("TestDraftConnection(new-direct) failed: %v", err)
+	}
+	if !strings.Contains(msg, "连接成功") || !strings.Contains(msg, "白名单") {
+		t.Fatalf("expected success with allowlist hint, got %q", msg)
+	}
+	diskAfter, err := os.ReadFile(cfgPath)
+	if err != nil || string(diskAfter) != origDisk {
+		t.Fatalf("config.toml was modified during draft test: got=%q err=%v", string(diskAfter), err)
+	}
+
+	// 2. Unsaved hop node reuses the live connected bastion without redialing or closing it.
+	msg, err = backend.TestDraftConnection(ctx, draftTOML, "host", "new-hop", nil)
+	if err != nil {
+		t.Fatalf("TestDraftConnection(new-hop) failed: %v", err)
+	}
+	if !strings.Contains(msg, "连接成功") || !strings.Contains(msg, "已复用跳板机 corp") {
+		t.Fatalf("expected hop draft test to reuse live bastion corp, got %q", msg)
+	}
+	if jump.accepted.Load() != 1 {
+		t.Fatalf("expected live bastion to be reused (accepted=1), got %d", jump.accepted.Load())
+	}
+	// Live bastion must remain alive and healthy after temporary testPool.Reset().
+	if _, err := livePool.Probe(ctx, "existing"); err != nil {
+		t.Fatalf("live bastion broke after draft test: %v", err)
+	}
+	if jump.accepted.Load() != 1 {
+		t.Fatalf("live bastion had to reconnect after draft test (accepted=%d)", jump.accepted.Load())
+	}
+
+	// 3. Testing a bastion directly dials fresh using draft settings.
+	msg, err = backend.TestDraftConnection(ctx, draftTOML, "bastion", "corp", nil)
+	if err != nil {
+		t.Fatalf("TestDraftConnection(bastion corp) failed: %v", err)
+	}
+	if !strings.Contains(msg, "跳板机连接成功") {
+		t.Fatalf("unexpected bastion test message: %q", msg)
+	}
+	if jump.accepted.Load() != 2 {
+		t.Fatalf("expected fresh bastion dial (accepted=2), got %d", jump.accepted.Load())
+	}
+
+	// 4. Draft with remote_auth=true still uses the interactive prompt callback
+	//    for password nodes during config-editor tests.
+	pwSrv := startAdminSSH(t, "", func(string) testExecution { return testExecution{known: true} })
+	pwSrv.server.PublicKeyCallback = nil
+	pwSrv.server.PasswordCallback = func(_ ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+		if string(pass) == "draft-secret" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("bad password")
+	}
+	pwHost, pwPort := splitAddr(pwSrv.listener)
+	pwDraft := fmt.Sprintf(`[daemon]
+port = 8765
+remote_auth = true
+
+[hosts]
+allowed = ["*"]
+
+[host.pw-node]
+via = "direct"
+address = %q
+port = %d
+user = "fixture"
+auth = "password"
+known_hosts = %q
+access = "full"
+`, pwHost, pwPort, filepath.ToSlash(pwSrv.trust))
+	var promptCalls atomic.Int32
+	msg, err = backend.TestDraftConnection(ctx, pwDraft, "host", "pw-node", func(_ context.Context, _ string, _ bool) (string, error) {
+		promptCalls.Add(1)
+		return "draft-secret", nil
+	})
+	if err != nil {
+		t.Fatalf("TestDraftConnection(pw-node) failed: %v", err)
+	}
+	if promptCalls.Load() != 1 || !strings.Contains(msg, "连接成功") {
+		t.Fatalf("expected 1 interactive prompt and success, got calls=%d msg=%q", promptCalls.Load(), msg)
 	}
 }

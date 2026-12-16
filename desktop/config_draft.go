@@ -433,11 +433,11 @@ func viaHintText(via, selectedBastion string, bastionCount int) string {
 	var text string
 	switch via {
 	case "hop":
-		text = "提示：hop 节点由跳板机上的 ssh 代为连接，本机的地址 / 密钥 / 密码字段不会生效。"
+		text = "提示：hop 由跳板机上的 ssh 免密连接（不支持密码认证）。如需用密码登录请改选 bastion，或先到主界面点「配置免密…」。"
 	case "direct":
 		text = "提示：直连节点不经过跳板机；认证方式选 password 时若留空密码，将在连接时弹窗输入。"
 	default:
-		text = "提示：经跳板机隧道连接目标机；若跳板机无法解析节点名，请在「地址」中填写 IP 或域名。"
+		text = "提示：经跳板机隧道直连目标机（支持密钥或密码认证）；若跳板机无法解析节点名，请在「地址」中填写 IP 或域名。"
 	}
 	if via != "direct" && bastionCount > 1 && strings.TrimSpace(selectedBastion) == "" {
 		text += "\r\n⚠ 当前有多台跳板机，必须在「所属跳板机」中选择走哪一台，否则保存会报错。"

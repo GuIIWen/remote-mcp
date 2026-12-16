@@ -417,6 +417,9 @@ func (b *desktopBackend) TestDraftConnection(ctx context.Context, rawTOML, secti
 
 		elapsed, err := testPool.Probe(ctx, name)
 		if err != nil {
+			if n.Via == "hop" && strings.Contains(err.Error(), "Permission denied") {
+				return "", fmt.Errorf("%w\n\n提示：hop 模式要求跳板机已对该目标节点配置 SSH 免密（不支持密码认证）。如需用密码连接，请将路由方式改为 bastion，或先到主界面点击「配置免密…」。", err)
+			}
 			return "", err
 		}
 		msg := fmt.Sprintf("连接成功（%s）", elapsed)

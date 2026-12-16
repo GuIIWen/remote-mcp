@@ -61,24 +61,33 @@ type configurationEditor struct {
 	bastionKeepaliveCount *walk.LineEdit
 
 	// Host controls
-	hostVia           *walk.ComboBox
-	hostBastionRow    *walk.Composite
-	hostBastion       *walk.ComboBox
-	hostAccess        *walk.ComboBox
-	hostUser          *walk.LineEdit
-	hostAddress       *walk.LineEdit
-	hostPort          *walk.LineEdit
-	hostAuth          *walk.ComboBox
-	hostKey           *walk.LineEdit
-	hostCert          *walk.LineEdit
-	hostPassword      *walk.LineEdit
-	hostShowPassword  *walk.CheckBox
-	hostKnownHosts    *walk.LineEdit
-	hostNode          *walk.LineEdit
-	hostContainer     *walk.LineEdit
-	hostContainerUser *walk.LineEdit
-	hostDefaultCWD    *walk.LineEdit
-	hostViaHint       *walk.Label
+	hostVia              *walk.ComboBox
+	hostBastionRow       *walk.Composite
+	hostBastion          *walk.ComboBox
+	hostAccess           *walk.ComboBox
+	hostUser             *walk.LineEdit
+	hostAddressRow       *walk.Composite
+	hostAddress          *walk.LineEdit
+	hostPort             *walk.LineEdit
+	hostAuthRow          *walk.Composite
+	hostAuth             *walk.ComboBox
+	hostKeyRow           *walk.Composite
+	hostKey              *walk.LineEdit
+	hostCertRow          *walk.Composite
+	hostCert             *walk.LineEdit
+	hostPasswordRow      *walk.Composite
+	hostPassword         *walk.LineEdit
+	hostShowPassword     *walk.CheckBox
+	hostKnownHostsRow    *walk.Composite
+	hostKnownHosts       *walk.LineEdit
+	hostNodeRow          *walk.Composite
+	hostNode             *walk.LineEdit
+	hostContainerRow     *walk.Composite
+	hostContainer        *walk.LineEdit
+	hostContainerUserRow *walk.Composite
+	hostContainerUser    *walk.LineEdit
+	hostDefaultCWD       *walk.LineEdit
+	hostViaHint          *walk.Label
 
 	testButton *walk.PushButton
 	testStatus *walk.Label
@@ -194,6 +203,14 @@ func (e *configurationEditor) secretRow(label, hint string, assign **walk.LineEd
 			},
 			Label{Text: hint, TextColor: hintGray},
 		},
+	}
+}
+
+func wrapRow(assign **walk.Composite, child Widget) Widget {
+	return Composite{
+		AssignTo: assign,
+		Layout:   VBox{MarginsZero: true, SpacingZero: true},
+		Children: []Widget{child},
 	}
 }
 
@@ -324,7 +341,7 @@ func (e *configurationEditor) build() error {
 							}},
 							// 5. Host panel
 							Composite{AssignTo: &e.hostPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
-								e.comboRow("路由方式", "bastion=经跳板机隧道；hop=跳板机代 ssh；direct=本机直连", viaChoices, &e.hostVia, e.updateHostViaLayout),
+								e.comboRow("路由方式", "bastion=经跳板机隧道；hop=跳板机代 ssh 免密；direct=本机直连", viaChoices, &e.hostVia, e.updateHostViaLayout),
 								Composite{
 									AssignTo: &e.hostBastionRow,
 									Layout:   HBox{MarginsZero: true},
@@ -345,20 +362,20 @@ func (e *configurationEditor) build() error {
 										Label{Text: "多台跳板机时必选，仅一台可留空", TextColor: hintGray},
 									},
 								},
+								Label{AssignTo: &e.hostViaHint, TextColor: hintAmber, MinSize: Size{Height: 36}},
 								e.comboRow("AI 权限", "仅查看允许读文件和搜索；执行与写入需完整权限", accessChoices, &e.hostAccess, nil),
 								e.textRow("用户名", "目标机登录用户名", &e.hostUser),
-								e.textRow("地址", "direct 必填；bastion 无法解析节点名时填 IP/域名", &e.hostAddress),
+								wrapRow(&e.hostAddressRow, e.textRow("地址", "direct 必填；bastion 无法解析节点名时填 IP/域名", &e.hostAddress)),
 								e.textRow("端口", "SSH 端口（direct/bastion 默认 22；hop 为 ssh -p）", &e.hostPort),
-								e.comboRow("认证方式", "direct/bastion 认证方式（hop 由跳板机认证）", authChoices, &e.hostAuth, nil),
-								e.pathRow("私钥路径", "留空回退到所属跳板机 key 或默认密钥对", &e.hostKey),
-								e.pathRow("用户证书", "可选：CA 签发的 *-cert.pub", &e.hostCert),
-								e.secretRow("密码", "auth=password 时使用；留空则连接时弹窗输入", &e.hostPassword, &e.hostShowPassword),
-								e.pathRow("主机密钥记录", "可选：known_hosts 文件，密码节点建议配置", &e.hostKnownHosts),
-								e.textRow("跳板机 ssh 目标", "hop 专用：留空则等于节点名", &e.hostNode),
-								e.textRow("容器名", "hop 专用：设了就在 docker 容器内执行", &e.hostContainer),
-								e.textRow("容器内用户", "hop 专用：docker exec -u（与登录用户独立）", &e.hostContainerUser),
+								wrapRow(&e.hostAuthRow, e.comboRow("认证方式", "direct/bastion 认证方式（key=密钥，password=密码）", authChoices, &e.hostAuth, e.updateHostViaLayout)),
+								wrapRow(&e.hostKeyRow, e.pathRow("私钥路径", "留空回退到所属跳板机 key 或默认密钥对", &e.hostKey)),
+								wrapRow(&e.hostCertRow, e.pathRow("用户证书", "可选：CA 签发的 *-cert.pub", &e.hostCert)),
+								wrapRow(&e.hostPasswordRow, e.secretRow("密码", "auth=password 时使用；留空则连接时弹窗输入", &e.hostPassword, &e.hostShowPassword)),
+								wrapRow(&e.hostKnownHostsRow, e.pathRow("主机密钥记录", "可选：known_hosts 文件，密码节点建议配置", &e.hostKnownHosts)),
+								wrapRow(&e.hostNodeRow, e.textRow("跳板机 ssh 目标", "hop 专用：留空则等于节点名", &e.hostNode)),
+								wrapRow(&e.hostContainerRow, e.textRow("容器名", "hop 专用：设了就在 docker 容器内执行", &e.hostContainer)),
+								wrapRow(&e.hostContainerUserRow, e.textRow("容器内用户", "hop 专用：docker exec -u（与登录用户独立）", &e.hostContainerUser)),
 								e.textRow("默认工作目录", "远端 Linux 路径（容器节点为容器内路径）", &e.hostDefaultCWD),
-								Label{AssignTo: &e.hostViaHint, TextColor: hintAmber, MinSize: Size{Height: 36}},
 								VSpacer{},
 							}},
 						},
@@ -770,8 +787,30 @@ func (e *configurationEditor) currentChoice(cb *walk.ComboBox, choices []string,
 func (e *configurationEditor) updateHostViaLayout() {
 	via := e.currentChoice(e.hostVia, viaChoices, "bastion")
 	bastion := e.currentChoice(e.hostBastion, e.bastionChoices, "")
+	auth := e.currentChoice(e.hostAuth, authChoices, "key")
+	isHop := via == "hop"
+	isPassword := auth == "password"
+
+	if !e.loading && e.formScroll != nil {
+		e.formScroll.SetSuspended(true)
+		defer e.formScroll.SetSuspended(false)
+	}
 	e.hostBastionRow.SetVisible(via != "direct")
-	_ = e.hostViaHint.SetText(viaHintText(via, bastion, len(e.draft.bastionNames())))
+	e.hostAddressRow.SetVisible(!isHop)
+	e.hostAuthRow.SetVisible(!isHop)
+	e.hostKeyRow.SetVisible(!isHop && !isPassword)
+	e.hostCertRow.SetVisible(!isHop && !isPassword)
+	e.hostPasswordRow.SetVisible(!isHop && isPassword)
+	e.hostKnownHostsRow.SetVisible(!isHop)
+	e.hostNodeRow.SetVisible(isHop)
+	e.hostContainerRow.SetVisible(isHop)
+	e.hostContainerUserRow.SetVisible(isHop)
+
+	hint := viaHintText(via, bastion, len(e.draft.bastionNames()))
+	if isHop && (auth == "password" || strings.TrimSpace(e.hostPassword.Text()) != "") {
+		hint += "\r\n⚠ 当前配置带有 password 认证/密码，在 hop 模式下不会生效；如需密码登录请改选 bastion。"
+	}
+	_ = e.hostViaHint.SetText(hint)
 }
 
 func (e *configurationEditor) setParsedField(fields map[string]any, field configField, raw string) error {
@@ -882,28 +921,86 @@ func (e *configurationEditor) commitActive() bool {
 			data["access"] = accessVal
 		}
 		if err == nil {
-			auth := e.currentChoice(e.hostAuth, authChoices, "key")
-			if auth == "key" {
-				delete(data, "auth")
-			} else {
-				data["auth"] = auth
-			}
-			for _, item := range []struct {
+			var fieldsToCommit []struct {
 				field configField
 				val   string
-			}{
-				{configField{"user", "用户名", "text"}, e.hostUser.Text()},
-				{configField{"address", "地址", "text"}, e.hostAddress.Text()},
-				{configField{"port", "端口", "integer"}, e.hostPort.Text()},
-				{configField{"key", "私钥路径", "path"}, e.hostKey.Text()},
-				{configField{"cert", "用户证书", "path"}, e.hostCert.Text()},
-				{configField{"password", "密码", "secret"}, e.hostPassword.Text()},
-				{configField{"known_hosts", "主机密钥记录", "path"}, e.hostKnownHosts.Text()},
-				{configField{"node", "跳板机 ssh 目标", "text"}, e.hostNode.Text()},
-				{configField{"container", "容器名", "text"}, e.hostContainer.Text()},
-				{configField{"container_user", "容器内用户", "text"}, e.hostContainerUser.Text()},
-				{configField{"default_cwd", "默认工作目录", "text"}, e.hostDefaultCWD.Text()},
-			} {
+			}
+			fieldsToCommit = append(fieldsToCommit,
+				struct {
+					field configField
+					val   string
+				}{configField{"user", "用户名", "text"}, e.hostUser.Text()},
+				struct {
+					field configField
+					val   string
+				}{configField{"port", "端口", "integer"}, e.hostPort.Text()},
+				struct {
+					field configField
+					val   string
+				}{configField{"default_cwd", "默认工作目录", "text"}, e.hostDefaultCWD.Text()},
+			)
+			if via == "hop" {
+				delete(data, "address")
+				delete(data, "auth")
+				delete(data, "key")
+				delete(data, "cert")
+				delete(data, "password")
+				delete(data, "known_hosts")
+				fieldsToCommit = append(fieldsToCommit,
+					struct {
+						field configField
+						val   string
+					}{configField{"node", "跳板机 ssh 目标", "text"}, e.hostNode.Text()},
+					struct {
+						field configField
+						val   string
+					}{configField{"container", "容器名", "text"}, e.hostContainer.Text()},
+					struct {
+						field configField
+						val   string
+					}{configField{"container_user", "容器内用户", "text"}, e.hostContainerUser.Text()},
+				)
+			} else {
+				delete(data, "node")
+				delete(data, "container")
+				delete(data, "container_user")
+				auth := e.currentChoice(e.hostAuth, authChoices, "key")
+				if auth == "key" {
+					delete(data, "auth")
+					delete(data, "password")
+					fieldsToCommit = append(fieldsToCommit,
+						struct {
+							field configField
+							val   string
+						}{configField{"key", "私钥路径", "path"}, e.hostKey.Text()},
+						struct {
+							field configField
+							val   string
+						}{configField{"cert", "用户证书", "path"}, e.hostCert.Text()},
+					)
+				} else {
+					data["auth"] = auth
+					delete(data, "key")
+					delete(data, "cert")
+					fieldsToCommit = append(fieldsToCommit,
+						struct {
+							field configField
+							val   string
+						}{configField{"password", "密码", "secret"}, e.hostPassword.Text()},
+					)
+				}
+				fieldsToCommit = append(fieldsToCommit,
+					struct {
+						field configField
+						val   string
+					}{configField{"address", "地址", "text"}, e.hostAddress.Text()},
+					struct {
+						field configField
+						val   string
+					}{configField{"known_hosts", "主机密钥记录", "path"}, e.hostKnownHosts.Text()},
+				)
+			}
+			for _, item := range fieldsToCommit {
 				if err = e.setParsedField(data, item.field, item.val); err != nil {
 					break
 				}

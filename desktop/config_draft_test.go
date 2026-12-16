@@ -1,6 +1,9 @@
 package desktop
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestConfigDraftRejectsLeadingDashAlias(t *testing.T) {
 	draft, err := parseDraft("[host.ok-node]\nvia = \"direct\"\n")
@@ -53,6 +56,9 @@ func TestConfigDraftStructuredFormHelpers(t *testing.T) {
 	}
 	if hint := viaHintText("bastion", "", 2); hint == "" || hint == viaHintText("bastion", "b1", 2) {
 		t.Fatalf("expected multi-bastion warning in hint: %q", hint)
+	}
+	if hopHint := viaHintText("hop", "b1", 1); !strings.Contains(hopHint, "不支持密码认证") || !strings.Contains(hopHint, "bastion") {
+		t.Fatalf("expected hop hint to explain passwordless requirement and bastion alternative: %q", hopHint)
 	}
 	if label := draft.entryLabel(configEntry{section: "host", name: "lab"}); label != "节点  lab  (hop)" {
 		t.Fatalf("entryLabel = %q", label)

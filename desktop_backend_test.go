@@ -306,4 +306,26 @@ access = "full"
 	if promptCalls.Load() != 1 || !strings.Contains(msg, "连接成功") {
 		t.Fatalf("expected 1 interactive prompt and success, got calls=%d msg=%q", promptCalls.Load(), msg)
 	}
+
+	// 5. Hop permission-denied error appends an actionable hint about passwordless SSH / bastion mode.
+	denyJump := startAdminSSH(t, "", func(string) testExecution {
+		return testExecution{known: true, code: 255, stderr: "songjiajun@bw62: Permission denied (publickey,password).\n"}
+	})
+	denyHost, denyPort := splitAddr(denyJump.listener)
+	denyDraft := fmt.Sprintf(`[hosts]
+allowed = ["*"]
+[bastion.z]
+host = %q
+port = %d
+user = "fixture"
+key = %q
+known_hosts = %q
+[host.bw62]
+via = "hop"
+bastion = "z"
+user = "songjiajun"
+`, denyHost, denyPort, filepath.ToSlash(denyJump.key), filepath.ToSlash(denyJump.trust))
+	if _, err := backend.TestDraftConnection(ctx, denyDraft, "host", "bw62", nil); err == nil || !strings.Contains(err.Error(), "不支持密码认证") || !strings.Contains(err.Error(), "bastion") {
+		t.Fatalf("expected actionable hop permission-denied hint, got err=%v", err)
+	}
 }

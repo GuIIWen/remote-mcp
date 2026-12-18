@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -48,15 +49,17 @@ type GPUProcess struct {
 
 // GPUStatus holds the latest accelerator availability and occupancy summary for one host alias.
 type GPUStatus struct {
-	Known     bool
-	Vendor    string
-	Available int
-	Total     int
-	UpdatedAt time.Time
-	Error     string
-	FromHost  string
-	Cards     []GPUCard
-	Processes []GPUProcess
+	Known          bool
+	Vendor         string
+	Available      int
+	Total          int
+	ProbeStartedAt time.Time
+	UpdatedAt      time.Time
+	Error          string
+	FromHost       string
+	Cards          []GPUCard
+	Processes      []GPUProcess
+	probeSeq       uint64
 }
 
 // GPUPollSummary summarizes one full GPU polling pass.
@@ -79,18 +82,19 @@ const gpuProbeScript = `PATH="$PATH:/usr/local/bin:/usr/bin:/opt/hyhal/bin:/opt/
 _collect_pids() {
   _pids="$1"
   [ -z "$_pids" ] && return 0
+  _proc="${_GPU_PROC_ROOT:-/proc}"
   echo "__GPU_PS__"
   _cids=""
   for _p in $_pids; do
-    _u=$(stat -c '%U' "/proc/$_p" 2>/dev/null)
+    _u=$(stat -c '%U' "$_proc/$_p" 2>/dev/null)
     [ -z "$_u" ] && _u=$(ps -o user:64= -p "$_p" 2>/dev/null | head -n 1 | tr -d ' \t\r')
     [ -z "$_u" ] && _u=$(ps -o user= -p "$_p" 2>/dev/null | head -n 1 | tr -d ' \t\r')
     _c=$(ps -o args= -p "$_p" 2>/dev/null | head -n 1 | tr '\t\r\n' '   ' | cut -c1-120)
     [ -z "$_c" ] && _c=$(ps -o comm= -p "$_p" 2>/dev/null | head -n 1 | tr '\t\r\n' '   ')
     [ -z "$_u" ] && [ -z "$_c" ] && continue
     _cid=""
-    if [ -r "/proc/$_p/cgroup" ]; then
-      _cid=$(grep -oE '(docker[-/]|containerd[-/]|cri-containerd-|libpod-)[0-9a-f]{12,64}' "/proc/$_p/cgroup" 2>/dev/null | head -n 1 | grep -oE '[0-9a-f]{12,64}')
+    if [ -r "$_proc/$_p/cgroup" ]; then
+      _cid=$(grep -oE '(docker[-/]|containerd[-/]|cri-containerd-|libpod-)[0-9a-f]{12,64}' "$_proc/$_p/cgroup" 2>/dev/null | head -n 1 | grep -oE '[0-9a-f]{12,64}')
     fi
     printf '%s\t%s\t%s\t%s\n' "$_p" "$_u" "$_cid" "$_c"
     [ -n "$_cid" ] && _cids="$_cids $_cid"
@@ -119,6 +123,27 @@ _collect_pids() {
   fi
 }
 
+_probe_hy_smi() {
+  _smi="$1"
+  echo "__HY_CSV__"
+  "$_smi" --showmeminfo vram --csv 2>/dev/null || { echo "__HY_TXT__"; "$_smi" --showmeminfo vram 2>/dev/null; } || { echo "__HY_PCT__"; "$_smi" --showmemuse; } || exit $?
+  _spids=$("$_smi" --showpids 2>/dev/null)
+  if [ -n "$_spids" ]; then
+    echo "__GPU_HY_PROCS__"
+    printf '%s\n' "$_spids"
+    if ! printf '%s\n' "$_spids" | grep -qE '^[[:blank:]]*PID:[[:blank:]]*[0-9]+'; then
+      _sgpus=$("$_smi" --showpidgpus 2>/dev/null)
+      if [ -n "$_sgpus" ]; then
+        echo "__GPU_ROCM_PIDGPUS__"
+        printf '%s\n' "$_sgpus"
+      fi
+    fi
+    _pids=$(printf '%s\n' "$_spids" | awk '/^[ \t]*PID:[ \t]*[0-9]+/ { sub(/^[ \t]*PID:[ \t]*/, ""); sub(/[^0-9].*/, ""); print; next } /^[ \t]*[0-9]+[ \t]+/ { print $1 }' | sort -u)
+    _collect_pids "$_pids"
+  fi
+  exit 0
+}
+
 if command -v nvidia-smi >/dev/null 2>&1; then
   echo "__NV__"
   nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits || exit $?
@@ -131,34 +156,9 @@ if command -v nvidia-smi >/dev/null 2>&1; then
   fi
   exit 0
 elif command -v hy-smi >/dev/null 2>&1; then
-  echo "__HY_CSV__"
-  hy-smi --showmeminfo vram --csv 2>/dev/null || { echo "__HY_TXT__"; hy-smi --showmeminfo vram 2>/dev/null; } || { echo "__HY_PCT__"; hy-smi --showmemuse; } || exit $?
-  _hpids=$(hy-smi --showpids 2>/dev/null)
-  if [ -n "$_hpids" ]; then
-    echo "__GPU_HY_PROCS__"
-    printf '%s\n' "$_hpids"
-    _pids=$(printf '%s\n' "$_hpids" | awk '/^[ \t]*PID:[ \t]*[0-9]+/ { sub(/^[ \t]*PID:[ \t]*/, ""); sub(/[^0-9].*/, ""); print }' | sort -u)
-    _collect_pids "$_pids"
-  fi
-  exit 0
+  _probe_hy_smi hy-smi
 elif command -v rocm-smi >/dev/null 2>&1; then
-  echo "__HY_CSV__"
-  rocm-smi --showmeminfo vram --csv 2>/dev/null || { echo "__HY_TXT__"; rocm-smi --showmeminfo vram 2>/dev/null; } || { echo "__HY_PCT__"; rocm-smi --showmemuse; } || exit $?
-  _rpids=$(rocm-smi --showpids 2>/dev/null)
-  if [ -n "$_rpids" ]; then
-    echo "__GPU_HY_PROCS__"
-    printf '%s\n' "$_rpids"
-    if ! printf '%s\n' "$_rpids" | grep -qE '^[ \t]*PID:[ \t]*[0-9]+'; then
-      _rgpus=$(rocm-smi --showpidgpus 2>/dev/null)
-      if [ -n "$_rgpus" ]; then
-        echo "__GPU_ROCM_PIDGPUS__"
-        printf '%s\n' "$_rgpus"
-      fi
-    fi
-    _pids=$(printf '%s\n' "$_rpids" | awk '/^[ \t]*PID:[ \t]*[0-9]+/ { sub(/^[ \t]*PID:[ \t]*/, ""); sub(/[^0-9].*/, ""); print; next } /^[ \t]*[0-9]+[ \t]+/ { print $1 }' | sort -u)
-    _collect_pids "$_pids"
-  fi
-  exit 0
+  _probe_hy_smi rocm-smi
 else
   echo "__NONE__"
 fi`
@@ -172,16 +172,58 @@ var (
 	hyPIDVRAMRe        = regexp.MustCompile(`(?i)^\s*VRAM\s+USED\s*\(([^)]+)\)\s*:\s*([0-9]+(?:\.[0-9]+)?)`)
 	rocmPIDTableLineRe = regexp.MustCompile(`^\s*(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\b`)
 	rocmPIDGPUsLineRe  = regexp.MustCompile(`(?i)PID\s+(\d+)\s+is\s+using\s+\d+\s+DRM\s+device\(s\)\s*:\s*(.*)$`)
-	homePathUserRe     = regexp.MustCompile(`(?:^|[\s"'=])/(?:public\d*/home|home|parastor/share|users?)/([a-zA-Z][a-zA-Z0-9._-]{1,31})(?:/|$|[\s"'])`)
+	strictHomeUserRe   = regexp.MustCompile(`(?:^|[\s"'=])/(?:public\d*/home|home|users?)/([a-zA-Z][a-zA-Z0-9._-]{1,31})(?:/|$|[\s"'])`)
+	sharePathUserRe    = regexp.MustCompile(`(?:^|[\s"'=])/parastor/share/([a-zA-Z][a-zA-Z0-9._-]{1,31})(?:/|$|[\s"'])`)
+	lowercaseLinuxUser = regexp.MustCompile(`^[a-z][a-z0-9._-]{1,31}$`)
 	numericOnlyRe      = regexp.MustCompile(`^\d+$`)
 )
 
-var genericPathSegments = map[string]bool{
-	"root": true, "shared": true, "share": true, "public": true, "data": true,
-	"models": true, "model": true, "opendas": true, "common": true, "work": true,
-	"workspace": true, "tmp": true, "admin": true, "datasets": true, "dataset": true,
-	"weights": true, "cache": true, "logs": true, "log": true, "bin": true, "lib": true,
-}
+var (
+	genericPathSegments = map[string]bool{
+		"root": true, "shared": true, "share": true, "public": true, "data": true,
+		"models": true, "model": true, "opendas": true, "common": true, "work": true,
+		"workspace": true, "tmp": true, "temp": true, "admin": true, "datasets": true,
+		"dataset": true, "weights": true, "cache": true, "logs": true, "log": true,
+		"bin": true, "lib": true, "home": true, "users": true, "user": true,
+		"checkpoints": true, "checkpoint": true, "ckpt": true, "ckpts": true,
+		"eval": true, "evals": true, "results": true, "result": true,
+		"output": true, "outputs": true, "scripts": true, "script": true,
+		"configs": true, "config": true, "images": true, "image": true,
+		"bench": true, "benchmark": true, "benchmarks": true,
+		"tools": true, "tool": true, "code": true, "src": true,
+		"projects": true, "project": true, "repos": true, "repo": true,
+		"exp": true, "exps": true, "experiments": true, "run": true, "runs": true,
+		"train": true, "training": true, "infer": true, "inference": true,
+		"serve": true, "serving": true, "deploy": true, "tuning": true, "tune": true,
+		"test": true, "tests": true, "demo": true, "demos": true,
+		"build": true, "dist": true, "release": true, "releases": true,
+		"archive": true, "backup": true, "backups": true, "scratch": true, "storage": true,
+		"download": true, "downloads": true, "upload": true, "uploads": true,
+		"docker": true, "containers": true, "container": true,
+		"packages": true, "wheels": true, "conda": true, "envs": true, "venv": true,
+		"soft": true, "software": true, "apps": true, "app": true,
+		"pretrained": true, "hf_cache": true, "huggingface": true, "modelscope": true,
+		"dl_data": true, "llm-models": true, "llm_models": true,
+		"opt": true, "usr": true, "etc": true, "var": true, "mnt": true, "srv": true,
+	}
+	systemTopDirs = map[string]bool{
+		"opt": true, "usr": true, "etc": true, "dev": true, "sys": true, "proc": true,
+		"var": true, "lib": true, "lib64": true, "bin": true, "sbin": true, "run": true,
+		"tmp": true, "module": true, "boot": true, "srv": true, "media": true, "snap": true,
+	}
+	sharedMountSegments = map[string]bool{
+		"opendas": true, "dl_data": true, "llm-models": true, "llm_models": true,
+		"models": true, "datasets": true, "weights": true, "pretrained": true,
+		"hf_cache": true, "huggingface": true, "modelscope": true,
+	}
+	sharedTopRoots = map[string]bool{
+		"public": true, "share": true, "shared": true, "home": true, "users": true,
+		"user": true, "data": true, "mnt": true, "storage": true, "parastor": true,
+		"nfs": true, "scratch": true, "work": true, "workspace": true, "cache": true,
+		"root": true,
+	}
+	numberedSharedRootRe = regexp.MustCompile(`^(?:data|public)\d+$`)
+)
 
 func roundMiB(v float64) int {
 	if v < 0 {
@@ -876,34 +918,100 @@ func parseGPUDockerSection(body string) map[string]*gpuDockerInfo {
 	return out
 }
 
-func isSharedOrSystemMount(path string) bool {
-	lower := strings.ToLower(path)
-	for _, prefix := range []string{"/opt/", "/usr/", "/etc/", "/dev/", "/sys/", "/proc/", "/var/", "/lib/", "/lib64/", "/bin/", "/sbin/", "/run/", "/tmp/", "/module/"} {
-		if strings.HasPrefix(lower, prefix) || lower == strings.TrimSuffix(prefix, "/") {
-			return true
-		}
+func isPersonalMountRoot(segs []string) bool {
+	if len(segs) >= 2 && (segs[0] == "home" || segs[0] == "user" || segs[0] == "users") {
+		u := segs[1]
+		return !genericPathSegments[u] && !sharedMountSegments[u] && !numericOnlyRe.MatchString(u)
 	}
-	for _, marker := range []string{"/opendas/", "/dl_data/", "/llm-models/", "/models/", "/datasets/"} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
+	if len(segs) >= 3 && (segs[0] == "public" || numberedSharedRootRe.MatchString(segs[0])) && segs[1] == "home" {
+		u := segs[2]
+		return !genericPathSegments[u] && !sharedMountSegments[u] && !numericOnlyRe.MatchString(u)
 	}
-	return lower == "/" || lower == "/public" || lower == "/public4" || lower == "/share"
+	if len(segs) >= 3 && segs[0] == "parastor" && segs[1] == "share" {
+		u := segs[2]
+		return !genericPathSegments[u] && !sharedMountSegments[u] && !numericOnlyRe.MatchString(u)
+	}
+	return false
 }
 
-func extractUserFromPathOrText(s string) string {
-	for _, match := range homePathUserRe.FindAllStringSubmatch(s, -1) {
+func isSharedOrSystemMount(rawPath string) bool {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return true
+	}
+	clean := path.Clean(trimmed)
+	lower := strings.ToLower(clean)
+	if lower == "/" || lower == "." {
+		return true
+	}
+	segs := strings.Split(strings.TrimPrefix(lower, "/"), "/")
+	if len(segs) == 0 || segs[0] == "" {
+		return true
+	}
+	if systemTopDirs[segs[0]] {
+		return true
+	}
+	// Paths already scoped under a personal user directory (e.g. /public/home/alice/models
+	// or /home/bob/hf_cache) belong to that user rather than a shared cluster store.
+	if isPersonalMountRoot(segs) {
+		return false
+	}
+	for _, seg := range segs {
+		if sharedMountSegments[seg] {
+			return true
+		}
+	}
+	if len(segs) == 1 {
+		return sharedTopRoots[segs[0]] || numberedSharedRootRe.MatchString(segs[0])
+	}
+	if len(segs) == 2 {
+		switch segs[0] {
+		case "parastor":
+			return segs[1] == "share" || segs[1] == "shared" || segs[1] == "data"
+		case "mnt", "storage":
+			return sharedTopRoots[segs[1]] || numberedSharedRootRe.MatchString(segs[1]) || segs[1] == "common"
+		default:
+			if segs[0] == "public" || numberedSharedRootRe.MatchString(segs[0]) {
+				return segs[1] == "home" || segs[1] == "share" || segs[1] == "shared" || segs[1] == "data" || segs[1] == "common"
+			}
+		}
+	}
+	if len(segs) >= 3 && segs[0] == "parastor" && segs[1] == "share" && genericPathSegments[segs[2]] {
+		return true
+	}
+	return false
+}
+
+func extractPathSegments(s string, re *regexp.Regexp) []string {
+	var out []string
+	for _, match := range re.FindAllStringSubmatch(s, -1) {
 		if len(match) < 2 {
 			continue
 		}
 		candidate := strings.TrimSpace(match[1])
-		if candidate == "" || numericOnlyRe.MatchString(candidate) {
+		lower := strings.ToLower(candidate)
+		if candidate == "" || numericOnlyRe.MatchString(candidate) || genericPathSegments[lower] || sharedMountSegments[lower] {
 			continue
 		}
-		if genericPathSegments[strings.ToLower(candidate)] {
-			continue
+		out = appendUniqueCandidate(out, candidate)
+	}
+	return out
+}
+
+func extractStrictHomeUser(s string) string {
+	if matches := extractPathSegments(s, strictHomeUserRe); len(matches) > 0 {
+		return matches[0]
+	}
+	return ""
+}
+
+func extractWeakShareMountUser(mp string) string {
+	for _, candidate := range extractPathSegments(mp, sharePathUserRe) {
+		// Uncorroborated /parastor/share/<seg> mounts (e.g. chmod 700 user dirs) must look like
+		// a lowercase Linux username so model/project dirs such as Qwen3-235B are not mistaken for users.
+		if lowercaseLinuxUser.MatchString(candidate) {
+			return candidate
 		}
-		return candidate
 	}
 	return ""
 }
@@ -916,37 +1024,144 @@ func isUsefulUsername(u string) bool {
 	return true
 }
 
+func isTokenBoundary(b byte) bool {
+	return !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9'))
+}
+
+func containerNameMatchesUser(containerName, user string) bool {
+	name := strings.ToLower(strings.TrimSpace(containerName))
+	u := strings.ToLower(strings.TrimSpace(user))
+	if name == "" || u == "" {
+		return false
+	}
+	for start := 0; start < len(name); {
+		idx := strings.Index(name[start:], u)
+		if idx < 0 {
+			return false
+		}
+		pos := start + idx
+		end := pos + len(u)
+		leftOK := pos == 0 || isTokenBoundary(name[pos-1])
+		rightOK := end == len(name) || isTokenBoundary(name[end])
+		if leftOK && rightOK {
+			return true
+		}
+		start = pos + 1
+	}
+	return false
+}
+
+func disambiguateCandidates(candidates []string, command string, ctr *gpuDockerInfo) string {
+	if len(candidates) == 1 {
+		return candidates[0]
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	if command != "" {
+		var cmdSegs []string
+		cmdSegs = append(cmdSegs, extractPathSegments(command, strictHomeUserRe)...)
+		cmdSegs = append(cmdSegs, extractPathSegments(command, sharePathUserRe)...)
+		var cmdMatches []string
+		for _, c := range candidates {
+			for _, seg := range cmdSegs {
+				if strings.EqualFold(c, seg) {
+					cmdMatches = appendUniqueCandidate(cmdMatches, c)
+					break
+				}
+			}
+		}
+		if len(cmdMatches) == 1 {
+			return cmdMatches[0]
+		}
+	}
+	if ctr == nil {
+		return ""
+	}
+	var nameMatches []string
+	for _, c := range candidates {
+		if containerNameMatchesUser(ctr.name, c) {
+			nameMatches = append(nameMatches, c)
+		}
+	}
+	if len(nameMatches) == 1 {
+		return nameMatches[0]
+	}
+	if cfgUser, _, _ := strings.Cut(ctr.configUser, ":"); isUsefulUsername(cfgUser) {
+		for _, c := range candidates {
+			if strings.EqualFold(c, cfgUser) {
+				return c
+			}
+		}
+	}
+	return ""
+}
+
+func appendUniqueCandidate(list []string, candidate string) []string {
+	if candidate == "" {
+		return list
+	}
+	for _, existing := range list {
+		if existing == candidate {
+			return list
+		}
+	}
+	return append(list, candidate)
+}
+
 func resolveGPUProcessUser(osUser, command string, inContainer bool, ctr *gpuDockerInfo) string {
-	if isUsefulUsername(osUser) {
+	if !inContainer {
+		if isUsefulUsername(osUser) {
+			return osUser
+		}
+		if u := extractStrictHomeUser(command); u != "" {
+			return u
+		}
 		return osUser
 	}
+
+	// Container process: host stat('%U') can suffer UID-namespace collisions (e.g. container UID 1000
+	// mapping to an unrelated host user), so prefer explicit command/mount/docker evidence over osUser.
+	// Only strict personal home directories (/home/<u>, /public*/home/<u>, /users?/<u>) may preempt
+	// container mounts; uncorroborated /parastor/share/<seg> flags (such as --model-path /parastor/share/Qwen3-235B)
+	// must never override mount attribution or be treated as a username.
+	if u := extractStrictHomeUser(command); u != "" {
+		return u
+	}
+
 	if ctr != nil {
+		var strictPathCandidates []string
+		var mountCandidates []string
+		for _, mp := range ctr.mounts {
+			if isSharedOrSystemMount(mp) {
+				continue
+			}
+			if u := extractStrictHomeUser(mp); u != "" {
+				strictPathCandidates = appendUniqueCandidate(strictPathCandidates, u)
+				continue
+			}
+			// Real stat owner beats guessing a directory segment under /parastor/share/.
+			if owner := ctr.mountOwners[mp]; isUsefulUsername(owner) {
+				mountCandidates = appendUniqueCandidate(mountCandidates, owner)
+			} else if u := extractWeakShareMountUser(mp); u != "" {
+				mountCandidates = appendUniqueCandidate(mountCandidates, u)
+			}
+		}
+		if len(strictPathCandidates) > 0 {
+			return disambiguateCandidates(strictPathCandidates, command, ctr)
+		}
+		if len(mountCandidates) > 0 {
+			return disambiguateCandidates(mountCandidates, command, ctr)
+		}
+
 		if cfgUser, _, _ := strings.Cut(ctr.configUser, ":"); isUsefulUsername(cfgUser) {
 			return cfgUser
 		}
-		for _, mp := range ctr.mounts {
-			if isSharedOrSystemMount(mp) {
-				continue
-			}
-			if u := extractUserFromPathOrText(mp); u != "" {
-				return u
-			}
-		}
-		for _, mp := range ctr.mounts {
-			if isSharedOrSystemMount(mp) {
-				continue
-			}
-			if owner := ctr.mountOwners[mp]; isUsefulUsername(owner) {
-				return owner
-			}
-		}
-	}
-	if u := extractUserFromPathOrText(command); u != "" {
-		return u
-	}
-	if inContainer && ctr != nil && ctr.name != "" {
 		return ""
 	}
+
+	// Container detected via cgroup but docker inspect unavailable (e.g. permission denied):
+	// fall back to host osUser (UI displays ContainerID alongside it).
 	return osUser
 }
 
@@ -1119,6 +1334,16 @@ func (p *Pool) snapshotWithRevisions() (*config, map[string]uint64, uint64) {
 	return copyConfig(p.cfg), maps.Clone(p.revisions), p.epoch
 }
 
+func isNewerGPUProbe(existing, incoming GPUStatus) bool {
+	if existing.probeSeq != 0 && incoming.probeSeq != 0 {
+		return existing.probeSeq > incoming.probeSeq
+	}
+	if !existing.ProbeStartedAt.IsZero() && !incoming.ProbeStartedAt.IsZero() {
+		return existing.ProbeStartedAt.After(incoming.ProbeStartedAt)
+	}
+	return false
+}
+
 func (p *Pool) setGPUStatus(alias string, snapRev, snapEpoch uint64, status GPUStatus, childRevs map[string]uint64, probeElapsed time.Duration) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1127,6 +1352,9 @@ func (p *Pool) setGPUStatus(alias string, snapRev, snapEpoch uint64, status GPUS
 	}
 	aliasValid := false
 	if _, ok := p.cfg.Nodes[alias]; ok && p.revisions[alias] == snapRev {
+		if prev, hasPrev := p.gpuStatus[alias]; hasPrev && isNewerGPUProbe(prev, status) && (prev.Known || !status.Known) {
+			return false
+		}
 		aliasValid = true
 		p.gpuStatus[alias] = status
 		if status.Known {
@@ -1169,6 +1397,9 @@ func (p *Pool) clearGPUStatus(alias string, snapRev, snapEpoch uint64, childRevs
 // containers without a matching configured host are probed inside the container.
 func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 	var summary GPUPollSummary
+	if err := ctx.Err(); err != nil {
+		return summary, err
+	}
 	if !p.gpuPolling.CompareAndSwap(false, true) {
 		return summary, errors.New("卡状态正在刷新中，请稍候")
 	}
@@ -1251,14 +1482,16 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 			}
 			defer func() { <-sem }()
 
-			probeCtx, cancel := context.WithTimeout(withNoPrompt(ctx), gpuProbeTimeout)
-			defer cancel()
 			started := time.Now()
-			res, err := p.Run(probeCtx, alias, gpuProbeScript, "", gpuProbeTimeout, false)
+			probeSeq := p.gpuProbeSeq.Add(1)
+			res, err := p.Run(withNoPrompt(ctx), alias, gpuProbeScript, "", gpuProbeTimeout, false)
+			if ctx.Err() != nil {
+				return
+			}
 			now := time.Now()
 			elapsed := now.Sub(started)
 			if err != nil {
-				if p.setGPUStatus(alias, aliasRev, snapEpoch, GPUStatus{Known: false, UpdatedAt: now, Error: err.Error()}, childRevs, 0) {
+				if p.setGPUStatus(alias, aliasRev, snapEpoch, GPUStatus{Known: false, ProbeStartedAt: started, UpdatedAt: now, Error: err.Error(), probeSeq: probeSeq}, childRevs, 0) {
 					mu.Lock()
 					summary.Failed++
 					mu.Unlock()
@@ -1267,14 +1500,16 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 			}
 			parsed, parseErr := parseGPUProbeOutput(res.Stdout, res.Code, res.Stderr)
 			if parseErr != nil {
-				if p.setGPUStatus(alias, aliasRev, snapEpoch, GPUStatus{Known: false, UpdatedAt: now, Error: parseErr.Error()}, childRevs, 0) {
+				if p.setGPUStatus(alias, aliasRev, snapEpoch, GPUStatus{Known: false, ProbeStartedAt: started, UpdatedAt: now, Error: parseErr.Error(), probeSeq: probeSeq}, childRevs, 0) {
 					mu.Lock()
 					summary.Failed++
 					mu.Unlock()
 				}
 				return
 			}
+			parsed.ProbeStartedAt = started
 			parsed.UpdatedAt = now
+			parsed.probeSeq = probeSeq
 			if !p.setGPUStatus(alias, aliasRev, snapEpoch, parsed, childRevs, elapsed) {
 				return
 			}
@@ -1310,6 +1545,9 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 // PollNodeGPU probes one allowed node (or its backing physical host for container aliases)
 // for card availability and occupancy details without triggering interactive auth prompts.
 func (p *Pool) PollNodeGPU(ctx context.Context, alias string) (GPUStatus, string, error) {
+	if err := ctx.Err(); err != nil {
+		return GPUStatus{}, "", err
+	}
 	cfg, snapRevs, snapEpoch := p.snapshotWithRevisions()
 	if _, ok := cfg.Nodes[alias]; !ok {
 		return GPUStatus{}, "", fmt.Errorf("未找到节点 %q", alias)
@@ -1347,22 +1585,26 @@ func (p *Pool) PollNodeGPU(ctx context.Context, alias string) (GPUStatus, string
 		return GPUStatus{}, target, fmt.Errorf("节点 %s 尚未输入密码，无法刷新", target)
 	}
 
-	probeCtx, cancel := context.WithTimeout(withNoPrompt(ctx), gpuProbeTimeout)
-	defer cancel()
 	started := time.Now()
-	res, err := p.Run(probeCtx, target, gpuProbeScript, "", gpuProbeTimeout, false)
+	probeSeq := p.gpuProbeSeq.Add(1)
+	res, err := p.Run(withNoPrompt(ctx), target, gpuProbeScript, "", gpuProbeTimeout, false)
+	if ctx.Err() != nil {
+		return GPUStatus{}, target, ctx.Err()
+	}
 	now := time.Now()
 	elapsed := now.Sub(started)
 	if err != nil {
-		p.setGPUStatus(target, snapRevs[target], snapEpoch, GPUStatus{Known: false, UpdatedAt: now, Error: err.Error()}, childRevs, 0)
+		p.setGPUStatus(target, snapRevs[target], snapEpoch, GPUStatus{Known: false, ProbeStartedAt: started, UpdatedAt: now, Error: err.Error(), probeSeq: probeSeq}, childRevs, 0)
 		return GPUStatus{}, target, err
 	}
 	parsed, parseErr := parseGPUProbeOutput(res.Stdout, res.Code, res.Stderr)
 	if parseErr != nil {
-		p.setGPUStatus(target, snapRevs[target], snapEpoch, GPUStatus{Known: false, UpdatedAt: now, Error: parseErr.Error()}, childRevs, 0)
+		p.setGPUStatus(target, snapRevs[target], snapEpoch, GPUStatus{Known: false, ProbeStartedAt: started, UpdatedAt: now, Error: parseErr.Error(), probeSeq: probeSeq}, childRevs, 0)
 		return GPUStatus{}, target, parseErr
 	}
+	parsed.ProbeStartedAt = started
 	parsed.UpdatedAt = now
+	parsed.probeSeq = probeSeq
 	p.setGPUStatus(target, snapRevs[target], snapEpoch, parsed, childRevs, elapsed)
 	return parsed, target, nil
 }

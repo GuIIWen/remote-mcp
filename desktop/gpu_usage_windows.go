@@ -3,12 +3,13 @@
 package desktop
 
 import (
-	"context"
 	"fmt"
 	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unsafe"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
@@ -16,6 +17,7 @@ import (
 )
 
 type gpuDetailEntry struct {
+	Key       string
 	CardLabel string
 	VRAMText  string
 	UserText  string
@@ -44,11 +46,18 @@ type gpuUsageWindow struct {
 	visibleNodes  []Node
 	detailEntries []gpuDetailEntry
 	selectedAlias string
+	pendingFocus  string
+	detailAlias   string
+	rendering     bool
 
-	nodeRefreshing bool
-	cancelRefresh  context.CancelFunc
-	lastStatusMsg  string
-	closed         bool
+	nodeRefreshing        bool
+	lastStatusMsg         string
+	waitingBgRefresh      bool
+	bgRefreshBaseline     time.Time
+	openRefreshBaseline   time.Time
+	initialSummaryApplied bool
+	initialDetailApplied  bool
+	closed                bool
 }
 
 func (a *application) openGPUUsage(focusAlias string) {
@@ -57,11 +66,15 @@ func (a *application) openGPUUsage(focusAlias string) {
 	}
 	if a.gpuUsage != nil && !a.gpuUsage.closed {
 		w := a.gpuUsage
-		if win.IsIconic(w.dialog.Handle()) {
-			win.ShowWindow(w.dialog.Handle(), win.SW_RESTORE)
+		hwnd := w.dialog.Handle()
+		if win.IsIconic(hwnd) {
+			win.ShowWindow(hwnd, win.SW_RESTORE)
+		} else if !win.IsWindowVisible(hwnd) {
+			win.ShowWindow(hwnd, win.SW_SHOW)
 		}
-		w.dialog.Show()
+		_ = w.dialog.BringToTop()
 		_ = w.dialog.Activate()
+		win.SetForegroundWindow(hwnd)
 		if focusAlias != "" {
 			w.focusAlias(focusAlias)
 		}
@@ -78,24 +91,22 @@ func (a *application) openGPUUsage(focusAlias string) {
 		_ = w.dialog.SetIcon(a.icon)
 	}
 	enableMinMaxButtons(w.dialog)
+	w.attachLayoutSelectionFallback()
 	w.dialog.Closing().Attach(func(_ *bool, _ walk.CloseReason) {
 		w.closed = true
-		if w.cancelRefresh != nil {
-			w.cancelRefresh()
-			w.cancelRefresh = nil
-		}
 		if a.gpuUsage == w {
 			a.gpuUsage = nil
 		}
 	})
 
 	a.gpuUsage = w
-	w.render(a.data)
 	if focusAlias != "" {
-		w.focusAlias(focusAlias)
+		w.rememberFocusAlias(a.data.Nodes, focusAlias)
 	}
+	w.render(a.data)
 	w.dialog.Show()
 	w.positionNearMain()
+	w.ensureSelectionsApplied()
 	_ = w.dialog.Activate()
 	w.triggerOpenRefresh()
 }
@@ -114,30 +125,120 @@ func enableMinMaxButtons(dlg *walk.Dialog) {
 	win.SetWindowPos(hwnd, 0, 0, 0, 0, 0, win.SWP_NOMOVE|win.SWP_NOSIZE|win.SWP_NOZORDER|win.SWP_FRAMECHANGED)
 }
 
+func clampRectToWorkArea(r, work walk.Rectangle) walk.Rectangle {
+	if work.Width <= 0 || work.Height <= 0 {
+		return r
+	}
+	if r.Width > work.Width {
+		r.Width = work.Width
+	}
+	if r.Height > work.Height {
+		r.Height = work.Height
+	}
+	if r.X+r.Width > work.X+work.Width {
+		r.X = work.X + work.Width - r.Width
+	}
+	if r.X < work.X {
+		r.X = work.X
+	}
+	if r.Y+r.Height > work.Y+work.Height {
+		r.Y = work.Y + work.Height - r.Height
+	}
+	if r.Y < work.Y {
+		r.Y = work.Y
+	}
+	return r
+}
+
 func (w *gpuUsageWindow) positionNearMain() {
 	if w.dialog == nil || w.closed {
 		return
 	}
 	_ = w.dialog.SetSize(walk.Size{Width: 940, Height: 640})
-	if w.app == nil || w.app.window == nil || !w.app.window.Visible() || win.IsIconic(w.app.window.Handle()) {
+	curBounds := w.dialog.BoundsPixels()
+	target := curBounds
+	refHWND := w.dialog.Handle()
+	centeredOnOwner := false
+	if w.app != nil && w.app.window != nil && w.app.window.Visible() && !win.IsIconic(w.app.window.Handle()) {
+		ownerBounds := w.app.window.BoundsPixels()
+		target.X = ownerBounds.X + (ownerBounds.Width-curBounds.Width)/2
+		target.Y = ownerBounds.Y + (ownerBounds.Height-curBounds.Height)/2
+		refHWND = w.app.window.Handle()
+		centeredOnOwner = true
+	}
+	var mi win.MONITORINFO
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if hMon := win.MonitorFromWindow(refHWND, win.MONITOR_DEFAULTTONEAREST); hMon != 0 && win.GetMonitorInfo(hMon, &mi) {
+		work := walk.Rectangle{
+			X:      int(mi.RcWork.Left),
+			Y:      int(mi.RcWork.Top),
+			Width:  int(mi.RcWork.Right - mi.RcWork.Left),
+			Height: int(mi.RcWork.Bottom - mi.RcWork.Top),
+		}
+		if !centeredOnOwner {
+			target.X = work.X + (work.Width-target.Width)/2
+			target.Y = work.Y + (work.Height-target.Height)/2
+		}
+		target = clampRectToWorkArea(target, work)
+	}
+	_ = w.dialog.SetBoundsPixels(target)
+}
+
+func (w *gpuUsageWindow) attachLayoutSelectionFallback() {
+	if w.summaryTable != nil {
+		w.summaryTable.SizeChanged().Attach(func() {
+			if w.closed || w.initialSummaryApplied || w.summaryTable == nil || !win.IsWindowVisible(w.summaryTable.Handle()) {
+				return
+			}
+			if sz := w.summaryTable.SizePixels(); sz.Width <= 0 || sz.Height <= 0 {
+				return
+			}
+			w.initialSummaryApplied = true
+			if len(w.visibleNodes) > 0 {
+				w.ensureSelectionsApplied()
+			}
+		})
+	}
+	if w.detailTable != nil {
+		w.detailTable.SizeChanged().Attach(func() {
+			if w.closed || w.initialDetailApplied || w.detailTable == nil || !win.IsWindowVisible(w.detailTable.Handle()) {
+				return
+			}
+			if sz := w.detailTable.SizePixels(); sz.Width <= 0 || sz.Height <= 0 {
+				return
+			}
+			w.initialDetailApplied = true
+			if len(w.detailEntries) > 0 {
+				w.ensureSelectionsApplied()
+			}
+		})
+	}
+}
+
+func (w *gpuUsageWindow) ensureSelectionsApplied() {
+	if w == nil || w.closed || w.summaryTable == nil {
 		return
 	}
-	ownerBounds := w.app.window.BoundsPixels()
-	curBounds := w.dialog.BoundsPixels()
-	x := ownerBounds.X + (ownerBounds.Width-curBounds.Width)/2
-	y := ownerBounds.Y + (ownerBounds.Height-curBounds.Height)/2
-	if ownerBounds.X >= 0 && x < 0 {
-		x = 24
+	summaryIdx := w.selectedSummaryIndex()
+	if summaryIdx < 0 && len(w.visibleNodes) > 0 {
+		summaryIdx = 0
+		w.selectedAlias = w.visibleNodes[0].Alias
 	}
-	if ownerBounds.Y >= 0 && y < 0 {
-		y = 24
+	prevRendering := w.rendering
+	w.rendering = true
+	if summaryIdx >= 0 && summaryIdx < len(w.visibleNodes) {
+		_ = w.summaryTable.SetCurrentIndex(summaryIdx)
 	}
-	_ = w.dialog.SetBoundsPixels(walk.Rectangle{
-		X:      x,
-		Y:      y,
-		Width:  curBounds.Width,
-		Height: curBounds.Height,
-	})
+	if w.detailTable != nil && len(w.detailEntries) > 0 {
+		detailIdx := w.detailTable.CurrentIndex()
+		if detailIdx < 0 || detailIdx >= len(w.detailEntries) {
+			detailIdx = 0
+		}
+		_ = w.detailTable.SetCurrentIndex(detailIdx)
+	}
+	w.rendering = prevRendering
+	w.onDetailSelectionChanged()
+	w.updateButtons()
 }
 
 func (w *gpuUsageWindow) close() {
@@ -145,10 +246,6 @@ func (w *gpuUsageWindow) close() {
 		return
 	}
 	w.closed = true
-	if w.cancelRefresh != nil {
-		w.cancelRefresh()
-		w.cancelRefresh = nil
-	}
 	if w.app != nil && w.app.gpuUsage == w {
 		w.app.gpuUsage = nil
 	}
@@ -164,12 +261,16 @@ func (w *gpuUsageWindow) build() error {
 		Layout:   VBox{},
 		Children: []Widget{
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-				Label{AssignTo: &w.overviewLbl, Font: Font{PointSize: 9, Bold: true}},
+				Label{AssignTo: &w.overviewLbl, Font: Font{PointSize: 9, Bold: true}, EllipsisMode: EllipsisEnd},
 				HSpacer{},
 				CheckBox{
 					AssignTo: &w.onlyBusyNodes,
 					Text:     "仅看有占用节点",
 					OnCheckedChanged: func() {
+						if w.rendering {
+							return
+						}
+						w.pendingFocus = ""
 						w.render(w.app.data)
 					},
 				},
@@ -182,12 +283,11 @@ func (w *gpuUsageWindow) build() error {
 					AssignTo: &w.refreshAllBtn,
 					Text:     "刷新全部",
 					OnClicked: func() {
-						w.lastStatusMsg = ""
 						w.app.refreshGPU()
 					},
 				},
 			}},
-			Label{AssignTo: &w.statusLbl, TextColor: walk.RGB(108, 117, 125)},
+			Label{AssignTo: &w.statusLbl, TextColor: walk.RGB(108, 117, 125), EllipsisMode: EllipsisEnd},
 			VSplitter{Children: []Widget{
 				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
 					Label{Text: "节点占用汇总（点击节点查看下方各卡占用明细）"},
@@ -208,12 +308,15 @@ func (w *gpuUsageWindow) build() error {
 				}},
 				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						Label{AssignTo: &w.detailHeader, Text: "卡占用明细"},
+						Label{AssignTo: &w.detailHeader, Text: "卡占用明细", EllipsisMode: EllipsisEnd},
 						HSpacer{},
 						CheckBox{
 							AssignTo: &w.onlyBusyCards,
 							Text:     "仅看占用卡",
 							OnCheckedChanged: func() {
+								if w.rendering {
+									return
+								}
 								w.renderDetail()
 							},
 						},
@@ -245,6 +348,30 @@ func (w *gpuUsageWindow) build() error {
 	}).Create(nil)
 }
 
+func sanitizeStatusText(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func latestGPUUpdatedAt(nodes []Node) time.Time {
+	var latest time.Time
+	for _, n := range nodes {
+		if n.GPUUpdatedAt.After(latest) {
+			latest = n.GPUUpdatedAt
+		}
+	}
+	return latest
+}
+
+func (w *gpuUsageWindow) beginAllRefresh(nodes []Node) {
+	if w == nil || w.closed {
+		return
+	}
+	w.waitingBgRefresh = false
+	w.bgRefreshBaseline = time.Time{}
+	w.openRefreshBaseline = latestGPUUpdatedAt(nodes)
+	w.lastStatusMsg = ""
+}
+
 func (w *gpuUsageWindow) triggerOpenRefresh() {
 	if w.closed || w.app == nil {
 		return
@@ -257,7 +384,6 @@ func (w *gpuUsageWindow) triggerOpenRefresh() {
 		w.updateButtons()
 		return
 	}
-	w.lastStatusMsg = ""
 	w.app.refreshGPU()
 }
 
@@ -267,12 +393,30 @@ func (w *gpuUsageWindow) finishAllRefresh(message string, err error) {
 	}
 	if err != nil {
 		if strings.Contains(err.Error(), "正在刷新中") {
-			w.lastStatusMsg = "后台正在刷新卡状态，完成后将自动更新"
+			var currentLatest time.Time
+			if w.app != nil {
+				currentLatest = latestGPUUpdatedAt(w.app.data.Nodes)
+			}
+			if currentLatest.After(w.openRefreshBaseline) {
+				w.waitingBgRefresh = false
+				w.bgRefreshBaseline = time.Time{}
+				w.lastStatusMsg = ""
+			} else {
+				w.waitingBgRefresh = true
+				w.bgRefreshBaseline = currentLatest
+				w.lastStatusMsg = "后台正在刷新卡状态，完成后将自动更新"
+			}
 		} else {
-			w.lastStatusMsg = "刷新失败: " + err.Error()
+			w.waitingBgRefresh = false
+			w.bgRefreshBaseline = time.Time{}
+			w.lastStatusMsg = "刷新失败: " + sanitizeStatusText(err.Error())
 		}
-	} else if message != "" {
-		w.lastStatusMsg = "已刷新: " + message
+	} else {
+		w.waitingBgRefresh = false
+		w.bgRefreshBaseline = time.Time{}
+		if message != "" {
+			w.lastStatusMsg = "已刷新: " + sanitizeStatusText(message)
+		}
 	}
 	w.updateButtons()
 }
@@ -286,61 +430,90 @@ func (w *gpuUsageWindow) refreshSelectedNode() {
 		return
 	}
 	w.nodeRefreshing = true
+	w.waitingBgRefresh = false
+	w.bgRefreshBaseline = time.Time{}
 	w.lastStatusMsg = "正在刷新节点 " + alias + "…"
-	ctx, cancel := context.WithCancel(w.app.ctx)
-	w.cancelRefresh = cancel
 	w.updateButtons()
 	go func() {
-		defer cancel()
-		msg, err := w.app.backend.RefreshNodeGPU(ctx, alias)
+		// Use the application lifetime context rather than a per-window cancel context:
+		// canceling mid-openSession on a hop node would close the shared bastion SSH link.
+		msg, err := w.app.backend.RefreshNodeGPU(w.app.ctx, alias)
 		w.app.dispatch(func() {
+			w.app.refresh()
+			if err != nil {
+				w.app.log("刷新节点卡状态 " + alias + ": " + err.Error())
+			} else {
+				w.app.log("刷新节点卡状态 " + alias + ": " + msg)
+			}
 			if w.closed {
 				return
 			}
 			w.nodeRefreshing = false
-			w.cancelRefresh = nil
-			w.app.refresh()
 			if err != nil {
-				w.lastStatusMsg = "刷新 " + alias + " 失败: " + err.Error()
-				w.app.log("刷新节点卡状态 " + alias + ": " + err.Error())
+				w.lastStatusMsg = "刷新 " + alias + " 失败: " + sanitizeStatusText(err.Error())
 			} else {
-				w.lastStatusMsg = "已刷新: " + msg
-				w.app.log("刷新节点卡状态 " + alias + ": " + msg)
+				w.lastStatusMsg = "已刷新: " + sanitizeStatusText(msg)
 			}
 			w.updateButtons()
 		})
 	}()
 }
 
+func (w *gpuUsageWindow) rememberFocusAlias(nodes []Node, alias string) string {
+	target := resolveGPUFocusAlias(nodes, alias)
+	w.selectedAlias = target
+	w.pendingFocus = target
+	return target
+}
+
+func (w *gpuUsageWindow) findVisibleNodeIndex(alias string) int {
+	if alias == "" {
+		return -1
+	}
+	for i, n := range w.visibleNodes {
+		if n.Alias == alias {
+			return i
+		}
+	}
+	return -1
+}
+
 func (w *gpuUsageWindow) focusAlias(alias string) {
 	if w.closed || alias == "" {
 		return
 	}
-	target := resolveGPUFocusAlias(w.app.data.Nodes, alias)
-	for i, n := range w.visibleNodes {
-		if n.Alias == target {
-			w.selectedAlias = n.Alias
-			_ = w.summaryTable.SetCurrentIndex(i)
-			w.renderDetail()
-			return
-		}
+	var nodes []Node
+	if w.app != nil {
+		nodes = w.app.data.Nodes
+	}
+	target := w.rememberFocusAlias(nodes, alias)
+	if w.summaryTable == nil {
+		return
+	}
+	if idx := w.findVisibleNodeIndex(target); idx >= 0 {
+		w.pendingFocus = ""
+		w.selectedAlias = w.visibleNodes[idx].Alias
+		prevRendering := w.rendering
+		w.rendering = true
+		_ = w.summaryTable.SetCurrentIndex(idx)
+		w.rendering = prevRendering
+		w.renderDetail()
+		w.updateButtons()
+		return
 	}
 	// If filtered out by "仅看有占用节点", clear the filter so the user sees the requested node.
 	if w.onlyBusyNodes != nil && w.onlyBusyNodes.Checked() {
+		prevRendering := w.rendering
+		w.rendering = true
 		w.onlyBusyNodes.SetChecked(false)
-		w.render(w.app.data)
-		for i, n := range w.visibleNodes {
-			if n.Alias == target {
-				w.selectedAlias = n.Alias
-				_ = w.summaryTable.SetCurrentIndex(i)
-				w.renderDetail()
-				return
-			}
+		w.rendering = prevRendering
+		if w.app != nil {
+			w.render(w.app.data)
 		}
 	}
 }
 
-func (w *gpuUsageWindow) currentSelectedAlias() string {
+func (w *gpuUsageWindow) tableSelectedAlias() string {
 	if w.summaryTable == nil {
 		return ""
 	}
@@ -351,14 +524,92 @@ func (w *gpuUsageWindow) currentSelectedAlias() string {
 	return ""
 }
 
+func (w *gpuUsageWindow) selectedSummaryIndex() int {
+	if w.summaryTable != nil {
+		if idx := w.summaryTable.CurrentIndex(); idx >= 0 && idx < len(w.visibleNodes) {
+			return idx
+		}
+	}
+	if w.selectedAlias != "" {
+		return w.findVisibleNodeIndex(w.selectedAlias)
+	}
+	return -1
+}
+
+func (w *gpuUsageWindow) currentSelectedAlias() string {
+	if idx := w.selectedSummaryIndex(); idx >= 0 && idx < len(w.visibleNodes) {
+		return w.visibleNodes[idx].Alias
+	}
+	return ""
+}
+
+func resolveNextSummarySelection(allNodes, visibleNodes []Node, currentAlias, selectedAlias, pendingFocus string) (idx int, nextSelected, nextPending string) {
+	if len(visibleNodes) == 0 {
+		return -1, selectedAlias, pendingFocus
+	}
+	find := func(alias string) int {
+		if alias == "" {
+			return -1
+		}
+		target := resolveGPUFocusAlias(allNodes, alias)
+		for i, n := range visibleNodes {
+			if n.Alias == target {
+				return i
+			}
+		}
+		return -1
+	}
+	if pendingFocus != "" {
+		if i := find(pendingFocus); i >= 0 {
+			return i, visibleNodes[i].Alias, ""
+		}
+	}
+	keep := currentAlias
+	if keep == "" {
+		keep = selectedAlias
+	}
+	if i := find(keep); i >= 0 {
+		return i, visibleNodes[i].Alias, pendingFocus
+	}
+	return 0, visibleNodes[0].Alias, pendingFocus
+}
+
+func selectDetailEntryIndex(entries []gpuDetailEntry, prevKey, prevCardLabel string, prevIdx int) int {
+	if len(entries) == 0 {
+		return -1
+	}
+	if prevKey != "" {
+		for i, e := range entries {
+			if e.Key == prevKey {
+				return i
+			}
+		}
+	}
+	if prevCardLabel != "" {
+		for i, e := range entries {
+			if e.CardLabel == prevCardLabel {
+				return i
+			}
+		}
+	}
+	if prevIdx >= 0 && prevIdx < len(entries) {
+		return prevIdx
+	}
+	return 0
+}
+
 func (w *gpuUsageWindow) render(status Status) {
 	if w == nil || w.closed || w.summaryTable == nil {
 		return
 	}
-	prevAlias := w.currentSelectedAlias()
-	if prevAlias == "" {
-		prevAlias = w.selectedAlias
+	if w.waitingBgRefresh {
+		if status.State != "running" || latestGPUUpdatedAt(status.Nodes).After(w.bgRefreshBaseline) {
+			w.waitingBgRefresh = false
+			w.bgRefreshBaseline = time.Time{}
+			w.lastStatusMsg = ""
+		}
 	}
+	prevCurrent := w.tableSelectedAlias()
 	onlyBusy := w.onlyBusyNodes != nil && w.onlyBusyNodes.Checked()
 	allNodes := gpuSummaryNodes(status.Nodes, false)
 	filtered := gpuSummaryNodes(status.Nodes, onlyBusy)
@@ -397,33 +648,31 @@ func (w *gpuUsageWindow) render(status Status) {
 		}
 		tableRows = append(tableRows, []string{msg, "", "", "", ""})
 	}
-	w.summaryRows.set(tableRows)
 
-	selectedIdx := -1
-	if len(filtered) > 0 {
-		for i, n := range filtered {
-			if n.Alias == prevAlias {
-				selectedIdx = i
-				break
-			}
-		}
-		if selectedIdx < 0 {
-			selectedIdx = 0
-		}
-		w.selectedAlias = filtered[selectedIdx].Alias
+	selectedIdx, nextSelected, nextPending := resolveNextSummarySelection(status.Nodes, filtered, prevCurrent, w.selectedAlias, w.pendingFocus)
+	w.selectedAlias = nextSelected
+	w.pendingFocus = nextPending
+
+	prevRendering := w.rendering
+	w.rendering = true
+	w.summaryRows.set(tableRows)
+	if selectedIdx >= 0 && selectedIdx < len(filtered) {
 		_ = w.summaryTable.SetCurrentIndex(selectedIdx)
 	} else {
-		w.selectedAlias = ""
+		_ = w.summaryTable.SetCurrentIndex(-1)
 	}
+	w.rendering = prevRendering
+
 	w.renderDetail()
 	w.updateButtons()
 }
 
 func (w *gpuUsageWindow) onSummarySelectionChanged() {
-	if w.closed {
+	if w.closed || w.rendering {
 		return
 	}
-	w.selectedAlias = w.currentSelectedAlias()
+	w.pendingFocus = ""
+	w.selectedAlias = w.tableSelectedAlias()
 	w.renderDetail()
 	w.updateButtons()
 }
@@ -432,15 +681,34 @@ func (w *gpuUsageWindow) renderDetail() {
 	if w == nil || w.closed || w.detailTable == nil {
 		return
 	}
-	idx := w.summaryTable.CurrentIndex()
+	idx := w.selectedSummaryIndex()
 	if idx < 0 || idx >= len(w.visibleNodes) {
+		w.detailAlias = ""
 		w.detailEntries = nil
 		_ = w.detailHeader.SetText("卡占用明细（请在上方选择一个节点）")
+		prevRendering := w.rendering
+		w.rendering = true
 		w.detailRows.set([][]string{{"—", "—", "未选择节点", "—", "—"}})
-		_ = w.cmdView.SetText("")
+		_ = w.detailTable.SetCurrentIndex(-1)
+		w.rendering = prevRendering
+		if w.cmdView != nil && w.cmdView.Text() != "" {
+			_ = w.cmdView.SetText("")
+		}
 		return
 	}
 	node := w.visibleNodes[idx]
+	sameNode := w.detailAlias == node.Alias
+	prevDetailIdx := -1
+	prevKey := ""
+	prevCardLabel := ""
+	if sameNode {
+		prevDetailIdx = w.detailTable.CurrentIndex()
+		if prevDetailIdx >= 0 && prevDetailIdx < len(w.detailEntries) {
+			prevKey = w.detailEntries[prevDetailIdx].Key
+			prevCardLabel = w.detailEntries[prevDetailIdx].CardLabel
+		}
+	}
+
 	header := fmt.Sprintf("明细：%s", node.Alias)
 	if node.GPUKnown && node.GPUTotal > 0 {
 		header += fmt.Sprintf(" · %s %d/%d 可用", gpuDetailPrefix(node.GPUVendor), node.GPUAvailable, node.GPUTotal)
@@ -455,33 +723,46 @@ func (w *gpuUsageWindow) renderDetail() {
 
 	onlyBusy := w.onlyBusyCards != nil && w.onlyBusyCards.Checked()
 	entries := gpuDetailRows(node, onlyBusy)
+	w.detailAlias = node.Alias
 	w.detailEntries = entries
 
-	prevDetailIdx := w.detailTable.CurrentIndex()
+	targetIdx := -1
+	if len(entries) > 0 {
+		if sameNode {
+			targetIdx = selectDetailEntryIndex(entries, prevKey, prevCardLabel, prevDetailIdx)
+		} else {
+			targetIdx = 0
+		}
+	}
+
 	rowsData := make([][]string, 0, len(entries))
 	for _, e := range entries {
 		rowsData = append(rowsData, []string{e.CardLabel, e.VRAMText, e.UserText, e.Container, e.Process})
 	}
 	if len(rowsData) == 0 {
 		if node.GPUError != "" && !node.GPUKnown {
-			rowsData = append(rowsData, []string{"—", "—", "获取失败", "—", node.GPUError})
+			rowsData = append(rowsData, []string{"—", "—", "获取失败", "—", sanitizeStatusText(node.GPUError)})
 		} else if onlyBusy {
 			rowsData = append(rowsData, []string{"—", "—", "当前无占用卡", "—", "—"})
 		} else {
 			rowsData = append(rowsData, []string{"—", "—", "暂无卡明细", "—", "—"})
 		}
 	}
+
+	prevRendering := w.rendering
+	w.rendering = true
 	w.detailRows.set(rowsData)
-	if prevDetailIdx >= 0 && prevDetailIdx < len(entries) {
-		_ = w.detailTable.SetCurrentIndex(prevDetailIdx)
-	} else if len(entries) > 0 {
-		_ = w.detailTable.SetCurrentIndex(0)
+	if targetIdx >= 0 && targetIdx < len(entries) {
+		_ = w.detailTable.SetCurrentIndex(targetIdx)
+	} else {
+		_ = w.detailTable.SetCurrentIndex(-1)
 	}
+	w.rendering = prevRendering
 	w.onDetailSelectionChanged()
 }
 
 func (w *gpuUsageWindow) onDetailSelectionChanged() {
-	if w.closed || w.cmdView == nil {
+	if w.closed || w.rendering || w.cmdView == nil {
 		return
 	}
 	idx := w.detailTable.CurrentIndex()
@@ -688,7 +969,7 @@ func gpuProcessSummaryLabel(p GPUProcess) string {
 func gpuOccupancySummary(node Node) string {
 	if !node.GPUKnown {
 		if node.GPUError != "" {
-			return "获取失败: " + node.GPUError
+			return "获取失败: " + sanitizeStatusText(node.GPUError)
 		}
 		return "—"
 	}
@@ -890,6 +1171,7 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 					vram = fmt.Sprintf("%s / %s", formatMiBHuman(p.UsedMiB), formatMiBHuman(card.TotalMiB))
 				}
 				entries = append(entries, gpuDetailEntry{
+					Key:       fmt.Sprintf("card:%d:pid:%d", card.Index, p.PID),
 					CardLabel: cardLabel,
 					VRAMText:  vram,
 					UserText:  gpuProcessDisplayUser(p),
@@ -904,6 +1186,7 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 		if !card.Free {
 			vram := formatVRAMUsage(card.UsedMiB, card.TotalMiB, card.UsedPct)
 			entries = append(entries, gpuDetailEntry{
+				Key:       fmt.Sprintf("card:%d:unknown", card.Index),
 				CardLabel: cardLabel,
 				VRAMText:  vram,
 				UserText:  "未识别",
@@ -917,6 +1200,7 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 		if !onlyOccupied {
 			vram := formatVRAMUsage(card.UsedMiB, card.TotalMiB, card.UsedPct)
 			entries = append(entries, gpuDetailEntry{
+				Key:       fmt.Sprintf("card:%d:free", card.Index),
 				CardLabel: cardLabel,
 				VRAMText:  vram,
 				UserText:  "空闲",
@@ -933,6 +1217,7 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 		for _, p := range node.GPUProcesses {
 			label := formatCardIndices(p.Cards)
 			entries = append(entries, gpuDetailEntry{
+				Key:       fmt.Sprintf("unmapped:%s:pid:%d", label, p.PID),
 				CardLabel: label,
 				VRAMText:  formatMiBHuman(p.UsedMiB),
 				UserText:  gpuProcessDisplayUser(p),
@@ -946,6 +1231,7 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 		for _, p := range unmapped {
 			label := formatCardIndices(p.Cards)
 			entries = append(entries, gpuDetailEntry{
+				Key:       fmt.Sprintf("unmapped:%s:pid:%d", label, p.PID),
 				CardLabel: label,
 				VRAMText:  formatMiBHuman(p.UsedMiB),
 				UserText:  gpuProcessDisplayUser(p),

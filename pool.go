@@ -105,6 +105,7 @@ type Pool struct {
 	gpuStatus        map[string]GPUStatus
 	gpuIntervalWake  chan struct{}
 	gpuPolling       atomic.Bool
+	gpuProbeSeq      atomic.Uint64
 	bastionErrors    map[string]string
 	passwords        map[string]string
 	refusals         map[string]error

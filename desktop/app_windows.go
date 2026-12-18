@@ -1433,6 +1433,9 @@ func (a *application) refreshGPU() {
 		return
 	}
 	a.gpuRefreshing = true
+	if a.gpuUsage != nil {
+		a.gpuUsage.beginAllRefresh(a.data.Nodes)
+	}
 	_ = a.actionResult.SetText("刷新卡状态…")
 	a.updateActions()
 	go func() {

@@ -5,11 +5,14 @@ package desktop
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lxn/walk"
 )
 
 func TestProbeMCPBypassesProxyAndRequiresListHosts(t *testing.T) {
@@ -330,4 +333,137 @@ func TestGPUOccupancyWindowHelpers(t *testing.T) {
 	if got := shortProcessCommand("/usr/bin/python -u /public/home/yongshk/paired32_entry.py --tag a1", 693787); got != "python paired32_entry.py (PID 693787)" {
 		t.Fatalf("shortProcessCommand = %q", got)
 	}
+	if allRows[0].Key != "card:0:pid:2325171" || allRows[1].Key != "card:1:unknown" || allRows[2].Key != "card:2:free" {
+		t.Fatalf("unexpected stable detail keys: %q, %q, %q", allRows[0].Key, allRows[1].Key, allRows[2].Key)
+	}
+}
+
+func TestGPUUsageWindowStateHelpers(t *testing.T) {
+	t.Run("selectDetailEntryIndex matches stable key then card then index", func(t *testing.T) {
+		entries := []gpuDetailEntry{
+			{Key: "card:0:pid:100", CardLabel: "卡 0"},
+			{Key: "card:0:pid:101", CardLabel: "卡 0"},
+			{Key: "card:1:pid:200", CardLabel: "卡 1"},
+			{Key: "card:2:free", CardLabel: "卡 2"},
+		}
+		// Exact key match even after row shifted from index 1 to index 2.
+		if got := selectDetailEntryIndex(entries, "card:1:pid:200", "卡 1", 1); got != 2 {
+			t.Fatalf("exact key match got %d, want 2", got)
+		}
+		// PID changed on 卡 1 -> falls back to matching CardLabel.
+		if got := selectDetailEntryIndex(entries, "card:1:pid:999", "卡 1", 0); got != 2 {
+			t.Fatalf("card label fallback got %d, want 2", got)
+		}
+		// Card removed (e.g. onlyBusyCards filtered it out) -> falls back to prevIdx if valid, else 0.
+		if got := selectDetailEntryIndex(entries, "card:7:pid:777", "卡 7", 3); got != 3 {
+			t.Fatalf("prevIdx fallback got %d, want 3", got)
+		}
+		if got := selectDetailEntryIndex(entries, "card:7:pid:777", "卡 7", 99); got != 0 {
+			t.Fatalf("out-of-range fallback got %d, want 0", got)
+		}
+		if got := selectDetailEntryIndex(nil, "card:0:pid:100", "卡 0", 0); got != -1 {
+			t.Fatalf("empty entries got %d, want -1", got)
+		}
+	})
+
+	t.Run("sanitizeStatusText flattens newlines and whitespace", func(t *testing.T) {
+		raw := "  ssh error:\r\n\tconnection reset\n   by peer  \n"
+		if got := sanitizeStatusText(raw); got != "ssh error: connection reset by peer" {
+			t.Fatalf("sanitizeStatusText = %q", got)
+		}
+		node := Node{GPUKnown: false, GPUError: "line1\r\n  line2\tline3"}
+		if got := gpuOccupancySummary(node); got != "获取失败: line1 line2 line3" {
+			t.Fatalf("gpuOccupancySummary multiline error = %q", got)
+		}
+	})
+
+	t.Run("clampRectToWorkArea handles multi-monitor and small screens", func(t *testing.T) {
+		primary := walk.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1040}
+		if got := clampRectToWorkArea(walk.Rectangle{X: 1500, Y: 700, Width: 940, Height: 640}, primary); got != (walk.Rectangle{X: 980, Y: 400, Width: 940, Height: 640}) {
+			t.Fatalf("right/bottom clamp = %+v", got)
+		}
+		leftMon := walk.Rectangle{X: -1920, Y: 0, Width: 1920, Height: 1040}
+		if got := clampRectToWorkArea(walk.Rectangle{X: -2100, Y: -50, Width: 940, Height: 640}, leftMon); got != (walk.Rectangle{X: -1920, Y: 0, Width: 940, Height: 640}) {
+			t.Fatalf("negative monitor clamp = %+v", got)
+		}
+		small := walk.Rectangle{X: 0, Y: 0, Width: 800, Height: 600}
+		if got := clampRectToWorkArea(walk.Rectangle{X: 100, Y: 100, Width: 940, Height: 640}, small); got != (walk.Rectangle{X: 0, Y: 0, Width: 800, Height: 600}) {
+			t.Fatalf("oversized window clamp = %+v", got)
+		}
+	})
+
+	t.Run("focusAlias pre-store survives empty pre-poll renders and resolves container host", func(t *testing.T) {
+		w := &gpuUsageWindow{}
+		// Before first poll: nmz7-ctr does not have GPUFromHost yet and visibleNodes is empty.
+		prePollNodes := []Node{
+			{Alias: "bw64", Connection: "via-bastion", Access: "full"},
+			{Alias: "nmz7", Connection: "via-bastion", Access: "full"},
+			{Alias: "nmz7-ctr", Connection: "via-bastion", Access: "full"},
+		}
+		w.rememberFocusAlias(prePollNodes, "nmz7-ctr")
+		if w.selectedAlias != "nmz7-ctr" || w.pendingFocus != "nmz7-ctr" {
+			t.Fatalf("rememberFocusAlias = (%q, %q)", w.selectedAlias, w.pendingFocus)
+		}
+
+		// Empty render before poll completes must preserve selectedAlias & pendingFocus.
+		idx, sel, pend := resolveNextSummarySelection(prePollNodes, nil, "", w.selectedAlias, w.pendingFocus)
+		if idx != -1 || sel != "nmz7-ctr" || pend != "nmz7-ctr" {
+			t.Fatalf("empty render lost focus: idx=%d sel=%q pend=%q", idx, sel, pend)
+		}
+
+		// Partial poll: only bw64 arrived -> displays bw64, keeps pendingFocus for nmz7-ctr.
+		bw64 := Node{Alias: "bw64", Connection: "via-bastion", Access: "full", GPUKnown: true, GPUTotal: 8, GPUAvailable: 8}
+		idx, sel, pend = resolveNextSummarySelection([]Node{bw64}, []Node{bw64}, "", sel, pend)
+		if idx != 0 || sel != "bw64" || pend != "nmz7-ctr" {
+			t.Fatalf("partial render = idx=%d sel=%q pend=%q", idx, sel, pend)
+		}
+
+		// Full poll: nmz7 and nmz7-ctr (with GPUFromHost=nmz7) arrive -> auto-selects nmz7 and clears pendingFocus.
+		nmz7 := Node{Alias: "nmz7", Connection: "via-bastion", Access: "full", GPUKnown: true, GPUTotal: 8, GPUAvailable: 0}
+		nmz7Ctr := Node{Alias: "nmz7-ctr", Connection: "via-bastion", Access: "full", GPUKnown: true, GPUTotal: 8, GPUAvailable: 0, GPUFromHost: "nmz7"}
+		allPolled := []Node{bw64, nmz7, nmz7Ctr}
+		visible := gpuSummaryNodes(allPolled, false)
+		idx, sel, pend = resolveNextSummarySelection(allPolled, visible, "bw64", sel, pend)
+		if idx != 1 || sel != "nmz7" || pend != "" {
+			t.Fatalf("post-poll focus resolution = idx=%d sel=%q pend=%q, want idx=1 sel=nmz7 pend=\"\"", idx, sel, pend)
+		}
+	})
+
+	t.Run("latestGPUUpdatedAt tracks newest timestamp for bg refresh status clear", func(t *testing.T) {
+		t1 := time.Date(2026, 12, 18, 16, 0, 0, 0, time.UTC)
+		t2 := t1.Add(15 * time.Second)
+		if got := latestGPUUpdatedAt(nil); !got.IsZero() {
+			t.Fatalf("empty nodes latestGPUUpdatedAt = %v, want zero", got)
+		}
+		got := latestGPUUpdatedAt([]Node{
+			{Alias: "a", GPUUpdatedAt: t1},
+			{Alias: "b", GPUUpdatedAt: t2},
+			{Alias: "c"},
+		})
+		if !got.Equal(t2) {
+			t.Fatalf("latestGPUUpdatedAt = %v, want %v", got, t2)
+		}
+	})
+
+	t.Run("beginAllRefresh and finishAllRefresh track background refresh baseline cleanly", func(t *testing.T) {
+		t1 := time.Date(2026, 12, 18, 16, 0, 0, 0, time.UTC)
+		t2 := t1.Add(5 * time.Second)
+		app := &application{data: Status{State: "running", Nodes: []Node{{Alias: "bw64", GPUUpdatedAt: t1}}}}
+		w := &gpuUsageWindow{app: app}
+
+		// Main-window or GPU-window refresh starts, collides with in-flight background poll before new data arrives.
+		w.beginAllRefresh(app.data.Nodes)
+		w.finishAllRefresh("", errors.New("卡状态正在刷新中，请稍候"))
+		if !w.waitingBgRefresh || w.lastStatusMsg != "后台正在刷新卡状态，完成后将自动更新" || !w.bgRefreshBaseline.Equal(t1) {
+			t.Fatalf("unexpected waitingBgRefresh state: waiting=%v msg=%q baseline=%v", w.waitingBgRefresh, w.lastStatusMsg, w.bgRefreshBaseline)
+		}
+
+		// If background poll already delivered newer timestamps before finishAllRefresh dispatched, do not get stuck.
+		w.beginAllRefresh(app.data.Nodes)
+		app.data.Nodes[0].GPUUpdatedAt = t2
+		w.finishAllRefresh("", errors.New("卡状态正在刷新中，请稍候"))
+		if w.waitingBgRefresh || w.lastStatusMsg != "" {
+			t.Fatalf("expected bg refresh message cleared when newer timestamp already arrived, got waiting=%v msg=%q", w.waitingBgRefresh, w.lastStatusMsg)
+		}
+	})
 }

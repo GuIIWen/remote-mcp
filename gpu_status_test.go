@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -795,4 +798,729 @@ default_cwd = "/tmp"
 	if n.GPUProcesses[0].User != "alice" || n.GPUProcesses[0].Container != "alice-sglang" {
 		t.Fatalf("unexpected mapped GPU process: %+v", n.GPUProcesses[0])
 	}
+}
+
+func TestGPUAttributionEdgeCases(t *testing.T) {
+	t.Run("shared mounts without trailing slash and top-level roots are ignored", func(t *testing.T) {
+		sharedPaths := []string{
+			"/",
+			"/opt/hyhal",
+			"/data",
+			"/data0",
+			"/data1",
+			"/data2",
+			"/mnt",
+			"/storage",
+			"/parastor",
+			"/parastor/share",
+			"/public",
+			"/public/home",
+			"/public4/home",
+			"/data0/models",
+			"/data1/datasets",
+			"/data0/llm-models",
+			"/public/opendas",
+			"/dl_data",
+			"/parastor/share/checkpoints",
+			"/parastor/share/eval",
+			"/parastor/share/results",
+			"/parastor/share/scripts",
+			"/parastor/share/bench",
+			"/parastor/share/models",
+			"/public/opendas/DL_DATA/llm-models/GLM-5.3",
+		}
+		for _, p := range sharedPaths {
+			if !isSharedOrSystemMount(p) {
+				t.Errorf("isSharedOrSystemMount(%q) = false, want true", p)
+			}
+		}
+		personalPaths := []string{
+			"/data/bob_work",
+			"/data0/alice_exp",
+			"/public/home/alice/work",
+			"/public/home/alice/models",
+			"/home/bob/datasets",
+			"/home/bob/hf_cache",
+			"/users/charlie/models",
+			"/parastor/share/songjiajun/glm53",
+			"/parastor/share/songjiajun/weights",
+		}
+		for _, p := range personalPaths {
+			if isSharedOrSystemMount(p) {
+				t.Errorf("isSharedOrSystemMount(%q) = true, want false", p)
+			}
+		}
+
+		// End-to-end parse check: container mounting only /data0/models (no trailing slash) owned by modeladmin
+		// and /data0 owned by ops must NOT blame modeladmin or ops.
+		out := `__HY_CSV__
+device,vram Total Memory (MiB),vram Total Used Memory (MiB)
+card0,98288,50000
+__GPU_HY_PROCS__
+PID: 4001
+	HCU Index: ['0']
+	VRAM USED(MiB): 50000
+__GPU_PS__
+4001	root	aaaa1111bbbb2222cccc3333	vllm serve /models/qwen
+__GPU_DOCKER__
+aaaa1111bbbb2222cccc3333	/shared-vllm		/opt/hyhal;/data0;/data0/models;/data1/datasets;/data0/llm-models;/public/opendas;/dl_data;	/data0=ops;/data0/models=modeladmin;/data1/datasets=dataadmin;/public/opendas=ops;
+`
+		st, err := parseGPUProbeOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		if len(st.Processes) != 1 {
+			t.Fatalf("expected 1 process, got %+v", st.Processes)
+		}
+		if st.Processes[0].User != "" || st.Processes[0].Container != "shared-vllm" {
+			t.Fatalf("shared-only mounts misattributed user: %+v", st.Processes[0])
+		}
+	})
+
+	t.Run("container UID 1000 collision does not trust host osUser", func(t *testing.T) {
+		// Host stat -c '%U' returns "alice" (host UID 1000), while container is bob-vllm mounting /public/home/bob/work.
+		out := `__HY_CSV__
+device,vram Total Memory (MiB),vram Total Used Memory (MiB)
+card0,98288,50000
+card1,98288,50000
+__GPU_HY_PROCS__
+PID: 5001
+	HCU Index: ['0']
+	VRAM USED(MiB): 50000
+PID: 5002
+	HCU Index: ['1']
+	VRAM USED(MiB): 50000
+__GPU_PS__
+5001	alice	1111aaaa2222bbbb3333cccc	vllm serve /models/glm
+5002	alice	4444dddd5555eeee6666ffff	vllm serve /models/glm
+__GPU_DOCKER__
+1111aaaa2222bbbb3333cccc	/bob-vllm		/data0/models;/public/home/bob/work;	/data0/models=modeladmin;/public/home/bob/work=bob;
+4444dddd5555eeee6666ffff	/anon-vllm		/data0/models;	/data0/models=modeladmin;
+`
+		st, err := parseGPUProbeOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		if len(st.Processes) != 2 {
+			t.Fatalf("expected 2 processes, got %+v", st.Processes)
+		}
+		if st.Processes[0].User != "bob" || st.Processes[0].OSUser != "alice" || st.Processes[0].Container != "bob-vllm" {
+			t.Fatalf("expected bob (not colliding host alice), got %+v", st.Processes[0])
+		}
+		if st.Processes[1].User != "" || st.Processes[1].OSUser != "alice" || st.Processes[1].Container != "anon-vllm" {
+			t.Fatalf("expected empty user (display container name) on shared-only colliding UID, got %+v", st.Processes[1])
+		}
+	})
+
+	t.Run("multi-user container disambiguation and conflict refusal", func(t *testing.T) {
+		sharedMounts := []string{"/public/home/alice/work", "/public/home/bob/work"}
+		owners := map[string]string{"/public/home/alice/work": "alice", "/public/home/bob/work": "bob"}
+
+		// 1. Command personal path resolves shared container process directly.
+		if got := resolveGPUProcessUser("root", "python /public/home/bob/eval.py", true, &gpuDockerInfo{
+			name: "team-shared", mounts: sharedMounts, mountOwners: owners,
+		}); got != "bob" {
+			t.Fatalf("command personal path got %q, want bob", got)
+		}
+
+		// 2. Container name disambiguates conflicting mounts (boundary-aware: "lin-vllm" matches "lin", not "li").
+		if got := resolveGPUProcessUser("root", "python train.py", true, &gpuDockerInfo{
+			name: "lin-vllm",
+			mounts: []string{"/public/home/li/work", "/public/home/lin/work"},
+		}); got != "lin" {
+			t.Fatalf("container name disambiguation got %q, want lin", got)
+		}
+
+		// 3. Named configUser disambiguates conflicting mounts when container name is generic.
+		if got := resolveGPUProcessUser("root", "python train.py", true, &gpuDockerInfo{
+			name: "team-shared", configUser: "bob:1000", mounts: sharedMounts, mountOwners: owners,
+		}); got != "bob" {
+			t.Fatalf("configUser disambiguation got %q, want bob", got)
+		}
+
+		// 4. Unresolvable multi-user conflict returns "" rather than blaming the first mount ("alice").
+		if got := resolveGPUProcessUser("root", "python train.py", true, &gpuDockerInfo{
+			name: "team-shared", mounts: sharedMounts, mountOwners: owners,
+		}); got != "" {
+			t.Fatalf("unresolvable multi-user mount conflict got %q, want empty", got)
+		}
+
+		// 5. Unresolvable multi-user mountOwners conflict also returns "".
+		if got := resolveGPUProcessUser("root", "python train.py", true, &gpuDockerInfo{
+			name:        "team-data",
+			mounts:      []string{"/data/exp_a", "/data/exp_b"},
+			mountOwners: map[string]string{"/data/exp_a": "alice", "/data/exp_b": "bob"},
+		}); got != "" {
+			t.Fatalf("unresolvable multi-user owner conflict got %q, want empty", got)
+		}
+	})
+
+	t.Run("parastor share command flags do not hijack container attribution", func(t *testing.T) {
+		// Defect A: /alice-sglang mounting /public/home/alice/work and serving a model from /parastor/share/Qwen3-235B
+		// must attribute to alice, NOT Qwen3-235B.
+		aliceCtr := &gpuDockerInfo{
+			name:        "alice-sglang",
+			mounts:      []string{"/opt/hyhal", "/public/home/alice/work"},
+			mountOwners: map[string]string{"/public/home/alice/work": "alice"},
+		}
+		if got := resolveGPUProcessUser("root", "python3 -m sglang.launch_server --model-path /parastor/share/Qwen3-235B", true, aliceCtr); got != "alice" {
+			t.Fatalf("alice-sglang with --model-path /parastor/share/Qwen3-235B got %q, want alice", got)
+		}
+
+		// Container with only shared mounts and --model-path /parastor/share/Qwen3-235B must return "" (display container name).
+		sharedCtr := &gpuDockerInfo{
+			name:   "shared-sglang",
+			mounts: []string{"/opt/hyhal", "/data0/models"},
+		}
+		if got := resolveGPUProcessUser("root", "python3 -m sglang.launch_server --model-path /parastor/share/Qwen3-235B", true, sharedCtr); got != "" {
+			t.Fatalf("shared-sglang with --model-path /parastor/share/Qwen3-235B got %q, want empty", got)
+		}
+		// Even a lowercase uncorroborated /parastor/share/ path in command alone must not invent a username.
+		if got := resolveGPUProcessUser("root", "python3 /parastor/share/some_project/run.py", true, sharedCtr); got != "" {
+			t.Fatalf("shared-sglang with uncorroborated /parastor/share/ command got %q, want empty", got)
+		}
+
+		// Mounting /parastor/share/Qwen3-235B: without stat owner -> ""; with stat owner "bob" -> "bob".
+		if got := resolveGPUProcessUser("root", "vllm serve", true, &gpuDockerInfo{
+			name:   "qwen-serve",
+			mounts: []string{"/parastor/share/Qwen3-235B"},
+		}); got != "" {
+			t.Fatalf("unowned /parastor/share/Qwen3-235B mount got %q, want empty", got)
+		}
+		if got := resolveGPUProcessUser("root", "vllm serve", true, &gpuDockerInfo{
+			name:        "qwen-serve",
+			mounts:      []string{"/parastor/share/Qwen3-235B"},
+			mountOwners: map[string]string{"/parastor/share/Qwen3-235B": "bob"},
+		}); got != "bob" {
+			t.Fatalf("owned /parastor/share/Qwen3-235B mount got %q, want bob", got)
+		}
+
+		// Multi-user mount conflict CAN still use /parastor/share/<candidate> in command when it matches a candidate.
+		if got := resolveGPUProcessUser("root", "python3 /parastor/share/bob/eval.py --model-path /parastor/share/Qwen3-235B", true, &gpuDockerInfo{
+			name:   "team-shared",
+			mounts: []string{"/public/home/alice/work", "/public/home/bob/work"},
+		}); got != "bob" {
+			t.Fatalf("multi-user conflict disambiguated by /parastor/share/bob got %q, want bob", got)
+		}
+
+		// Personal subdirectories containing models/datasets/hf_cache/weights still attribute to their user.
+		for _, tc := range []struct {
+			mount string
+			want  string
+		}{
+			{"/public/home/alice/models", "alice"},
+			{"/home/bob/datasets", "bob"},
+			{"/home/bob/hf_cache", "bob"},
+			{"/parastor/share/songjiajun/weights", "songjiajun"},
+		} {
+			got := resolveGPUProcessUser("root", "vllm serve", true, &gpuDockerInfo{
+				name:   "serve-box",
+				mounts: []string{"/opt/hyhal", tc.mount},
+			})
+			if got != tc.want {
+				t.Errorf("personal subdir mount %q got %q, want %q", tc.mount, got, tc.want)
+			}
+		}
+
+		// Docker denied with /parastor/share/Qwen3-235B in command must not treat Qwen3-235B as user.
+		if got := resolveGPUProcessUser("root", "python3 -m sglang.launch_server --model-path /parastor/share/Qwen3-235B", true, nil); got != "root" {
+			t.Fatalf("docker-denied /parastor/share/Qwen3-235B got %q, want root", got)
+		}
+	})
+
+	t.Run("parastor share generic segments and owner cross-check", func(t *testing.T) {
+		for _, pathStr := range []string{
+			"/parastor/share/checkpoints/model.pt",
+			"/parastor/share/eval/run.py",
+			"/parastor/share/results/out.json",
+			"/parastor/share/output/log.txt",
+			"/parastor/share/scripts/bench.sh",
+			"/parastor/share/configs/a.yaml",
+			"/parastor/share/images/img.sif",
+			"/parastor/share/bench/polyglot",
+		} {
+			if got := extractWeakShareMountUser(pathStr); got != "" {
+				t.Errorf("extractWeakShareMountUser(%q) = %q, want empty", pathStr, got)
+			}
+		}
+
+		// Arbitrary project folder under /parastor/share/ with stat owner cross-validation.
+		ctr := &gpuDockerInfo{
+			name:        "glm-eval",
+			mounts:      []string{"/parastor/share/checkpoints", "/parastor/share/glm53_proj"},
+			mountOwners: map[string]string{"/parastor/share/glm53_proj": "songjiajun"},
+		}
+		if got := resolveGPUProcessUser("root", "sglang::scheduler_TP0", true, ctr); got != "songjiajun" {
+			t.Fatalf("parastor project folder owner cross-check got %q, want songjiajun", got)
+		}
+
+		// Docker denied in container: strict command home path beats potentially colliding osUser.
+		if got := resolveGPUProcessUser("alice", "python /public/home/bob/run.py", true, nil); got != "bob" {
+			t.Fatalf("docker-denied command path got %q, want bob", got)
+		}
+		if got := resolveGPUProcessUser("alice", "sglang::scheduler_TP0", true, nil); got != "alice" {
+			t.Fatalf("docker-denied osUser fallback got %q, want alice", got)
+		}
+	})
+}
+
+func TestPollGPUAndPollNodeGPUCancelPreservesExistingStatus(t *testing.T) {
+	var callNum atomic.Int32
+	blockStarted := make(chan struct{}, 4)
+	releaseBlock := make(chan struct{})
+
+	jump := startAdminSSH(t, "", func(cmd string) testExecution {
+		n := callNum.Add(1)
+		if n == 1 {
+			return testExecution{
+				known:  true,
+				stdout: "__HY_CSV__\ndevice,vram Total Memory (MiB),vram Total Used Memory (MiB)\ncard0,98288,60000\ncard1,98288,4\n",
+			}
+		}
+		blockStarted <- struct{}{}
+		<-releaseBlock
+		return testExecution{
+			known:  true,
+			stdout: "__HY_CSV__\ndevice,vram Total Memory (MiB),vram Total Used Memory (MiB)\ncard0,98288,4\ncard1,98288,4\n",
+		}
+	})
+	defer close(releaseBlock)
+
+	jh, jpStr, err := net.SplitHostPort(jump.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jp, _ := strconv.ParseUint(jpStr, 10, 16)
+
+	cfg := &config{
+		Daemon: daemonConfig{Port: 8765, ConnectTimeout: 10, HeartbeatInterval: 60, GPUPollInterval: 300},
+		Bastions: map[string]bastionConfig{
+			"online": {Host: jh, Port: uint16(jp), User: "fixture", Auth: "key", Key: jump.key, KnownHosts: jump.trust},
+		},
+		Nodes: map[string]node{
+			"dcu01":     {Via: "hop", Bastion: "online", Access: "full", Node: "dcu01"},
+			"dcu01-ctr": {Via: "hop", Bastion: "online", Access: "full", Node: "dcu01", Container: "box1"},
+		},
+	}
+	cfg.Hosts.Allowed = []string{"*"}
+
+	pool := newPool(cfg, nil)
+	defer pool.Reset()
+
+	baseCtx, baseCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer baseCancel()
+	if _, _, err := pool.getBastion(baseCtx, "online"); err != nil {
+		t.Fatalf("getBastion failed: %v", err)
+	}
+
+	// Seed valid status on dcu01 and dcu01-ctr.
+	if _, _, err := pool.PollNodeGPU(baseCtx, "dcu01"); err != nil {
+		t.Fatalf("initial PollNodeGPU failed: %v", err)
+	}
+	assertValid := func(stage string) {
+		t.Helper()
+		byAlias := map[string]NodeStatus{}
+		for _, row := range pool.Status() {
+			if row.Kind == "node" {
+				byAlias[row.Alias] = row
+			}
+		}
+		for _, alias := range []string{"dcu01", "dcu01-ctr"} {
+			g := byAlias[alias].GPU
+			if !g.Known || g.Available != 1 || g.Total != 2 || g.Error != "" {
+				t.Fatalf("%s: %s GPU status clobbered: %+v", stage, alias, g)
+			}
+		}
+	}
+	assertValid("initial")
+
+	// Cancel PollNodeGPU mid-flight (simulates app/service shutdown canceling caller ctx).
+	nodeCtx, nodeCancel := context.WithCancel(baseCtx)
+	nodeErrCh := make(chan error, 1)
+	go func() {
+		_, _, err := pool.PollNodeGPU(nodeCtx, "dcu01")
+		nodeErrCh <- err
+	}()
+	select {
+	case <-blockStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for second PollNodeGPU to reach SSH")
+	}
+	nodeCancel()
+	if err := <-nodeErrCh; err == nil {
+		t.Fatal("expected canceled PollNodeGPU to return error")
+	}
+	assertValid("after canceled PollNodeGPU")
+
+	// Because the test SSH fixture blocks inside the handler without honoring SIGTERM, canceling
+	// ctx may trigger watchOperation's transport close; reconnect bastion before testing PollGPU cancel.
+	if _, _, err := pool.getBastion(baseCtx, "online"); err != nil {
+		t.Fatalf("getBastion before PollGPU failed: %v", err)
+	}
+	pollCtx, pollCancel := context.WithCancel(baseCtx)
+	pollErrCh := make(chan error, 1)
+	go func() {
+		_, err := pool.PollGPU(pollCtx)
+		pollErrCh <- err
+	}()
+	select {
+	case <-blockStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for PollGPU to reach SSH")
+	}
+	pollCancel()
+	if err := <-pollErrCh; err == nil {
+		t.Fatal("expected canceled PollGPU to return error")
+	}
+	assertValid("after canceled PollGPU")
+}
+
+func TestSlowPollGPUDoesNotOverwriteNewerPollNodeGPU(t *testing.T) {
+	t.Run("slow success does not overwrite newer success", func(t *testing.T) {
+		runSlowRace(t, testExecution{
+			known:  true,
+			stdout: "__HY_CSV__\ndevice,vram Total Memory (MiB),vram Total Used Memory (MiB)\ncard0,98288,80000\ncard1,98288,4\n",
+		})
+	})
+
+	t.Run("slow failure does not overwrite newer success", func(t *testing.T) {
+		runSlowRace(t, testExecution{
+			known:  true,
+			code:   1,
+			stderr: "late probe failure",
+		})
+	})
+}
+
+func runSlowRace(t *testing.T, slowResp testExecution) {
+	t.Helper()
+	var callNum atomic.Int32
+	slowStarted := make(chan struct{}, 2)
+	releaseSlow := make(chan struct{})
+
+	directGPU := startAdminSSH(t, "", func(cmd string) testExecution {
+		n := callNum.Add(1)
+		switch n {
+		case 1:
+			slowStarted <- struct{}{}
+			<-releaseSlow
+			return slowResp
+		case 2:
+			return testExecution{
+				known:  true,
+				stdout: "__HY_CSV__\ndevice,vram Total Memory (MiB),vram Total Used Memory (MiB)\ncard0,98288,4\ncard1,98288,4\n",
+			}
+		default:
+			return testExecution{known: true, code: 1, stderr: "unexpected call"}
+		}
+	})
+
+	dh, dpStr, err := net.SplitHostPort(directGPU.listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dp, _ := strconv.ParseUint(dpStr, 10, 16)
+
+	cfg := &config{
+		Daemon: daemonConfig{Port: 8765, ConnectTimeout: 10, HeartbeatInterval: 60, GPUPollInterval: 300},
+		Nodes: map[string]node{
+			"gpu01": {Via: "direct", Access: "full", Auth: "key", User: "fixture", Address: dh, Port: uint16(dp), Key: directGPU.key, KnownHosts: directGPU.trust},
+		},
+	}
+	cfg.Hosts.Allowed = []string{"*"}
+
+	pool := newPool(cfg, nil)
+	defer pool.Reset()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	pollDone := make(chan error, 1)
+	go func() {
+		_, err := pool.PollGPU(ctx)
+		pollDone <- err
+	}()
+
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow PollGPU probe to start")
+	}
+
+	st, _, err := pool.PollNodeGPU(ctx, "gpu01")
+	if err != nil {
+		t.Fatalf("PollNodeGPU failed: %v", err)
+	}
+	if !st.Known || st.Available != 2 || st.Total != 2 {
+		t.Fatalf("unexpected PollNodeGPU result: %+v", st)
+	}
+
+	close(releaseSlow)
+	if err := <-pollDone; err != nil {
+		t.Fatalf("PollGPU failed: %v", err)
+	}
+
+	for _, row := range pool.Status() {
+		if row.Kind == "node" && row.Alias == "gpu01" {
+			if !row.GPU.Known || row.GPU.Available != 2 || row.GPU.Total != 2 || row.GPU.Error != "" {
+				t.Fatalf("slow earlier PollGPU overwrote newer PollNodeGPU: got %+v, want known 2/2", row.GPU)
+			}
+			return
+		}
+	}
+	t.Fatal("gpu01 not found in pool.Status()")
+}
+
+func findTestBash() (bashPath string, posixDirs []string) {
+	if p, err := exec.LookPath("bash"); err == nil {
+		return p, []string{filepath.Dir(p)}
+	}
+	if runtime.GOOS == "windows" {
+		var candidates []string
+		if gitPath, err := exec.LookPath("git"); err == nil {
+			gitRoot := filepath.Dir(filepath.Dir(gitPath))
+			// Prefer usr\bin\bash.exe over bin\bash.exe because Git's bin\bash.exe wrapper
+			// prepends /usr/bin ahead of PATH, shadowing test fake executables like stat/ps.
+			candidates = append(candidates,
+				filepath.Join(gitRoot, "usr", "bin", "bash.exe"),
+				filepath.Join(gitRoot, "bin", "bash.exe"),
+			)
+		}
+		candidates = append(candidates,
+			`C:\Program Files\Git\usr\bin\bash.exe`,
+			`C:\Program Files\Git\bin\bash.exe`,
+			`C:\Program Files (x86)\Git\usr\bin\bash.exe`,
+			`C:\Program Files (x86)\Git\bin\bash.exe`,
+		)
+		for _, cand := range candidates {
+			if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+				dir := filepath.Dir(cand)
+				var dirs []string
+				dirs = append(dirs, dir)
+				root := filepath.Dir(dir)
+				if filepath.Base(dir) == "bin" && filepath.Base(root) != "usr" {
+					usrBin := filepath.Join(root, "usr", "bin")
+					if _, err := os.Stat(usrBin); err == nil {
+						dirs = append([]string{usrBin}, dirs...)
+					}
+				}
+				return cand, dirs
+			}
+		}
+	}
+	return "", nil
+}
+
+func writeFakeExecutable(t *testing.T, dir, name, body string) {
+	t.Helper()
+	// Always use LF line endings for POSIX shell scripts even on Windows.
+	body = strings.ReplaceAll(body, "\r\n", "\n")
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatalf("write fake %s: %v", name, err)
+	}
+}
+
+func runGPUProbeScriptWithFakeEnv(t *testing.T, bashPath string, posixDirs []string, binDir, procDir string) (string, string, int) {
+	t.Helper()
+	pathParts := append([]string{binDir}, posixDirs...)
+	if runtime.GOOS != "windows" {
+		pathParts = append(pathParts, "/usr/bin", "/bin")
+	}
+	env := []string{
+		"PATH=" + strings.Join(pathParts, string(os.PathListSeparator)),
+		"_GPU_PROC_ROOT=" + filepath.ToSlash(procDir),
+		"LC_ALL=C",
+	}
+	if runtime.GOOS == "windows" {
+		if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+			env = append(env, "SystemRoot="+sysRoot)
+		}
+		if tmp := os.Getenv("TEMP"); tmp != "" {
+			env = append(env, "TEMP="+tmp, "TMP="+tmp)
+		}
+	}
+	cmd := exec.Command(bashPath, "-c", gpuProbeScript)
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	exitCode := 0
+	if err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			exitCode = exitErr.ExitCode()
+		} else {
+			t.Fatalf("failed to run bash: %v (stderr=%q)", err, stderr.String())
+		}
+	}
+	return stdout.String(), stderr.String(), exitCode
+}
+
+func TestGPUProbeScriptEndToEndWithBash(t *testing.T) {
+	bashPath, posixDirs := findTestBash()
+	if bashPath == "" {
+		t.Skip("bash not available on this host")
+	}
+
+	t.Run("hy-smi block format with cgroup docker and UID collision", func(t *testing.T) {
+		binDir := t.TempDir()
+		procDir := t.TempDir()
+		cid := "4b8a5c8564bae4284580d5ec009dadd9fcddd764bea1a58dfe2705077b051ab3"
+		for _, pid := range []string{"693326", "693787"} {
+			pdir := filepath.Join(procDir, pid)
+			if err := os.MkdirAll(pdir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cg := "0::/system.slice/docker-" + cid + ".scope\n"
+			if err := os.WriteFile(filepath.Join(pdir, "cgroup"), []byte(cg), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeFakeExecutable(t, binDir, "hy-smi", `
+case "$*" in
+  "--showmeminfo vram --csv")
+    printf 'device,vram Total Memory (MiB),vram Total Used Memory (MiB)\ncard0,98288,97786\ncard1,98288,4\n'
+    ;;
+  "--showpids")
+    printf 'PIDs for KFD processes:\n\nPID: 693326\n\tHCU Index: \n\tVRAM USED(MiB): 0\n\nPID: 693787\n\tHCU Index: ['\''0'\''] \n\tVRAM USED(MiB): 97783\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac`)
+		writeFakeExecutable(t, binDir, "stat", `
+# Simulate host UID 1000 colliding to "alice" on /proc/693787 while mount owners are bob and modeladmin.
+target="$3"
+case "$target" in
+  */693326) echo "root" ;;
+  */693787) echo "alice" ;;
+  /public/home/bob/work) echo "bob" ;;
+  /data0/models) echo "modeladmin" ;;
+  *) echo "root" ;;
+esac`)
+		writeFakeExecutable(t, binDir, "ps", `
+fmt="$2"
+pid="$4"
+case "$fmt:$pid" in
+  args=:693326) echo "python -m torch.distributed.run" ;;
+  args=:693787) echo "sglang::scheduler_TP0" ;;
+  *) echo "" ;;
+esac`)
+		writeFakeExecutable(t, binDir, "docker", `
+printf '%s|/bob-sglang||/opt/hyhal;/data0/models;/public/home/bob/work;\n' "`+cid+`"`)
+
+		stdout, stderr, code := runGPUProbeScriptWithFakeEnv(t, bashPath, posixDirs, binDir, procDir)
+		st, err := parseGPUProbeOutput(stdout, code, stderr)
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !st.Known || st.Vendor != gpuVendorHygon || st.Available != 1 || st.Total != 2 {
+			t.Fatalf("unexpected hy-smi summary: %+v\nstdout:\n%s", st, stdout)
+		}
+		if len(st.Processes) != 1 {
+			t.Fatalf("expected 1 active process (launcher skipped), got %+v\nstdout:\n%s", st.Processes, stdout)
+		}
+		p := st.Processes[0]
+		if p.PID != 693787 || !slices.Equal(p.Cards, []int{0}) || p.User != "bob" || p.OSUser != "alice" || p.Container != "bob-sglang" || p.ContainerID != cid[:12] || p.Command != "sglang::scheduler_TP0" {
+			t.Fatalf("unexpected end-to-end process: %+v\nstdout:\n%s", p, stdout)
+		}
+		if !strings.Contains(stdout, "/public/home/bob/work=bob;") || !strings.Contains(stdout, "/data0/models=modeladmin;") {
+			t.Fatalf("expected fake stat mount owners in stdout:\n%s", stdout)
+		}
+	})
+
+	t.Run("hy-smi tabular showpids fallback with showpidgpus", func(t *testing.T) {
+		binDir := t.TempDir()
+		procDir := t.TempDir()
+		writeFakeExecutable(t, binDir, "hy-smi", `
+case "$*" in
+  "--showmeminfo vram --csv")
+    printf 'device,VRAM Total Memory (B),VRAM Total Used Memory (B)\ncard0,34359738368,17179869184\ncard1,34359738368,17179869184\n'
+    ;;
+  "--showpids")
+    printf 'PID     PROCESS NAME    GPU(s)  VRAM USED       SDMA USED       CU OCCUPANCY\n9001    python3         2       17179869184     0               UNKNOWN\n'
+    ;;
+  "--showpidgpus")
+    printf 'PID 9001 is using 2 DRM device(s): 0 1\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac`)
+		writeFakeExecutable(t, binDir, "stat", `echo "charlie"`)
+		writeFakeExecutable(t, binDir, "ps", `
+if [ "$2" = "args=" ]; then
+  echo "python3 train.py"
+fi`)
+
+		stdout, stderr, code := runGPUProbeScriptWithFakeEnv(t, bashPath, posixDirs, binDir, procDir)
+		st, err := parseGPUProbeOutput(stdout, code, stderr)
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !st.Known || st.Vendor != gpuVendorHygon || st.Available != 0 || st.Total != 2 {
+			t.Fatalf("unexpected tabular hy-smi summary: %+v", st)
+		}
+		if len(st.Processes) != 1 || st.Processes[0].PID != 9001 || !slices.Equal(st.Processes[0].Cards, []int{0, 1}) || st.Processes[0].User != "charlie" || st.Processes[0].UsedMiB != 16384 {
+			t.Fatalf("unexpected tabular hy-smi process: %+v\nstdout:\n%s", st.Processes, stdout)
+		}
+	})
+
+	t.Run("nvidia-smi end-to-end", func(t *testing.T) {
+		binDir := t.TempDir()
+		procDir := t.TempDir()
+		writeFakeExecutable(t, binDir, "nvidia-smi", `
+case "$*" in
+  *--query-gpu=*)
+    printf '0, GPU-aaa, 20000, 46068\n1, GPU-bbb, 4, 46068\n'
+    ;;
+  *--query-compute-apps=*)
+    printf '501, GPU-aaa, /usr/bin/python3, 19800\n'
+    ;;
+  *)
+    exit 1
+    ;;
+esac`)
+		writeFakeExecutable(t, binDir, "stat", `echo "lvzhen"`)
+		writeFakeExecutable(t, binDir, "ps", `
+if [ "$2" = "args=" ]; then
+  echo "/usr/bin/python3 train.py"
+fi`)
+
+		stdout, stderr, code := runGPUProbeScriptWithFakeEnv(t, bashPath, posixDirs, binDir, procDir)
+		st, err := parseGPUProbeOutput(stdout, code, stderr)
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !st.Known || st.Vendor != gpuVendorNV || st.Available != 1 || st.Total != 2 {
+			t.Fatalf("unexpected nvidia summary: %+v", st)
+		}
+		if len(st.Processes) != 1 || st.Processes[0].PID != 501 || !slices.Equal(st.Processes[0].Cards, []int{0}) || st.Processes[0].User != "lvzhen" || st.Processes[0].UsedMiB != 19800 {
+			t.Fatalf("unexpected nvidia process: %+v\nstdout:\n%s", st.Processes, stdout)
+		}
+	})
+
+	t.Run("no smi emits __NONE__", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			for _, dir := range append([]string{"/usr/local/bin", "/usr/bin", "/opt/hyhal/bin", "/opt/dtk/bin", "/opt/rocm/bin"}, posixDirs...) {
+				for _, bin := range []string{"nvidia-smi", "hy-smi", "rocm-smi"} {
+					if st, err := os.Stat(filepath.Join(dir, bin)); err == nil && !st.IsDir() {
+						t.Skipf("host has real %s in default probe PATH; skipping __NONE__ assertion", filepath.Join(dir, bin))
+					}
+				}
+			}
+		}
+		binDir := t.TempDir()
+		procDir := t.TempDir()
+		stdout, stderr, code := runGPUProbeScriptWithFakeEnv(t, bashPath, posixDirs, binDir, procDir)
+		st, err := parseGPUProbeOutput(stdout, code, stderr)
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !st.Known || st.Total != 0 || st.Vendor != "" {
+			t.Fatalf("expected known CPU-only node, got %+v", st)
+		}
+	})
 }

@@ -5,9 +5,12 @@ package desktop
 import (
 	"fmt"
 	"path"
+	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -43,12 +46,15 @@ type gpuUsageWindow struct {
 
 	summaryRows   rows
 	detailRows    rows
-	visibleNodes  []Node
-	detailEntries []gpuDetailEntry
-	selectedAlias string
-	pendingFocus  string
-	detailAlias   string
-	rendering     bool
+	visibleNodes   []Node
+	detailEntries  []gpuDetailEntry
+	selectedAlias  string
+	pendingFocus   string
+	detailAlias    string
+	detailNode     Node
+	detailHasNode  bool
+	detailOnlyBusy bool
+	rendering      bool
 
 	nodeRefreshing        bool
 	lastStatusMsg         string
@@ -57,6 +63,8 @@ type gpuUsageWindow struct {
 	openRefreshBaseline   time.Time
 	initialSummaryApplied bool
 	initialDetailApplied  bool
+	hidden                bool
+	allowDestroy          bool
 	closed                bool
 }
 
@@ -67,18 +75,22 @@ func (a *application) openGPUUsage(focusAlias string) {
 	if a.gpuUsage != nil && !a.gpuUsage.closed {
 		w := a.gpuUsage
 		hwnd := w.dialog.Handle()
-		if win.IsIconic(hwnd) {
-			win.ShowWindow(hwnd, win.SW_RESTORE)
-		} else if !win.IsWindowVisible(hwnd) {
-			win.ShowWindow(hwnd, win.SW_SHOW)
+		wasHidden := w.hidden || !win.IsWindowVisible(hwnd)
+		if wasHidden {
+			w.hidden = false
+			if focusAlias != "" {
+				w.rememberFocusAlias(a.data.Nodes, focusAlias)
+			}
+			w.render(a.data)
+			w.bringToFront()
+			w.ensureSelectionsApplied()
+			w.triggerOpenRefresh()
+			return
 		}
-		_ = w.dialog.BringToTop()
-		_ = w.dialog.Activate()
-		win.SetForegroundWindow(hwnd)
+		w.bringToFront()
 		if focusAlias != "" {
 			w.focusAlias(focusAlias)
 		}
-		w.triggerOpenRefresh()
 		return
 	}
 
@@ -92,8 +104,18 @@ func (a *application) openGPUUsage(focusAlias string) {
 	}
 	enableMinMaxButtons(w.dialog)
 	w.attachLayoutSelectionFallback()
-	w.dialog.Closing().Attach(func(_ *bool, _ walk.CloseReason) {
+	// Hide on user close instead of disposing the walk.Dialog: disposing tears down
+	// walk's layoutPerformer channels (close(done)) while layoutTree goroutines may
+	// still be finishing, which can panic in a background goroutine.
+	w.dialog.Closing().Attach(func(canceled *bool, _ walk.CloseReason) {
+		if !w.allowDestroy && !a.closing.Load() {
+			*canceled = true
+			w.hidden = true
+			w.dialog.Hide()
+			return
+		}
 		w.closed = true
+		w.hidden = true
 		if a.gpuUsage == w {
 			a.gpuUsage = nil
 		}
@@ -107,8 +129,28 @@ func (a *application) openGPUUsage(focusAlias string) {
 	w.dialog.Show()
 	w.positionNearMain()
 	w.ensureSelectionsApplied()
-	_ = w.dialog.Activate()
+	w.bringToFront()
 	w.triggerOpenRefresh()
+}
+
+func (w *gpuUsageWindow) bringToFront() {
+	if w == nil || w.closed || w.dialog == nil {
+		return
+	}
+	hwnd := w.dialog.Handle()
+	if hwnd == 0 {
+		return
+	}
+	_ = win.ReleaseCapture()
+	if win.IsIconic(hwnd) {
+		win.ShowWindow(hwnd, win.SW_RESTORE)
+	} else if !win.IsWindowVisible(hwnd) {
+		win.ShowWindow(hwnd, win.SW_SHOW)
+	}
+	win.SetWindowPos(hwnd, win.HWND_TOP, 0, 0, 0, 0, win.SWP_NOMOVE|win.SWP_NOSIZE)
+	_ = w.dialog.BringToTop()
+	_ = w.dialog.Activate()
+	win.SetForegroundWindow(hwnd)
 }
 
 func enableMinMaxButtons(dlg *walk.Dialog) {
@@ -154,15 +196,17 @@ func (w *gpuUsageWindow) positionNearMain() {
 	if w.dialog == nil || w.closed {
 		return
 	}
-	_ = w.dialog.SetSize(walk.Size{Width: 940, Height: 640})
+	desired := w.dialog.SizeFrom96DPI(walk.Size{Width: 940, Height: 640})
 	curBounds := w.dialog.BoundsPixels()
-	target := curBounds
+	target := walk.Rectangle{X: curBounds.X, Y: curBounds.Y, Width: desired.Width, Height: desired.Height}
 	refHWND := w.dialog.Handle()
 	centeredOnOwner := false
 	if w.app != nil && w.app.window != nil && w.app.window.Visible() && !win.IsIconic(w.app.window.Handle()) {
 		ownerBounds := w.app.window.BoundsPixels()
-		target.X = ownerBounds.X + (ownerBounds.Width-curBounds.Width)/2
-		target.Y = ownerBounds.Y + (ownerBounds.Height-curBounds.Height)/2
+		// Offset slightly rather than nesting completely inside MainWindow so the
+		// two top-level windows remain visually distinguishable when switching.
+		target.X = ownerBounds.X + 44
+		target.Y = ownerBounds.Y + 40
 		refHWND = w.app.window.Handle()
 		centeredOnOwner = true
 	}
@@ -216,7 +260,7 @@ func (w *gpuUsageWindow) attachLayoutSelectionFallback() {
 }
 
 func (w *gpuUsageWindow) ensureSelectionsApplied() {
-	if w == nil || w.closed || w.summaryTable == nil {
+	if w == nil || w.closed || w.hidden || w.summaryTable == nil {
 		return
 	}
 	summaryIdx := w.selectedSummaryIndex()
@@ -226,7 +270,7 @@ func (w *gpuUsageWindow) ensureSelectionsApplied() {
 	}
 	prevRendering := w.rendering
 	w.rendering = true
-	if summaryIdx >= 0 && summaryIdx < len(w.visibleNodes) {
+	if summaryIdx >= 0 && summaryIdx < len(w.visibleNodes) && w.summaryTable.CurrentIndex() != summaryIdx {
 		_ = w.summaryTable.SetCurrentIndex(summaryIdx)
 	}
 	if w.detailTable != nil && len(w.detailEntries) > 0 {
@@ -234,7 +278,9 @@ func (w *gpuUsageWindow) ensureSelectionsApplied() {
 		if detailIdx < 0 || detailIdx >= len(w.detailEntries) {
 			detailIdx = 0
 		}
-		_ = w.detailTable.SetCurrentIndex(detailIdx)
+		if w.detailTable.CurrentIndex() != detailIdx {
+			_ = w.detailTable.SetCurrentIndex(detailIdx)
+		}
 	}
 	w.rendering = prevRendering
 	w.onDetailSelectionChanged()
@@ -245,7 +291,9 @@ func (w *gpuUsageWindow) close() {
 	if w == nil || w.closed || w.dialog == nil {
 		return
 	}
+	w.allowDestroy = true
 	w.closed = true
+	w.hidden = true
 	if w.app != nil && w.app.gpuUsage == w {
 		w.app.gpuUsage = nil
 	}
@@ -260,9 +308,8 @@ func (w *gpuUsageWindow) build() error {
 		MinSize:  Size{Width: 740, Height: 480},
 		Layout:   VBox{},
 		Children: []Widget{
+			Label{AssignTo: &w.overviewLbl, Text: " ", Font: Font{PointSize: 9, Bold: true}, EllipsisMode: EllipsisEnd},
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-				Label{AssignTo: &w.overviewLbl, Font: Font{PointSize: 9, Bold: true}, EllipsisMode: EllipsisEnd},
-				HSpacer{},
 				CheckBox{
 					AssignTo: &w.onlyBusyNodes,
 					Text:     "仅看有占用节点",
@@ -274,6 +321,17 @@ func (w *gpuUsageWindow) build() error {
 						w.render(w.app.data)
 					},
 				},
+				CheckBox{
+					AssignTo: &w.onlyBusyCards,
+					Text:     "仅看占用卡",
+					OnCheckedChanged: func() {
+						if w.rendering {
+							return
+						}
+						w.renderDetail()
+					},
+				},
+				HSpacer{},
 				PushButton{
 					AssignTo:  &w.refreshNodeBtn,
 					Text:      "刷新选中节点",
@@ -287,10 +345,10 @@ func (w *gpuUsageWindow) build() error {
 					},
 				},
 			}},
-			Label{AssignTo: &w.statusLbl, TextColor: walk.RGB(108, 117, 125), EllipsisMode: EllipsisEnd},
+			Label{AssignTo: &w.statusLbl, Text: " ", TextColor: walk.RGB(108, 117, 125), EllipsisMode: EllipsisEnd},
 			VSplitter{Children: []Widget{
 				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
-					Label{Text: "节点占用汇总（点击节点查看下方各卡占用明细）"},
+					Label{Text: "节点占用汇总（点击或上下键切换节点查看下方各卡占用明细）"},
 					TableView{
 						AssignTo:            &w.summaryTable,
 						Model:               &w.summaryRows,
@@ -304,23 +362,24 @@ func (w *gpuUsageWindow) build() error {
 							{Title: "占用用户汇总", Width: 360, StyleCell: w.styleSummaryUsers},
 						},
 						OnCurrentIndexChanged: w.onSummarySelectionChanged,
+						OnKeyDown: func(key walk.Key) {
+							if isTableNavKey(key) && w.app != nil {
+								w.app.dispatch(func() {
+									if !w.closed && !w.hidden {
+										syncTableSelectionFromWin32(w.summaryTable)
+									}
+								})
+							}
+						},
+						OnKeyUp: func(key walk.Key) {
+							if isTableNavKey(key) && !w.closed && !w.hidden {
+								syncTableSelectionFromWin32(w.summaryTable)
+							}
+						},
 					},
 				}},
 				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
-					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						Label{AssignTo: &w.detailHeader, Text: "卡占用明细", EllipsisMode: EllipsisEnd},
-						HSpacer{},
-						CheckBox{
-							AssignTo: &w.onlyBusyCards,
-							Text:     "仅看占用卡",
-							OnCheckedChanged: func() {
-								if w.rendering {
-									return
-								}
-								w.renderDetail()
-							},
-						},
-					}},
+					Label{AssignTo: &w.detailHeader, Text: "卡占用明细", EllipsisMode: EllipsisEnd},
 					TableView{
 						AssignTo:            &w.detailTable,
 						Model:               &w.detailRows,
@@ -334,6 +393,20 @@ func (w *gpuUsageWindow) build() error {
 							{Title: "进程 / PID", Width: 260},
 						},
 						OnCurrentIndexChanged: w.onDetailSelectionChanged,
+						OnKeyDown: func(key walk.Key) {
+							if isTableNavKey(key) && w.app != nil {
+								w.app.dispatch(func() {
+									if !w.closed && !w.hidden {
+										syncTableSelectionFromWin32(w.detailTable)
+									}
+								})
+							}
+						},
+						OnKeyUp: func(key walk.Key) {
+							if isTableNavKey(key) && !w.closed && !w.hidden {
+								syncTableSelectionFromWin32(w.detailTable)
+							}
+						},
 					},
 					TextEdit{
 						AssignTo: &w.cmdView,
@@ -495,7 +568,9 @@ func (w *gpuUsageWindow) focusAlias(alias string) {
 		w.selectedAlias = w.visibleNodes[idx].Alias
 		prevRendering := w.rendering
 		w.rendering = true
-		_ = w.summaryTable.SetCurrentIndex(idx)
+		if w.summaryTable.CurrentIndex() != idx {
+			_ = w.summaryTable.SetCurrentIndex(idx)
+		}
 		w.rendering = prevRendering
 		w.renderDetail()
 		w.updateButtons()
@@ -599,7 +674,7 @@ func selectDetailEntryIndex(entries []gpuDetailEntry, prevKey, prevCardLabel str
 }
 
 func (w *gpuUsageWindow) render(status Status) {
-	if w == nil || w.closed || w.summaryTable == nil {
+	if w == nil || w.closed || w.hidden || w.summaryTable == nil {
 		return
 	}
 	if w.waitingBgRefresh {
@@ -615,7 +690,7 @@ func (w *gpuUsageWindow) render(status Status) {
 	filtered := gpuSummaryNodes(status.Nodes, onlyBusy)
 	w.visibleNodes = filtered
 
-	_ = w.overviewLbl.SetText(formatGPUOverview(allNodes))
+	setLabelTextNoLayout(w.overviewLbl, formatGPUOverview(allNodes))
 
 	tableRows := make([][]string, 0, len(filtered))
 	for _, n := range filtered {
@@ -655,20 +730,38 @@ func (w *gpuUsageWindow) render(status Status) {
 
 	prevRendering := w.rendering
 	w.rendering = true
-	w.summaryRows.set(tableRows)
+	if w.summaryRows.set(tableRows) {
+		forceTableRepaint(w.summaryTable)
+	}
 	if selectedIdx >= 0 && selectedIdx < len(filtered) {
-		_ = w.summaryTable.SetCurrentIndex(selectedIdx)
-	} else {
+		if w.summaryTable.CurrentIndex() != selectedIdx {
+			_ = w.summaryTable.SetCurrentIndex(selectedIdx)
+		}
+	} else if w.summaryTable.CurrentIndex() != -1 {
 		_ = w.summaryTable.SetCurrentIndex(-1)
 	}
 	w.rendering = prevRendering
 
-	w.renderDetail()
+	onlyBusyCards := w.onlyBusyCards != nil && w.onlyBusyCards.Checked()
+	if w.needsDetailRender(selectedIdx, onlyBusyCards) {
+		w.renderDetail()
+	}
 	w.updateButtons()
 }
 
+func (w *gpuUsageWindow) needsDetailRender(selectedIdx int, onlyBusyCards bool) bool {
+	if selectedIdx < 0 || selectedIdx >= len(w.visibleNodes) {
+		return w.detailHasNode || w.detailAlias != ""
+	}
+	node := w.visibleNodes[selectedIdx]
+	if !w.detailHasNode || w.detailAlias != node.Alias || w.detailOnlyBusy != onlyBusyCards {
+		return true
+	}
+	return !reflect.DeepEqual(w.detailNode, node)
+}
+
 func (w *gpuUsageWindow) onSummarySelectionChanged() {
-	if w.closed || w.rendering {
+	if w.closed || w.hidden || w.rendering {
 		return
 	}
 	w.pendingFocus = ""
@@ -678,18 +771,26 @@ func (w *gpuUsageWindow) onSummarySelectionChanged() {
 }
 
 func (w *gpuUsageWindow) renderDetail() {
-	if w == nil || w.closed || w.detailTable == nil {
+	if w == nil || w.closed || w.hidden || w.detailTable == nil {
 		return
 	}
 	idx := w.selectedSummaryIndex()
+	onlyBusy := w.onlyBusyCards != nil && w.onlyBusyCards.Checked()
 	if idx < 0 || idx >= len(w.visibleNodes) {
 		w.detailAlias = ""
+		w.detailNode = Node{}
+		w.detailHasNode = false
+		w.detailOnlyBusy = onlyBusy
 		w.detailEntries = nil
-		_ = w.detailHeader.SetText("卡占用明细（请在上方选择一个节点）")
+		setLabelTextNoLayout(w.detailHeader, "卡占用明细（请在上方选择一个节点）")
 		prevRendering := w.rendering
 		w.rendering = true
-		w.detailRows.set([][]string{{"—", "—", "未选择节点", "—", "—"}})
-		_ = w.detailTable.SetCurrentIndex(-1)
+		if w.detailRows.set([][]string{{"—", "—", "未选择节点", "—", "—"}}) {
+			forceTableRepaint(w.detailTable)
+		}
+		if w.detailTable.CurrentIndex() != -1 {
+			_ = w.detailTable.SetCurrentIndex(-1)
+		}
 		w.rendering = prevRendering
 		if w.cmdView != nil && w.cmdView.Text() != "" {
 			_ = w.cmdView.SetText("")
@@ -719,11 +820,13 @@ func (w *gpuUsageWindow) renderDetail() {
 	if node.GPUError != "" && !node.GPUKnown {
 		header += " · 获取失败"
 	}
-	_ = w.detailHeader.SetText(header)
+	setLabelTextNoLayout(w.detailHeader, header)
 
-	onlyBusy := w.onlyBusyCards != nil && w.onlyBusyCards.Checked()
 	entries := gpuDetailRows(node, onlyBusy)
 	w.detailAlias = node.Alias
+	w.detailNode = node
+	w.detailHasNode = true
+	w.detailOnlyBusy = onlyBusy
 	w.detailEntries = entries
 
 	targetIdx := -1
@@ -751,10 +854,14 @@ func (w *gpuUsageWindow) renderDetail() {
 
 	prevRendering := w.rendering
 	w.rendering = true
-	w.detailRows.set(rowsData)
+	if w.detailRows.set(rowsData) {
+		forceTableRepaint(w.detailTable)
+	}
 	if targetIdx >= 0 && targetIdx < len(entries) {
-		_ = w.detailTable.SetCurrentIndex(targetIdx)
-	} else {
+		if w.detailTable.CurrentIndex() != targetIdx {
+			_ = w.detailTable.SetCurrentIndex(targetIdx)
+		}
+	} else if w.detailTable.CurrentIndex() != -1 {
 		_ = w.detailTable.SetCurrentIndex(-1)
 	}
 	w.rendering = prevRendering
@@ -762,13 +869,13 @@ func (w *gpuUsageWindow) renderDetail() {
 }
 
 func (w *gpuUsageWindow) onDetailSelectionChanged() {
-	if w.closed || w.rendering || w.cmdView == nil {
+	if w.closed || w.hidden || w.rendering || w.cmdView == nil {
 		return
 	}
 	idx := w.detailTable.CurrentIndex()
 	text := ""
 	if idx >= 0 && idx < len(w.detailEntries) {
-		text = w.detailEntries[idx].Detail
+		text = sanitizeWinText(w.detailEntries[idx].Detail)
 	}
 	if w.cmdView.Text() != text {
 		_ = w.cmdView.SetText(text)
@@ -776,7 +883,7 @@ func (w *gpuUsageWindow) onDetailSelectionChanged() {
 }
 
 func (w *gpuUsageWindow) updateButtons() {
-	if w == nil || w.closed {
+	if w == nil || w.closed || w.hidden {
 		return
 	}
 	running := w.app != nil && w.app.state() == "running"
@@ -791,7 +898,7 @@ func (w *gpuUsageWindow) updateButtons() {
 }
 
 func (w *gpuUsageWindow) updateStatusLine() {
-	if w == nil || w.closed || w.statusLbl == nil || w.app == nil {
+	if w == nil || w.closed || w.hidden || w.statusLbl == nil || w.app == nil {
 		return
 	}
 	var text string
@@ -809,8 +916,83 @@ func (w *gpuUsageWindow) updateStatusLine() {
 			text += " · " + w.lastStatusMsg
 		}
 	}
-	if w.statusLbl.Text() != text {
-		_ = w.statusLbl.SetText(text)
+	setLabelTextNoLayout(w.statusLbl, text)
+}
+
+// setLabelTextNoLayout updates an EllipsisEnd walk.Label directly via WM_SETTEXT
+// without invoking walk's RequestLayout() async goroutine pipeline on every click/tick.
+func setLabelTextNoLayout(lbl *walk.Label, text string) {
+	if lbl == nil || lbl.IsDisposed() {
+		return
+	}
+	text = sanitizeWinText(text)
+	if lbl.Text() == text {
+		return
+	}
+	ptr, err := syscall.UTF16PtrFromString(text)
+	if err != nil {
+		return
+	}
+	hwnd := lbl.Handle()
+	if hwnd == 0 {
+		return
+	}
+	win.SendMessage(hwnd, win.WM_SETTEXT, 0, uintptr(unsafe.Pointer(ptr)))
+	if child := win.GetWindow(hwnd, win.GW_CHILD); child != 0 {
+		win.SendMessage(child, win.WM_SETTEXT, 0, uintptr(unsafe.Pointer(ptr)))
+		win.InvalidateRect(child, nil, true)
+	}
+	runtime.KeepAlive(ptr)
+	_ = lbl.Invalidate()
+}
+
+// forceTableRepaint works around walk.TableView's LVSICF_NOINVALIDATEALL flag on
+// LVM_SETITEMCOUNT, ensuring virtual ListView rows visually repaint immediately.
+func forceTableRepaint(tv *walk.TableView) {
+	if tv == nil || tv.IsDisposed() {
+		return
+	}
+	hwnd := tv.Handle()
+	if hwnd == 0 {
+		return
+	}
+	win.RedrawWindow(hwnd, nil, 0, win.RDW_INVALIDATE|win.RDW_ERASE|win.RDW_ALLCHILDREN)
+}
+
+func isTableNavKey(key walk.Key) bool {
+	switch key {
+	case walk.KeyUp, walk.KeyDown, walk.KeyPrior, walk.KeyNext, walk.KeyHome, walk.KeyEnd:
+		return true
+	default:
+		return false
+	}
+}
+
+// syncTableSelectionFromWin32 keeps walk.TableView.CurrentIndex in sync after
+// keyboard navigation (walk's LVN_ITEMCHANGED handler ignores arrow keys).
+func syncTableSelectionFromWin32(tv *walk.TableView) {
+	if tv == nil || tv.IsDisposed() {
+		return
+	}
+	hwnd := tv.Handle()
+	if hwnd == 0 {
+		return
+	}
+	// Prefer the normal (last) SysListView32 child which actually holds keyboard focus.
+	sel := -1
+	for child := win.GetWindow(hwnd, win.GW_CHILD); child != 0; child = win.GetWindow(child, win.GW_HWNDNEXT) {
+		if idx := int(int32(win.SendMessage(child, win.LVM_GETNEXTITEM, ^uintptr(0), win.LVNI_SELECTED))); idx >= 0 {
+			sel = idx
+		}
+	}
+	if sel < 0 {
+		return
+	}
+	if model := tv.TableModel(); model != nil && sel >= model.RowCount() {
+		return
+	}
+	if tv.CurrentIndex() != sel {
+		_ = tv.SetCurrentIndex(sel)
 	}
 }
 

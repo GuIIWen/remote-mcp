@@ -34,16 +34,67 @@ type rows struct {
 
 func (r *rows) RowCount() int { return len(r.items) }
 
-func (r *rows) Value(row, column int) any {
-	return r.items[row][column]
+// maxTableCellUTF16 keeps every virtual TableView cell strictly below lxn/walk's
+// hardcoded (*[264]uint16) buffer in LVN_GETDISPINFO (tableview.go:2121-2124),
+// preventing out-of-bounds panics when Windows tooltips, UIA, or IME query cells
+// with CchTextMax > 264.
+const maxTableCellUTF16 = 240
+
+func sanitizeWinText(s string) string {
+	if strings.IndexByte(s, 0) >= 0 {
+		return strings.ReplaceAll(s, "\x00", " ")
+	}
+	return s
 }
 
-func (r *rows) set(items [][]string) {
-	if reflect.DeepEqual(r.items, items) {
-		return
+func sanitizeTableCell(s string, maxUnits int) string {
+	s = sanitizeWinText(s)
+	if maxUnits <= 0 || len(s) <= maxUnits {
+		return s
 	}
+	units := 0
+	cutAt := -1
+	for i, r := range s {
+		step := 1
+		if r > 0xFFFF {
+			step = 2
+		}
+		if cutAt < 0 && units+step > maxUnits-1 {
+			cutAt = i
+		}
+		units += step
+		if units > maxUnits {
+			if cutAt < 0 {
+				cutAt = i
+			}
+			return s[:cutAt] + "…"
+		}
+	}
+	return s
+}
+
+func (r *rows) Value(row, column int) any {
+	if row < 0 || row >= len(r.items) || column < 0 || column >= len(r.items[row]) {
+		return ""
+	}
+	return sanitizeTableCell(r.items[row][column], maxTableCellUTF16)
+}
+
+func (r *rows) set(items [][]string) bool {
+	if reflect.DeepEqual(r.items, items) {
+		return false
+	}
+	sameLen := len(r.items) == len(items)
 	r.items = items
+	if sameLen && len(items) > 0 {
+		r.PublishRowsChanged(0, len(items)-1)
+		return true
+	}
 	r.PublishRowsReset()
+	if len(items) > 0 {
+		r.PublishRowsChanged(0, len(items)-1)
+	}
+	return true
 }
 
 type application struct {
@@ -142,6 +193,13 @@ func Run(backend Backend) (runErr error) {
 		return err
 	}
 	defer release()
+
+	panicHandle := walk.App().Panicking().Attach(func(err error) {
+		if sink, ok := backend.(interface{ AppendLog(string) }); ok {
+			sink.AppendLog(time.Now().Format("15:04:05 ") + fmt.Sprintf("界面事件异常 (walk panic): %v\n%s", err, string(debug.Stack())))
+		}
+	})
+	defer walk.App().Panicking().Detach(panicHandle)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -244,7 +302,7 @@ func (a *application) create() error {
 					},
 				},
 			}},
-			Label{AssignTo: &a.health},
+			Label{AssignTo: &a.health, Text: " ", EllipsisMode: EllipsisEnd},
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 				Label{AssignTo: &a.recovery},
 				PushButton{AssignTo: &a.recover, Text: "重新验证", OnClicked: a.recoverBastion},
@@ -281,7 +339,12 @@ func (a *application) create() error {
 						{Title: "节点 / 跳板机", Width: 120}, {Title: "路由", Width: 64}, {Title: "连接状态", Width: 96, StyleCell: a.styleConnection}, {Title: "卡状态", Width: 86, StyleCell: a.styleGPU}, {Title: "AI 权限", Width: 68},
 					}, OnCurrentIndexChanged: a.updateActions, OnItemActivated: func() {
 						if alias := a.selectedNode(); alias != "" {
-							a.openGPUUsage(alias)
+							// Defer opening/activating gpuUsage until after SysListView32 finishes
+							// WM_LBUTTONDBLCLK; activating synchronously mid-click lets MainWindow
+							// reclaim foreground Z-order when double-click handling returns.
+							a.dispatch(func() {
+								a.openGPUUsage(alias)
+							})
 						}
 					}},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
@@ -291,7 +354,7 @@ func (a *application) create() error {
 						PushButton{AssignTo: &a.deleteNode, Text: "删除选中", OnClicked: a.deleteSelectedNode},
 						PushButton{Text: "配置免密…", OnClicked: a.openSSHKeySetup},
 					}},
-					Label{AssignTo: &a.actionResult},
+					Label{AssignTo: &a.actionResult, Text: " ", EllipsisMode: EllipsisEnd},
 					TextEdit{AssignTo: &a.actionDetail, ReadOnly: true, VScroll: true,
 						MinSize: Size{Height: 48}, MaxSize: Size{Height: 66}},
 				}},
@@ -589,22 +652,26 @@ func (a *application) render(next Status) {
 		}
 		nodes = append(nodes, []string{placeholder, "", "", "", ""})
 	}
-	a.nodeRows.set(nodes)
-	if selected != "" {
+	if a.nodeRows.set(nodes) {
+		forceTableRepaint(a.nodeTable)
+	}
+	if selected != "" && a.selectedNode() != selected {
 		a.selectNode(selected)
 	}
 	activities := make([][]string, 0, len(next.Activity))
 	for _, action := range next.Activity {
 		activities = append(activities, []string{action.At.Format("15:04:05"), action.Alias, action.Action, action.Result})
 	}
-	a.activityRows.set(activities)
-	if currentActivity >= 0 && currentActivity < len(activities) {
+	if a.activityRows.set(activities) {
+		forceTableRepaint(a.activity)
+	}
+	if currentActivity >= 0 && currentActivity < len(activities) && a.activity.CurrentIndex() != currentActivity {
 		_ = a.activity.SetCurrentIndex(currentActivity)
 	}
 	if a.url.Text() != next.URL {
 		_ = a.url.SetText(next.URL)
 		if next.URL == "" {
-			_ = a.health.SetText("")
+			setLabelTextNoLayout(a.health, "")
 		}
 	}
 	if a.gpuUsage != nil {
@@ -636,7 +703,7 @@ func connectionText(node Node) string {
 
 func (a *application) styleConnection(style *walk.CellStyle) {
 	row := style.Row()
-	if row < 0 || row >= len(a.nodeRows.items) {
+	if row < 0 || row >= len(a.nodeRows.items) || len(a.nodeRows.items[row]) <= 2 {
 		return
 	}
 	switch a.nodeRows.items[row][2] {
@@ -785,7 +852,7 @@ func (a *application) pendingLogs() []string {
 }
 
 func formatLogLines(lines []string) string {
-	text := strings.ReplaceAll(strings.Join(lines, "\n")+"\n", "\r\n", "\n")
+	text := sanitizeWinText(strings.ReplaceAll(strings.Join(lines, "\n")+"\n", "\r\n", "\n"))
 	return strings.ReplaceAll(text, "\n", "\r\n")
 }
 
@@ -884,8 +951,10 @@ func (a *application) updateActions() {
 	state := a.state()
 	running := state == "running"
 	label, color := statusAppearance(state)
-	a.status.SetTextColor(color)
-	_ = a.status.SetText(label)
+	if a.status.TextColor() != color {
+		a.status.SetTextColor(color)
+	}
+	setLabelTextNoLayout(a.status, label)
 	for _, option := range []struct {
 		action  *walk.Action
 		enabled bool
@@ -1075,6 +1144,7 @@ func (a *application) updateNodeDetail() {
 			detail = a.pinnedDetail
 		}
 	}
+	detail = sanitizeWinText(detail)
 	if a.actionDetail.Text() != detail {
 		_ = a.actionDetail.SetText(detail)
 	}
@@ -1136,7 +1206,7 @@ func (a *application) operate(label string, fn func(context.Context) (string, er
 		return
 	}
 	a.nodeBusy = true
-	_ = a.actionResult.SetText(label + "…")
+	setLabelTextNoLayout(a.actionResult, label+"…")
 	a.updateActions()
 	go func() {
 		message, err := fn(a.ctx)
@@ -1149,7 +1219,7 @@ func (a *application) operate(label string, fn func(context.Context) (string, er
 			text := label + ": " + message
 			a.log(text)
 			summary, _, _ := strings.Cut(text, "\n")
-			_ = a.actionResult.SetText(summary)
+			setLabelTextNoLayout(a.actionResult, summary)
 		})
 	}()
 }
@@ -1160,7 +1230,7 @@ func (a *application) checkMCP() {
 	}
 	url := a.data.URL
 	a.checking = true
-	_ = a.health.SetText("正在检查 MCP 接入…")
+	setLabelTextNoLayout(a.health, "正在检查 MCP 接入…")
 	a.updateActions()
 	go func() {
 		ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
@@ -1172,7 +1242,7 @@ func (a *application) checkMCP() {
 				if err != nil {
 					summary = "MCP 接入失败: " + err.Error()
 				}
-				_ = a.health.SetText(summary)
+				setLabelTextNoLayout(a.health, summary)
 				a.log(summary)
 			}
 			a.updateActions()
@@ -1436,7 +1506,7 @@ func (a *application) refreshGPU() {
 	if a.gpuUsage != nil {
 		a.gpuUsage.beginAllRefresh(a.data.Nodes)
 	}
-	_ = a.actionResult.SetText("刷新卡状态…")
+	setLabelTextNoLayout(a.actionResult, "刷新卡状态…")
 	a.updateActions()
 	go func() {
 		message, err := a.backend.RefreshGPU(a.ctx)
@@ -1452,7 +1522,7 @@ func (a *application) refreshGPU() {
 			text := "刷新卡状态: " + message
 			a.log(text)
 			summary, _, _ := strings.Cut(text, "\n")
-			_ = a.actionResult.SetText(summary)
+			setLabelTextNoLayout(a.actionResult, summary)
 		})
 	}()
 }
@@ -1497,7 +1567,7 @@ func (a *application) changeGPUInterval() {
 		return
 	}
 	a.log(msg)
-	_ = a.actionResult.SetText(msg)
+	setLabelTextNoLayout(a.actionResult, msg)
 	a.refresh()
 }
 

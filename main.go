@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +78,7 @@ func main() {
 	defer stop()
 	var err error
 	if *window {
+		installDesktopCrashLog(*configFile)
 		err = desktop.Run(newDesktopBackend(ctx, *configFile, *listen, *timeout, *lazy, *autostart))
 	} else {
 		err = run(ctx, *configFile, *listen, *timeout, *lazy)
@@ -84,6 +86,19 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+func installDesktopCrashLog(configFile string) {
+	if abs, err := filepath.Abs(configFile); err == nil {
+		configFile = abs
+	}
+	crashPath := filepath.Join(filepath.Dir(configFile), "crash.log")
+	f, err := os.OpenFile(crashPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		return
+	}
+	_ = debug.SetCrashOutput(f, debug.CrashOptions{})
+	_ = f.Close()
 }
 
 func run(ctx context.Context, configFile, listen string, timeout time.Duration, lazy bool) error {

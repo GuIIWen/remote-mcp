@@ -9,8 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lxn/walk"
 )
@@ -464,6 +466,132 @@ func TestGPUUsageWindowStateHelpers(t *testing.T) {
 		w.finishAllRefresh("", errors.New("卡状态正在刷新中，请稍候"))
 		if w.waitingBgRefresh || w.lastStatusMsg != "" {
 			t.Fatalf("expected bg refresh message cleared when newer timestamp already arrived, got waiting=%v msg=%q", w.waitingBgRefresh, w.lastStatusMsg)
+		}
+	})
+
+	t.Run("rows bounds safety and same-length change notification", func(t *testing.T) {
+		var model rows
+		var resets, changes int
+		model.RowsReset().Attach(func() { resets++ })
+		model.RowsChanged().Attach(func(from, to int) { changes++ })
+
+		if got := model.Value(-1, 0); got != "" {
+			t.Fatalf("negative row Value = %v, want empty string", got)
+		}
+		if got := model.Value(0, 0); got != "" {
+			t.Fatalf("empty model Value(0,0) = %v, want empty string", got)
+		}
+
+		// Initial populate (0 -> 2 rows): reset + redraw changed.
+		if !model.set([][]string{{"a", "1"}, {"b", "2"}}) {
+			t.Fatal("expected initial set to report change")
+		}
+		if resets != 1 || changes != 1 {
+			t.Fatalf("after 0->2: resets=%d changes=%d, want 1, 1", resets, changes)
+		}
+
+		// Same length update (2 -> 2 rows): RowsChanged only, no RowsReset!
+		if !model.set([][]string{{"a", "10"}, {"b", "20"}}) {
+			t.Fatal("expected same-length update to report change")
+		}
+		if resets != 1 || changes != 2 {
+			t.Fatalf("after 2->2: resets=%d changes=%d, want 1, 2", resets, changes)
+		}
+
+		// Identical data: no events.
+		if model.set([][]string{{"a", "10"}, {"b", "20"}}) {
+			t.Fatal("expected identical set to return false")
+		}
+		if resets != 1 || changes != 2 {
+			t.Fatalf("after noop: resets=%d changes=%d, want 1, 2", resets, changes)
+		}
+
+		// Out-of-bounds row/col safety after shrinking (2 -> 1 rows).
+		if !model.set([][]string{{"only", "1"}}) {
+			t.Fatal("expected shrink to report change")
+		}
+		if resets != 2 || changes != 3 {
+			t.Fatalf("after 2->1: resets=%d changes=%d, want 2, 3", resets, changes)
+		}
+		if got := model.Value(1, 0); got != "" {
+			t.Fatalf("out-of-bounds row Value(1,0) = %v, want empty string", got)
+		}
+		if got := model.Value(0, 99); got != "" {
+			t.Fatalf("out-of-bounds col Value(0,99) = %v, want empty string", got)
+		}
+	})
+
+	t.Run("needsDetailRender skips unrelated node refreshes", func(t *testing.T) {
+		n1 := Node{Alias: "bw63", GPUKnown: true, GPUTotal: 8, GPUAvailable: 0}
+		n2 := Node{Alias: "bw64", GPUKnown: true, GPUTotal: 8, GPUAvailable: 8}
+		w := &gpuUsageWindow{
+			visibleNodes:   []Node{n1, n2},
+			detailAlias:    "bw63",
+			detailNode:     n1,
+			detailHasNode:  true,
+			detailOnlyBusy: false,
+		}
+		if w.needsDetailRender(0, false) {
+			t.Fatal("unchanged selected node should not re-render detail table")
+		}
+		if !w.needsDetailRender(0, true) {
+			t.Fatal("changing onlyBusyCards filter must re-render detail table")
+		}
+		if !w.needsDetailRender(1, false) {
+			t.Fatal("switching selected node must re-render detail table")
+		}
+		n1Updated := n1
+		n1Updated.GPUAvailable = 2
+		w.visibleNodes[0] = n1Updated
+		if !w.needsDetailRender(0, false) {
+			t.Fatal("changed selected node GPU state must re-render detail table")
+		}
+	})
+
+	t.Run("rows.Value clamps UTF-16 length below walk 264 buffer and strips NUL", func(t *testing.T) {
+		var model rows
+		longASCII := strings.Repeat("A", 500)
+		cjkFits := strings.Repeat("卡", 200)     // 600 UTF-8 bytes, 200 UTF-16 units -> fits!
+		cjkTooLong := strings.Repeat("卡", 260)  // 260 UTF-16 units -> truncated
+		emojiLong := strings.Repeat("🔥", 140)   // 280 UTF-16 surrogate units -> truncated cleanly
+		withNUL := "before\x00after\x00" + strings.Repeat("x", 300)
+
+		model.set([][]string{{longASCII, cjkFits, cjkTooLong, emojiLong, withNUL}})
+
+		for col, name := range []string{"longASCII", "cjkFits", "cjkTooLong", "emojiLong", "withNUL"} {
+			got, ok := model.Value(0, col).(string)
+			if !ok {
+				t.Fatalf("%s: Value did not return string", name)
+			}
+			if !utf8.ValidString(got) {
+				t.Fatalf("%s: invalid UTF-8 after truncation", name)
+			}
+			if strings.IndexByte(got, 0) >= 0 {
+				t.Fatalf("%s: NUL byte leaked into table cell", name)
+			}
+			utf16, err := syscall.UTF16FromString(got)
+			if err != nil {
+				t.Fatalf("%s: UTF16FromString failed: %v", name, err)
+			}
+			if len(utf16) > maxTableCellUTF16+1 {
+				t.Fatalf("%s: UTF-16 length %d exceeds cap %d (walk limit 264)", name, len(utf16), maxTableCellUTF16+1)
+			}
+		}
+
+		if got := model.Value(0, 1).(string); got != cjkFits {
+			t.Fatalf("cjkFits should not be truncated: len=%d", len([]rune(got)))
+		}
+		if got := model.Value(0, 0).(string); !strings.HasSuffix(got, "…") {
+			t.Fatalf("longASCII should end with ellipsis: %q", got[len(got)-10:])
+		}
+		if got := model.Value(0, 2).(string); !strings.HasSuffix(got, "…") {
+			t.Fatalf("cjkTooLong should end with ellipsis")
+		}
+		if got := model.Value(0, 3).(string); !strings.HasSuffix(got, "…") {
+			t.Fatalf("emojiLong should end with ellipsis")
+		}
+		if got := sanitizeWinText("a\x00b\x00c"); got != "a b c" {
+			t.Fatalf("sanitizeWinText = %q, want %q", got, "a b c")
 		}
 	})
 }

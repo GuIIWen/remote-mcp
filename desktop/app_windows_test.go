@@ -289,8 +289,23 @@ func TestGPUOccupancyWindowHelpers(t *testing.T) {
 		GPUTotal:     8,
 		GPUProcesses: []GPUProcess{{PID: 9, Cards: []int{0}, OSUser: "root", Container: "openpi-train-v1"}},
 	}
-	if got := gpuOccupancySummary(sharedOnlyCtr); got != "容器:openpi-train-v1 · 1卡" {
+	if got := gpuOccupancySummary(sharedOnlyCtr); got != "root (openpi-train-v1) · 1卡" {
 		t.Fatalf("gpuOccupancySummary(sharedOnlyCtr) = %q", got)
+	}
+	if got := gpuProcessDisplayUser(sharedOnlyCtr.GPUProcesses[0]); got != "root" {
+		t.Fatalf("gpuProcessDisplayUser(sharedOnlyCtr) = %q, want root", got)
+	}
+	uidCollisionCtr := Node{
+		GPUKnown:     true,
+		GPUAvailable: 7,
+		GPUTotal:     8,
+		GPUProcesses: []GPUProcess{{PID: 11, Cards: []int{0}, OSUser: "alice", Container: "anon-vllm"}},
+	}
+	if got := gpuOccupancySummary(uidCollisionCtr); got != "未知 (anon-vllm) · 1卡" {
+		t.Fatalf("gpuOccupancySummary(uidCollisionCtr) = %q", got)
+	}
+	if got := gpuProcessDisplayUser(uidCollisionCtr.GPUProcesses[0]); got != "未知" {
+		t.Fatalf("gpuProcessDisplayUser(uidCollisionCtr) = %q, want 未知", got)
 	}
 	dockerDenied := Node{
 		GPUKnown:     true,

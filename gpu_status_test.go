@@ -1062,6 +1062,38 @@ __GPU_DOCKER__
 			t.Fatalf("docker-denied osUser fallback got %q, want alice", got)
 		}
 	})
+
+	t.Run("hy-smi percent VRAM line does not overwrite MiB", func(t *testing.T) {
+		out := strings.Join([]string{
+			"__HY_CSV__",
+			"device,vram Total Memory (MiB),vram Total Used Memory (MiB)",
+			"card0,147440,146370",
+			"__GPU_HY_PROCS__",
+			"PID: 1897397",
+			"\tHCU Index: ['0']",
+			"\tVRAM USED(MiB): 145",
+			"\tVRAM USED(%): 0",
+			"PID: 1898531",
+			"\tHCU Index: ['0']",
+			"\tVRAM USED(MiB): 146238",
+			"\tVRAM USED(%): 99",
+			"__GPU_PS__",
+			"1897397\troot\tc82bc76a7fa5a09ff8408b5aa\t/usr/bin/python3 /usr/local/bin/sglang serve",
+			"1898531\troot\tc82bc76a7fa5a09ff8408b5aa\tsglang::scheduler_ATTN_CP0_TP0_EP0",
+			"__GPU_DOCKER__",
+			"c82bc76a7fa5a09ff8408b5aa\t/hqd-w4a8-dp8ep8\t\t/opt/hyhal;\t",
+		}, "\n")
+		st, err := parseGPUProbeOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		if len(st.Processes) != 2 {
+			t.Fatalf("expected 2 processes, got %+v", st.Processes)
+		}
+		if st.Processes[0].UsedMiB != 145 || st.Processes[1].UsedMiB != 146238 {
+			t.Fatalf("percent line overwrote MiB: %+v", st.Processes)
+		}
+	})
 }
 
 func TestPollGPUAndPollNodeGPUCancelPreservesExistingStatus(t *testing.T) {

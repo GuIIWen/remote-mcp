@@ -491,7 +491,7 @@ func (a *application) exit(confirm bool) {
 	if a.closing.Load() {
 		return
 	}
-	if confirm && a.state() != "stopped" && walk.MsgBox(a.window, "退出 Remote MCP", "关闭应用并停止 Go 服务？",
+	if confirm && a.state() != "stopped" && walk.MsgBox(a.window, "退出 Remote MCP", "退出服务并关闭应用？",
 		walk.MsgBoxYesNo|walk.MsgBoxIconQuestion) != walk.DlgCmdYes {
 		return
 	}

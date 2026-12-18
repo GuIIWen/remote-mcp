@@ -387,7 +387,7 @@ func (w *gpuUsageWindow) build() error {
 						LastColumnStretched: true,
 						Columns: []TableViewColumn{
 							{Title: "卡号", Width: 68},
-							{Title: "显存占用", Width: 145},
+							{Title: "显存占用", Width: 168},
 							{Title: "占用用户", Width: 135, StyleCell: w.styleDetailUser},
 							{Title: "容器", Width: 195},
 							{Title: "进程 / PID", Width: 260},
@@ -1118,10 +1118,7 @@ func gpuProcessDisplayUser(p GPUProcess) string {
 	if p.User != "" {
 		return p.User
 	}
-	if p.Container != "" {
-		return "容器:" + p.Container
-	}
-	if p.OSUser != "" {
+	if p.OSUser == "root" || (p.Container == "" && p.ContainerID == "" && p.OSUser != "") {
 		return p.OSUser
 	}
 	return "未知"
@@ -1139,11 +1136,11 @@ func gpuProcessDisplayContainer(p GPUProcess) string {
 
 func gpuProcessSummaryLabel(p GPUProcess) string {
 	user := gpuProcessDisplayUser(p)
-	if p.User != "" && p.Container != "" {
-		return fmt.Sprintf("%s (%s)", p.User, p.Container)
+	if p.Container != "" {
+		return fmt.Sprintf("%s (%s)", user, p.Container)
 	}
-	if p.User != "" && p.ContainerID != "" {
-		return fmt.Sprintf("%s (容器 %s)", p.User, p.ContainerID)
+	if p.ContainerID != "" {
+		return fmt.Sprintf("%s (容器 %s)", user, p.ContainerID)
 	}
 	return user
 }

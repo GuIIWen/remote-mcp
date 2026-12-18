@@ -766,8 +766,11 @@ func parseHygonPIDs(body, rocmPIDGPUs string) []GPUProcess {
 			continue
 		}
 		if m := hyPIDVRAMRe.FindStringSubmatch(rawLine); m != nil {
-			if val, err := strconv.ParseFloat(m[2], 64); err == nil && val >= 0 {
-				current.UsedMiB = roundMiB(scaleToMiB(val, m[1]))
+			// Skip percentage lines such as "VRAM USED(%): 99" so they do not overwrite MiB usage.
+			if unit := strings.TrimSpace(m[1]); !strings.Contains(unit, "%") {
+				if val, err := strconv.ParseFloat(m[2], 64); err == nil && val >= 0 {
+					current.UsedMiB = roundMiB(scaleToMiB(val, unit))
+				}
 			}
 		}
 	}

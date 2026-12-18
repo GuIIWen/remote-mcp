@@ -12,6 +12,25 @@ type PromptFunc func(context.Context, string, bool) (string, error)
 // ErrPromptCanceled represents a dismissed or interrupted authentication prompt.
 var ErrPromptCanceled = errors.New("authentication prompt canceled")
 
+type GPUCard struct {
+	Index    int
+	UsedMiB  int
+	TotalMiB int
+	UsedPct  int
+	Free     bool
+}
+
+type GPUProcess struct {
+	PID         int
+	Cards       []int
+	UsedMiB     int
+	User        string
+	OSUser      string
+	Container   string
+	ContainerID string
+	Command     string
+}
+
 type Node struct {
 	Alias        string
 	Route        string
@@ -29,6 +48,8 @@ type Node struct {
 	GPUUpdatedAt time.Time
 	GPUError     string
 	GPUFromHost  string
+	GPUCards     []GPUCard
+	GPUProcesses []GPUProcess
 }
 
 type Bastion struct {
@@ -142,6 +163,7 @@ type Backend interface {
 	CurrentGPUPollInterval() int
 	SetGPUPollInterval(int) (string, error)
 	RefreshGPU(context.Context) (string, error)
+	RefreshNodeGPU(context.Context, string) (string, error)
 	SetupSSHKeys(ctx context.Context, req SSHKeySetupRequest, confirm HostKeyConfirmFunc, progress func(SSHKeyTargetResult)) (SSHKeySetupSummary, error)
 	InstallClient(target string) (string, error)
 	TestNode(context.Context, string) (string, error)

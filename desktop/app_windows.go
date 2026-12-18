@@ -75,6 +75,7 @@ type application struct {
 	reconnect          *walk.PushButton
 	deleteNode         *walk.PushButton
 	refreshGPUButton   *walk.PushButton
+	gpuUsageButton     *walk.PushButton
 	gpuIntervalButton  *walk.PushButton
 	startAction        *walk.Action
 	stopAction         *walk.Action
@@ -85,6 +86,7 @@ type application struct {
 	copyURL            *walk.Action
 	changePortAction   *walk.Action
 	refreshGPUAction   *walk.Action
+	gpuUsageAction     *walk.Action
 	gpuIntervalAction  *walk.Action
 	installClaude      *walk.Action
 	installCodex       *walk.Action
@@ -106,6 +108,7 @@ type application struct {
 	promptGate        chan struct{}
 	pendingAuth       *authentication
 	credentials       *walk.Dialog
+	gpuUsage          *gpuUsageWindow
 	logCh             chan string
 	logLines          []string
 	nodeRows          rows
@@ -206,6 +209,7 @@ func (a *application) create() error {
 				Action{AssignTo: &a.changePortAction, Text: "修改监听端口…", OnTriggered: a.changePort},
 				Separator{},
 				Action{AssignTo: &a.refreshGPUAction, Text: "立即刷新卡状态", OnTriggered: a.refreshGPU},
+				Action{AssignTo: &a.gpuUsageAction, Text: "卡占用监控…", OnTriggered: func() { a.openGPUUsage("") }},
 				Action{AssignTo: &a.gpuIntervalAction, Text: "卡状态刷新间隔…", OnTriggered: a.changeGPUInterval},
 				Separator{},
 				Action{Text: "批量配置免密 / 导入节点…", OnTriggered: a.openSSHKeySetup},
@@ -268,11 +272,18 @@ func (a *application) create() error {
 						Label{Text: "节点与跳板机状态"},
 						HSpacer{},
 						PushButton{AssignTo: &a.refreshGPUButton, Text: "刷新卡状态", OnClicked: a.refreshGPU},
+						PushButton{AssignTo: &a.gpuUsageButton, Text: "卡占用…", ToolTipText: "打开卡占用监控窗口查看占用用户与各卡明细", OnClicked: func() {
+							a.openGPUUsage(a.selectedNode())
+						}},
 						PushButton{AssignTo: &a.gpuIntervalButton, Text: "每 5 分钟", ToolTipText: "点击自定义卡状态自动刷新间隔", OnClicked: a.changeGPUInterval},
 					}},
 					TableView{AssignTo: &a.nodeTable, Model: &a.nodeRows, MinSize: Size{Height: 125}, LastColumnStretched: true, Columns: []TableViewColumn{
 						{Title: "节点 / 跳板机", Width: 120}, {Title: "路由", Width: 64}, {Title: "连接状态", Width: 96, StyleCell: a.styleConnection}, {Title: "卡状态", Width: 86, StyleCell: a.styleGPU}, {Title: "AI 权限", Width: 68},
-					}, OnCurrentIndexChanged: a.updateActions},
+					}, OnCurrentIndexChanged: a.updateActions, OnItemActivated: func() {
+						if alias := a.selectedNode(); alias != "" {
+							a.openGPUUsage(alias)
+						}
+					}},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 						PushButton{AssignTo: &a.testAll, Text: "测试全部", OnClicked: func() { a.operate("测试全部", a.backend.TestAll) }},
 						PushButton{AssignTo: &a.testNode, Text: "测试选中", OnClicked: func() { a.operateNode(false) }},
@@ -423,6 +434,9 @@ func (a *application) exit(confirm bool) {
 	}
 	a.closing.Store(true)
 	a.cancel()
+	if a.gpuUsage != nil {
+		a.gpuUsage.close()
+	}
 	if a.credentials != nil {
 		a.credentials.Cancel()
 	}
@@ -471,6 +485,9 @@ func (a *application) relaunchApp() {
 	}
 	wasRunning := a.state() == "running" || a.state() == "starting"
 	a.closing.Store(true)
+	if a.gpuUsage != nil {
+		a.gpuUsage.close()
+	}
 	if a.credentials != nil {
 		a.credentials.Cancel()
 	}
@@ -589,6 +606,9 @@ func (a *application) render(next Status) {
 		if next.URL == "" {
 			_ = a.health.SetText("")
 		}
+	}
+	if a.gpuUsage != nil {
+		a.gpuUsage.render(next)
 	}
 	a.updateActions()
 }
@@ -875,6 +895,7 @@ func (a *application) updateActions() {
 		{a.reconnectAll, running && !a.nodeBusy}, {a.check, running && !a.checking},
 		{a.copyURL, running}, {a.changePortAction, a.uiTransition == ""},
 		{a.refreshGPUAction, running && len(a.data.Nodes) > 0 && !a.gpuRefreshing},
+		{a.gpuUsageAction, running && len(a.data.Nodes) > 0},
 		{a.gpuIntervalAction, a.uiTransition == ""},
 		{a.installClaude, a.uiTransition == ""}, {a.installCodex, a.uiTransition == ""},
 		{a.installAntigravity, a.uiTransition == ""}, {a.installAll, a.uiTransition == ""},
@@ -898,6 +919,12 @@ func (a *application) updateActions() {
 	}
 	if a.refreshGPUButton != nil {
 		a.refreshGPUButton.SetEnabled(running && len(a.data.Nodes) > 0 && !a.gpuRefreshing)
+	}
+	if a.gpuUsageButton != nil {
+		a.gpuUsageButton.SetEnabled(running && len(a.data.Nodes) > 0)
+	}
+	if a.gpuUsage != nil {
+		a.gpuUsage.updateButtons()
 	}
 	if a.gpuIntervalButton != nil {
 		a.gpuIntervalButton.SetEnabled(a.uiTransition == "")
@@ -1025,6 +1052,9 @@ func (a *application) updateNodeDetail() {
 				line := fmt.Sprintf("\r\n%s %d/%d 可用 · 更新 %s", gpuDetailPrefix(n.GPUVendor), n.GPUAvailable, n.GPUTotal, n.GPUUpdatedAt.Format("15:04:05"))
 				if n.GPUFromHost != "" {
 					line += "（复用 " + n.GPUFromHost + "）"
+				}
+				if occ := gpuOccupancySummary(n); occ != "" && occ != "空闲" && occ != "无卡" && occ != "—" {
+					line += "\r\n占用: " + occ
 				}
 				detail += line
 			} else if n.GPUKnown && n.GPUTotal == 0 && !n.GPUUpdatedAt.IsZero() {
@@ -1410,6 +1440,9 @@ func (a *application) refreshGPU() {
 		a.dispatch(func() {
 			a.gpuRefreshing = false
 			a.refresh()
+			if a.gpuUsage != nil {
+				a.gpuUsage.finishAllRefresh(message, err)
+			}
 			if err != nil {
 				message = err.Error()
 			}

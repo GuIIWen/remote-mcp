@@ -190,3 +190,144 @@ func TestGPUDisplayAndIntervalHelpers(t *testing.T) {
 		t.Fatal("expected >24h interval to be rejected")
 	}
 }
+
+func TestGPUOccupancyWindowHelpers(t *testing.T) {
+	busyNode := Node{
+		Alias:        "nmz7",
+		Connection:   "via-bastion",
+		Access:       "full",
+		GPUKnown:     true,
+		GPUVendor:    "hygon",
+		GPUAvailable: 0,
+		GPUTotal:     8,
+		GPUCards: []GPUCard{
+			{Index: 0, UsedMiB: 97786, TotalMiB: 98288, UsedPct: -1, Free: false},
+			{Index: 1, UsedMiB: 97876, TotalMiB: 98288, UsedPct: -1, Free: false},
+		},
+		GPUProcesses: []GPUProcess{
+			{PID: 693787, Cards: []int{0}, UsedMiB: 97783, User: "yongshk", OSUser: "root", Container: "yongshk_i3b", ContainerID: "4b8a5c8564ba", Command: "/usr/bin/python -u /public/home/yongshk/paired32_entry.py --tag a1"},
+			{PID: 693788, Cards: []int{1}, UsedMiB: 97873, User: "yongshk", OSUser: "root", Container: "yongshk_i3b", ContainerID: "4b8a5c8564ba", Command: "/usr/bin/python -u /public/home/yongshk/paired32_entry.py --tag a1"},
+		},
+	}
+	freeNode := Node{
+		Alias:        "bw64",
+		Connection:   "via-bastion",
+		Access:       "full",
+		GPUKnown:     true,
+		GPUVendor:    "hygon",
+		GPUAvailable: 8,
+		GPUTotal:     8,
+		GPUCards: []GPUCard{
+			{Index: 0, UsedMiB: 2, TotalMiB: 65520, UsedPct: -1, Free: true},
+		},
+	}
+	inheritedCtr := Node{
+		Alias:        "nmz7-ctr",
+		Connection:   "via-bastion",
+		Access:       "full",
+		GPUKnown:     true,
+		GPUVendor:    "hygon",
+		GPUAvailable: 0,
+		GPUTotal:     8,
+		GPUFromHost:  "nmz7",
+	}
+	cpuNode := Node{
+		Alias:      "wx_02",
+		Connection: "connected",
+		Access:     "full",
+		GPUKnown:   true,
+		GPUTotal:   0,
+	}
+
+	all := []Node{busyNode, freeNode, inheritedCtr, cpuNode}
+	summaryAll := gpuSummaryNodes(all, false)
+	if len(summaryAll) != 2 || summaryAll[0].Alias != "nmz7" || summaryAll[1].Alias != "bw64" {
+		t.Fatalf("unexpected gpuSummaryNodes(all): %+v", summaryAll)
+	}
+	summaryBusy := gpuSummaryNodes(all, true)
+	if len(summaryBusy) != 1 || summaryBusy[0].Alias != "nmz7" {
+		t.Fatalf("unexpected gpuSummaryNodes(onlyOccupied): %+v", summaryBusy)
+	}
+	if got := resolveGPUFocusAlias(all, "nmz7-ctr"); got != "nmz7" {
+		t.Fatalf("resolveGPUFocusAlias(nmz7-ctr) = %q, want nmz7", got)
+	}
+	if got := formatGPUOverview(summaryAll); !strings.Contains(got, "共 2 个有卡节点") || !strings.Contains(got, "可用 8/16 卡") || !strings.Contains(got, "1 节点在用") {
+		t.Fatalf("unexpected formatGPUOverview: %q", got)
+	}
+
+	if got := gpuOccupancySummary(busyNode); got != "yongshk (yongshk_i3b) · 2卡" {
+		t.Fatalf("gpuOccupancySummary(busyNode) = %q", got)
+	}
+	if got := gpuOccupancySummary(freeNode); got != "空闲" {
+		t.Fatalf("gpuOccupancySummary(freeNode) = %q", got)
+	}
+	unidentified := Node{GPUKnown: true, GPUAvailable: 6, GPUTotal: 8}
+	if got := gpuOccupancySummary(unidentified); got != "占用 2 卡（未识别进程）" {
+		t.Fatalf("gpuOccupancySummary(unidentified) = %q", got)
+	}
+	multiUser := Node{
+		GPUKnown:     true,
+		GPUAvailable: 1,
+		GPUTotal:     4,
+		GPUProcesses: []GPUProcess{
+			{PID: 1, Cards: []int{0}, User: "lvzhen", OSUser: "lvzhen"},
+			{PID: 2, Cards: []int{1}, User: "alice", OSUser: "root", Container: "alice-dev"},
+			{PID: 3, Cards: []int{2}, User: "alice", OSUser: "root", Container: "alice-dev"},
+		},
+	}
+	if got := gpuOccupancySummary(multiUser); got != "alice (alice-dev) · 2卡，lvzhen · 1卡" {
+		t.Fatalf("gpuOccupancySummary(multiUser) = %q", got)
+	}
+	sharedOnlyCtr := Node{
+		GPUKnown:     true,
+		GPUAvailable: 7,
+		GPUTotal:     8,
+		GPUProcesses: []GPUProcess{{PID: 9, Cards: []int{0}, OSUser: "root", Container: "openpi-train-v1"}},
+	}
+	if got := gpuOccupancySummary(sharedOnlyCtr); got != "容器:openpi-train-v1 · 1卡" {
+		t.Fatalf("gpuOccupancySummary(sharedOnlyCtr) = %q", got)
+	}
+	dockerDenied := Node{
+		GPUKnown:     true,
+		GPUAvailable: 7,
+		GPUTotal:     8,
+		GPUProcesses: []GPUProcess{{PID: 10, Cards: []int{0}, User: "root", OSUser: "root", ContainerID: "227b78a0839b"}},
+	}
+	if got := gpuOccupancySummary(dockerDenied); got != "root (容器 227b78a0839b) · 1卡" {
+		t.Fatalf("gpuOccupancySummary(dockerDenied) = %q", got)
+	}
+
+	mixed := Node{
+		GPUKnown:     true,
+		GPUAvailable: 1,
+		GPUTotal:     3,
+		GPUCards: []GPUCard{
+			{Index: 0, UsedMiB: 59839, TotalMiB: 65520, UsedPct: -1, Free: false},
+			{Index: 1, UsedMiB: 20480, TotalMiB: 65520, UsedPct: -1, Free: false},
+			{Index: 2, UsedMiB: 4, TotalMiB: 65520, UsedPct: -1, Free: true},
+		},
+		GPUProcesses: []GPUProcess{
+			{PID: 2325171, Cards: []int{0}, UsedMiB: 59839, User: "songjiajun", OSUser: "root", Container: "glm53-tune-eval", ContainerID: "86801e606d29", Command: "sglang::scheduler_TP0"},
+		},
+	}
+	allRows := gpuDetailRows(mixed, false)
+	if len(allRows) != 3 {
+		t.Fatalf("expected 3 detail rows, got %d: %+v", len(allRows), allRows)
+	}
+	if allRows[0].CardLabel != "卡 0" || allRows[0].UserText != "songjiajun" || allRows[0].Container != "glm53-tune-eval" || allRows[0].Process != "sglang::scheduler_TP0 (PID 2325171)" {
+		t.Fatalf("unexpected occupied detail row: %+v", allRows[0])
+	}
+	if allRows[1].CardLabel != "卡 1" || allRows[1].UserText != "未识别" || allRows[1].Kind != "unknown" {
+		t.Fatalf("unexpected unidentified busy card row: %+v", allRows[1])
+	}
+	if allRows[2].CardLabel != "卡 2" || allRows[2].UserText != "空闲" || allRows[2].Kind != "free" {
+		t.Fatalf("unexpected free card row: %+v", allRows[2])
+	}
+	busyOnlyRows := gpuDetailRows(mixed, true)
+	if len(busyOnlyRows) != 2 {
+		t.Fatalf("expected 2 busy-only detail rows, got %d", len(busyOnlyRows))
+	}
+	if got := shortProcessCommand("/usr/bin/python -u /public/home/yongshk/paired32_entry.py --tag a1", 693787); got != "python paired32_entry.py (PID 693787)" {
+		t.Fatalf("shortProcessCommand = %q", got)
+	}
+}

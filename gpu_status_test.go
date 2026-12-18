@@ -555,3 +555,244 @@ func TestPollGPUDiscardsStaleResultAfterHotReload(t *testing.T) {
 		t.Fatalf("hot-reloaded container received stale inherited GPU status: %+v", g)
 	}
 }
+
+func TestParseGPUProbeOutputOccupancy(t *testing.T) {
+	t.Run("hygon real docker mounts and skip launcher pid", func(t *testing.T) {
+		out := `__HY_CSV__
+device,vram Total Memory (MiB),vram Total Used Memory (MiB)
+card0,98288,97786
+card1,98288,97876
+card2,98288,4
+__GPU_HY_PROCS__
+PIDs for KFD processes:
+
+PID: 693326
+	HCU Index: 
+	VRAM USED(MiB): 0
+
+PID: 693787
+	HCU Index: ['0'] 
+	VRAM USED(MiB): 97783
+
+PID: 693788
+	HCU Index: ['1'] 
+	VRAM USED(MiB): 97873
+__GPU_PS__
+693326	root	4b8a5c8564bae4284580d5ec009dadd9fcddd764bea1a58dfe2705077b051ab3	python -m torch.distributed.run
+693787	root	4b8a5c8564bae4284580d5ec009dadd9fcddd764bea1a58dfe2705077b051ab3	/usr/bin/python -u /public/home/yongshk/2026/paired32_entry.py
+693788	root	4b8a5c8564bae4284580d5ec009dadd9fcddd764bea1a58dfe2705077b051ab3	/usr/bin/python -u /public/home/yongshk/2026/paired32_entry.py
+__GPU_DOCKER__
+4b8a5c8564bae4284580d5ec009dadd9fcddd764bea1a58dfe2705077b051ab3	/yongshk_i3b	root	/opt/hyhal;/public/home/yongshk/2026;	/public/home/yongshk/2026=yongshk;
+`
+		st, err := parseGPUProbeOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		if st.Available != 1 || st.Total != 3 || st.Vendor != gpuVendorHygon {
+			t.Fatalf("unexpected summary: %+v", st)
+		}
+		if len(st.Cards) != 3 || st.Cards[0].Free || !st.Cards[2].Free {
+			t.Fatalf("unexpected cards: %+v", st.Cards)
+		}
+		if len(st.Processes) != 2 {
+			t.Fatalf("expected 2 active processes (launcher skipped), got %d: %+v", len(st.Processes), st.Processes)
+		}
+		p0 := st.Processes[0]
+		if p0.PID != 693787 || !slices.Equal(p0.Cards, []int{0}) || p0.User != "yongshk" || p0.OSUser != "root" || p0.Container != "yongshk_i3b" || p0.ContainerID != "4b8a5c8564ba" {
+			t.Fatalf("unexpected process[0]: %+v", p0)
+		}
+	})
+
+	t.Run("hygon chmod 700 mount path skips shared model dir", func(t *testing.T) {
+		out := `__HY_CSV__
+device,vram Total Memory (MiB),vram Total Used Memory (MiB)
+card0,65520,59839
+__GPU_HY_PROCS__
+PID: 2325171
+	HCU Index: ['0']
+	VRAM USED(MiB): 59839
+__GPU_PS__
+2325171	root	86801e606d29786f7784841809777272074e48483206ce8032ce41243af8fff3	sglang::scheduler_TP0
+__GPU_DOCKER__
+86801e606d29786f7784841809777272074e48483206ce8032ce41243af8fff3	/glm53-tune-eval		/opt/hyhal;/public/opendas/DL_DATA/llm-models/GLM-5.3;/parastor/share/songjiajun/glm53;	/public/opendas/DL_DATA/llm-models/GLM-5.3=modeladmin;
+`
+		st, err := parseGPUProbeOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		if len(st.Processes) != 1 {
+			t.Fatalf("expected 1 process, got %+v", st.Processes)
+		}
+		if st.Processes[0].User != "songjiajun" || st.Processes[0].Container != "glm53-tune-eval" {
+			t.Fatalf("expected songjiajun/glm53-tune-eval, got %+v", st.Processes[0])
+		}
+	})
+
+	t.Run("hygon docker denied and shared-only container fallbacks", func(t *testing.T) {
+		out := `__HY_CSV__
+device,vram Total Memory (MiB),vram Total Used Memory (MiB)
+card0,98288,50000
+card1,98288,50000
+card2,98288,50000
+__GPU_HY_PROCS__
+PID: 1001
+	HCU Index: ['0']
+	VRAM USED(MiB): 50000
+PID: 1002
+	HCU Index: ['1']
+	VRAM USED(MiB): 50000
+PID: 1003
+	HCU Index: ['2']
+	VRAM USED(MiB): 50000
+__GPU_PS__
+1001	root	aaaaaaaaaaaa111111111111	python /public/home/alice/run.py
+1002	root	bbbbbbbbbbbb222222222222	sglang::scheduler_TP0
+1003	root	cccccccccccc333333333333	python train.py
+__GPU_DOCKER__
+cccccccccccc333333333333	/openpi-train-v1		/opt/hyhal;/public/opendas/DL_DATA/zhijia;	
+`
+		st, err := parseGPUProbeOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		if len(st.Processes) != 3 {
+			t.Fatalf("expected 3 processes, got %+v", st.Processes)
+		}
+		if st.Processes[0].User != "alice" || st.Processes[0].Container != "" || st.Processes[0].ContainerID != "aaaaaaaaaaaa" {
+			t.Fatalf("unexpected docker-denied path-inferred process: %+v", st.Processes[0])
+		}
+		if st.Processes[1].User != "root" || st.Processes[1].Container != "" || st.Processes[1].ContainerID != "bbbbbbbbbbbb" {
+			t.Fatalf("unexpected docker-denied root fallback process: %+v", st.Processes[1])
+		}
+		if st.Processes[2].User != "" || st.Processes[2].OSUser != "root" || st.Processes[2].Container != "openpi-train-v1" {
+			t.Fatalf("unexpected shared-only container process: %+v", st.Processes[2])
+		}
+	})
+
+	t.Run("nvidia 4-column csv bare-metal and mount-owner container", func(t *testing.T) {
+		out := `__NV__
+0, GPU-aaa, 20000, 46068
+1, GPU-bbb, 4, 46068
+2, GPU-ccc, 30000, 46068
+__GPU_NV_PROCS__
+501, GPU-aaa, /usr/bin/python3, 19800
+502, GPU-ccc, vllm, [N/A]
+__GPU_PS__
+501	lvzhen		/usr/bin/python3 train.py
+502	root	dddddddddddd444444444444	vllm serve
+__GPU_DOCKER__
+dddddddddddd444444444444	/vllm-eval		/data/bob_work;	/data/bob_work=bob;
+`
+		st, err := parseGPUProbeOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		if st.Available != 1 || st.Total != 3 || st.Vendor != gpuVendorNV || len(st.Cards) != 3 {
+			t.Fatalf("unexpected nvidia summary: %+v", st)
+		}
+		if len(st.Processes) != 2 {
+			t.Fatalf("expected 2 nvidia processes, got %+v", st.Processes)
+		}
+		if st.Processes[0].PID != 501 || !slices.Equal(st.Processes[0].Cards, []int{0}) || st.Processes[0].User != "lvzhen" || st.Processes[0].Container != "" || st.Processes[0].UsedMiB != 19800 {
+			t.Fatalf("unexpected nvidia bare-metal process: %+v", st.Processes[0])
+		}
+		if st.Processes[1].PID != 502 || !slices.Equal(st.Processes[1].Cards, []int{2}) || st.Processes[1].User != "bob" || st.Processes[1].Container != "vllm-eval" || st.Processes[1].UsedMiB != -1 {
+			t.Fatalf("unexpected nvidia container process: %+v", st.Processes[1])
+		}
+	})
+
+	t.Run("rocm-smi tabular fallback with showpidgpus", func(t *testing.T) {
+		out := `__HY_CSV__
+device,VRAM Total Memory (B),VRAM Total Used Memory (B)
+card0,34359738368,17179869184
+card1,34359738368,17179869184
+__GPU_HY_PROCS__
+PID     PROCESS NAME    GPU(s)  VRAM USED       SDMA USED       CU OCCUPANCY
+9001    python3         2       17179869184     0               UNKNOWN
+__GPU_ROCM_PIDGPUS__
+PID 9001 is using 2 DRM device(s): 0 1
+__GPU_PS__
+9001	charlie		python3 train.py
+`
+		st, err := parseGPUProbeOutput(out, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		if len(st.Processes) != 1 || !slices.Equal(st.Processes[0].Cards, []int{0, 1}) || st.Processes[0].User != "charlie" || st.Processes[0].UsedMiB != 16384 {
+			t.Fatalf("unexpected rocm-smi fallback process: %+v", st.Processes)
+		}
+	})
+}
+
+func TestPollNodeGPUAndBackendStatusMapping(t *testing.T) {
+	hostSSH := startAdminSSH(t, "", func(cmd string) testExecution {
+		return testExecution{
+			known: true,
+			stdout: `__HY_CSV__
+device,vram Total Memory (MiB),vram Total Used Memory (MiB)
+card0,98288,60000
+card1,98288,4
+__GPU_HY_PROCS__
+PID: 777
+	HCU Index: ['0']
+	VRAM USED(MiB): 59900
+__GPU_PS__
+777	root	1122334455667788	sglang::scheduler_TP0
+__GPU_DOCKER__
+1122334455667788	/alice-sglang		/public/home/alice/work;	/public/home/alice/work=alice;
+`,
+		}
+	})
+	hostAddr, hostPortStr, err := net.SplitHostPort(hostSSH.listener.Addr().String())
+	if err != nil {
+		t.Fatalf("split host addr: %v", err)
+	}
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	raw := `[daemon]
+port = 8765
+gpu_poll_interval = 0
+
+[hosts]
+allowed = ["*"]
+
+[host.dcu01]
+via = "direct"
+address = "` + hostAddr + `"
+port = ` + hostPortStr + `
+user = "fixture"
+auth = "key"
+key = "` + filepath.ToSlash(hostSSH.key) + `"
+known_hosts = "` + filepath.ToSlash(hostSSH.trust) + `"
+default_cwd = "/tmp"
+`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	b := newDesktopBackend(context.Background(), cfgPath, "127.0.0.1:0", 10*time.Second, true, false)
+	if _, err := b.Start(nil, nil); err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = b.Stop() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	msg, err := b.RefreshNodeGPU(ctx, "dcu01")
+	if err != nil {
+		t.Fatalf("RefreshNodeGPU failed: %v", err)
+	}
+	if !strings.Contains(msg, "dcu01 DCU 1/2 可用") {
+		t.Fatalf("unexpected RefreshNodeGPU msg: %q", msg)
+	}
+	st := b.Status()
+	if len(st.Nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(st.Nodes))
+	}
+	n := st.Nodes[0]
+	if len(n.GPUCards) != 2 || len(n.GPUProcesses) != 1 {
+		t.Fatalf("expected 2 cards and 1 process in desktop.Node, got cards=%+v procs=%+v", n.GPUCards, n.GPUProcesses)
+	}
+	if n.GPUProcesses[0].User != "alice" || n.GPUProcesses[0].Container != "alice-sglang" {
+		t.Fatalf("unexpected mapped GPU process: %+v", n.GPUProcesses[0])
+	}
+}

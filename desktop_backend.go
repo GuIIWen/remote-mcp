@@ -244,6 +244,32 @@ func (b *desktopBackend) RefreshGPU(ctx context.Context) (string, error) {
 	return formatGPUPollSummary(summary), nil
 }
 
+func (b *desktopBackend) RefreshNodeGPU(ctx context.Context, alias string) (string, error) {
+	service := b.current()
+	if service == nil {
+		return "", errors.New("请先启动 MCP 服务")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(service.ctx, cancel)
+	defer stop()
+	st, target, err := service.tools.pool.PollNodeGPU(ctx, alias)
+	if err != nil {
+		return "", err
+	}
+	if st.Total == 0 {
+		return fmt.Sprintf("%s 无加速卡", target), nil
+	}
+	label := "卡"
+	switch st.Vendor {
+	case gpuVendorHygon:
+		label = "DCU"
+	case gpuVendorNV:
+		label = "NV"
+	}
+	return fmt.Sprintf("%s %s %d/%d 可用", target, label, st.Available, st.Total), nil
+}
+
 func (b *desktopBackend) InstallClient(target string) (string, error) {
 	url := ""
 	if service := b.current(); service != nil && service.url != "" {
@@ -311,11 +337,26 @@ func (b *desktopBackend) Status() desktop.Status {
 				Name: row.Alias, Connected: row.State == "connected", ConnectedAt: row.ConnectedAt, Detail: row.Detail,
 			})
 		} else {
+			cards := make([]desktop.GPUCard, len(row.GPU.Cards))
+			for i, c := range row.GPU.Cards {
+				cards[i] = desktop.GPUCard{
+					Index: c.Index, UsedMiB: c.UsedMiB, TotalMiB: c.TotalMiB, UsedPct: c.UsedPct, Free: c.Free,
+				}
+			}
+			procs := make([]desktop.GPUProcess, len(row.GPU.Processes))
+			for i, pr := range row.GPU.Processes {
+				procs[i] = desktop.GPUProcess{
+					PID: pr.PID, Cards: slices.Clone(pr.Cards), UsedMiB: pr.UsedMiB,
+					User: pr.User, OSUser: pr.OSUser, Container: pr.Container,
+					ContainerID: pr.ContainerID, Command: pr.Command,
+				}
+			}
 			status.Nodes = append(status.Nodes, desktop.Node{
 				Alias: row.Alias, Route: row.Via, Bastion: row.Bastion, Connection: row.State,
 				Access: row.Access, Detail: row.Detail, ConnectedAt: row.ConnectedAt, ProbeAt: row.Probe.at, ProbeTook: row.Probe.elapsed,
 				GPUKnown: row.GPU.Known, GPUVendor: row.GPU.Vendor, GPUAvailable: row.GPU.Available, GPUTotal: row.GPU.Total,
 				GPUUpdatedAt: row.GPU.UpdatedAt, GPUError: row.GPU.Error, GPUFromHost: row.GPU.FromHost,
+				GPUCards: cards, GPUProcesses: procs,
 			})
 		}
 	}

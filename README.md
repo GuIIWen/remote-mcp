@@ -1,5 +1,7 @@
 # Remote MCP Go
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Windows 上的 Remote MCP 服务，通过现有 TOML 配置访问已授权的 Linux 节点。支持 SSH 直连、跳板隧道和 `hop` 路由。
 
 ## 启动
@@ -65,3 +67,7 @@ go run ./cmd/setup-ssh-keys nodes.yaml --only lab1
 ```
 
 迁移行为、测试证据和待验收项见[迁移方案](design/go-parity.md)。
+
+## 许可协议
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX: `LicenseRef-MITNC-1.0`）。

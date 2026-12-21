@@ -7,9 +7,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unsafe"
 
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
+	"github.com/lxn/win"
 )
 
 type skillMode int
@@ -86,12 +88,82 @@ func formatSupportingFiles(files []string) string {
 	return "附属文件：" + strings.Join(preview, ", ") + suffix
 }
 
+const (
+	skillDialogDefaultWidth  = 960
+	skillDialogDefaultHeight = 640
+	skillNameMinColWidth     = 150
+	skillOriginColWidth      = 56
+	skillTableColPadding     = 24
+)
+
+func skillNameColumnWidth(tableWidth96DPI int) int {
+	w := tableWidth96DPI - skillOriginColWidth - skillTableColPadding
+	if w < skillNameMinColWidth {
+		return skillNameMinColWidth
+	}
+	return w
+}
+
+func centeredDialogRect(owner walk.Rectangle, size walk.Size, work walk.Rectangle, centerOnOwner bool) walk.Rectangle {
+	target := walk.Rectangle{Width: size.Width, Height: size.Height}
+	if centerOnOwner && owner.Width > 0 && owner.Height > 0 {
+		target.X = owner.X + (owner.Width-target.Width)/2
+		target.Y = owner.Y + (owner.Height-target.Height)/2
+	} else {
+		target.X = work.X + (work.Width-target.Width)/2
+		target.Y = work.Y + (work.Height-target.Height)/2
+	}
+	return clampRectToWorkArea(target, work)
+}
+
+func (e *skillEditor) positionInitialBounds() {
+	if e.dialog == nil || e.dialog.IsDisposed() {
+		return
+	}
+	desired := e.dialog.SizeFrom96DPI(walk.Size{Width: skillDialogDefaultWidth, Height: skillDialogDefaultHeight})
+	refHWND := e.dialog.Handle()
+	var ownerBounds walk.Rectangle
+	centerOnOwner := false
+	if e.app != nil && e.app.window != nil && e.app.window.Visible() && !win.IsIconic(e.app.window.Handle()) {
+		ownerBounds = e.app.window.BoundsPixels()
+		refHWND = e.app.window.Handle()
+		centerOnOwner = true
+	}
+	var mi win.MONITORINFO
+	mi.CbSize = uint32(unsafe.Sizeof(mi))
+	if hMon := win.MonitorFromWindow(refHWND, win.MONITOR_DEFAULTTONEAREST); hMon != 0 && win.GetMonitorInfo(hMon, &mi) {
+		work := walk.Rectangle{
+			X:      int(mi.RcWork.Left),
+			Y:      int(mi.RcWork.Top),
+			Width:  int(mi.RcWork.Right - mi.RcWork.Left),
+			Height: int(mi.RcWork.Bottom - mi.RcWork.Top),
+		}
+		target := centeredDialogRect(ownerBounds, desired, work, centerOnOwner)
+		_ = e.dialog.SetBoundsPixels(target)
+		return
+	}
+	cur := e.dialog.BoundsPixels()
+	_ = e.dialog.SetBoundsPixels(walk.Rectangle{X: cur.X, Y: cur.Y, Width: desired.Width, Height: desired.Height})
+}
+
+func (e *skillEditor) resizeColumns() {
+	if e.table == nil || e.table.IsDisposed() || e.table.Columns().Len() < 2 {
+		return
+	}
+	width96 := e.table.IntTo96DPI(e.table.ClientBoundsPixels().Width)
+	if width96 <= 0 {
+		return
+	}
+	_ = e.table.Columns().At(0).SetWidth(skillNameColumnWidth(width96))
+}
+
 func (a *application) openSkills(mode skillMode) {
 	editor := &skillEditor{app: a, loading: true}
 	if err := editor.build(); err != nil {
 		a.report("打开 Skills 管理", err)
 		return
 	}
+	enableMinMaxButtons(editor.dialog)
 	editor.loading = false
 	editor.dialog.Closing().Attach(func(cancel *bool, _ walk.CloseReason) { *cancel = !editor.discard() })
 	editor.reload("")
@@ -101,20 +173,28 @@ func (a *application) openSkills(mode skillMode) {
 	case skillImport:
 		editor.importSkill()
 	}
-	editor.dialog.Run()
+	// Dialog.Show() ignores Size when Layout != nil; size and clamp explicitly before running modal loop.
+	editor.dialog.Show()
+	editor.positionInitialBounds()
+	editor.dialog.FormBase.Run()
 }
 
 func (e *skillEditor) build() error {
+	var owner walk.Form
+	if e.app != nil && e.app.window != nil {
+		owner = e.app.window
+	}
 	return (Dialog{
-		AssignTo: &e.dialog, Title: "Skills 管理（MCP 服务端）", Size: Size{Width: 960, Height: 640},
+		AssignTo: &e.dialog, Title: "Skills 管理（MCP 服务端）", Size: Size{Width: skillDialogDefaultWidth, Height: skillDialogDefaultHeight},
 		MinSize: Size{Width: 760, Height: 480}, Layout: VBox{},
 		Children: []Widget{
 			HSplitter{Children: []Widget{
-				Composite{Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 235}, MaxSize: Size{Width: 290}, Children: []Widget{
-					Label{Text: "已发布的 Skills", Font: Font{PointSize: 9, Bold: true}},
+				Composite{Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 235}, StretchFactor: 2, Children: []Widget{
+					Label{Text: "已发布的 Skills", Font: Font{PointSize: 9, Bold: true}, EllipsisMode: EllipsisEnd},
 					TableView{
 						AssignTo: &e.table, Model: &e.model,
-						Columns:               []TableViewColumn{{Title: "名称", Width: 170}, {Title: "来源", Width: 56}},
+						Columns:               []TableViewColumn{{Title: "名称", Width: 170}, {Title: "来源", Width: skillOriginColWidth}},
+						OnSizeChanged:         e.resizeColumns,
 						OnCurrentIndexChanged: e.selectRow,
 					},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
@@ -124,33 +204,33 @@ func (e *skillEditor) build() error {
 					}},
 					PushButton{Text: "打开本地 Skills 目录", OnClicked: e.app.openSkillsRoot},
 				}},
-				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
+				Composite{Layout: VBox{MarginsZero: true}, StretchFactor: 5, Children: []Widget{
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						Label{AssignTo: &e.titleLbl, Font: Font{PointSize: 10, Bold: true}},
+						Label{AssignTo: &e.titleLbl, Font: Font{PointSize: 10, Bold: true}, EllipsisMode: EllipsisEnd},
 						HSpacer{},
 						PushButton{AssignTo: &e.open, Text: "打开所在目录", OnClicked: e.openSelection},
 						PushButton{AssignTo: &e.copyURI, Text: "复制 URI", OnClicked: func() { e.app.copy(e.current.ID) }},
 					}},
-					Label{AssignTo: &e.metaLbl, TextColor: hintGray},
+					Label{AssignTo: &e.metaLbl, TextColor: hintGray, EllipsisMode: EllipsisEnd},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 						Label{Text: "名称 (name)", MinSize: Size{Width: 88}, MaxSize: Size{Width: 88}},
 						LineEdit{AssignTo: &e.name, MinSize: Size{Width: 210}, OnTextChanged: e.markDirty},
-						Label{Text: "小写字母、数字和连字符，如 deploy-gpu", TextColor: hintGray},
+						Label{Text: "小写字母、数字和连字符，如 deploy-gpu", TextColor: hintGray, EllipsisMode: EllipsisEnd},
 					}},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 						Label{Text: "描述", MinSize: Size{Width: 88}, MaxSize: Size{Width: 88}},
 						LineEdit{AssignTo: &e.desc, OnTextChanged: e.markDirty},
 					}},
-					Label{Text: "提示：Agent 会根据「描述」决定何时自动拉取该 Skill（支持中英文，≤ 1024 字符）。", TextColor: hintGray},
-					Label{Text: "Skill 指令正文（SKILL.md Markdown 内容）"},
+					Label{Text: "提示：Agent 会根据「描述」决定何时自动拉取该 Skill（支持中英文，≤ 1024 字符）。", TextColor: hintGray, EllipsisMode: EllipsisEnd},
+					Label{Text: "Skill 指令正文（SKILL.md Markdown 内容）", EllipsisMode: EllipsisEnd},
 					TextEdit{
 						AssignTo: &e.body, VScroll: true, HScroll: true,
 						Font: Font{Family: "Consolas", PointSize: 10},
 						OnTextChanged: e.markDirty,
 					},
-					Label{AssignTo: &e.filesLbl, TextColor: hintGray},
+					Label{AssignTo: &e.filesLbl, TextColor: hintGray, EllipsisMode: EllipsisEnd},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						Label{Text: "保存后立即生效，无需重启服务", TextColor: walk.RGB(22, 114, 53)},
+						Label{Text: "保存后立即生效，无需重启服务", TextColor: walk.RGB(22, 114, 53), EllipsisMode: EllipsisEnd},
 						HSpacer{},
 						PushButton{Text: "刷新", OnClicked: e.refreshKeepSelection},
 						PushButton{AssignTo: &e.save, Text: "保存", OnClicked: e.saveSkill},
@@ -159,7 +239,7 @@ func (e *skillEditor) build() error {
 				}},
 			}},
 		},
-	}).Create(e.app.window)
+	}).Create(owner)
 }
 
 func (e *skillEditor) markDirty() {

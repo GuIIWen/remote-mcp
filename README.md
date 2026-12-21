@@ -1,5 +1,7 @@
 # DCU 节点连接池 MCP 工具（remote-linux MCP）
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 
 ## 背景
 为 Claude Code、Codex 等 Agent 提供一个连接池，把 tool call 转发到多个计算节点或客户节点执行，并把远端输出返回给 Agent，用来提高定位、部署的效率，省去每次在远端安装工具、配置环境的时间。
@@ -281,3 +283,7 @@ bastion = "a"      # 绑定走哪台跳板机
 python -m unittest discover            # 全部
 python -m unittest tests.test_pool -v  # 单个文件
 ```
+
+## 许可协议
+
+本项目采用 [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)（SPDX: `LicenseRef-MITNC-1.0`）。

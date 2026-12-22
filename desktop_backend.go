@@ -712,7 +712,8 @@ func (b *desktopBackend) ListSkills() ([]desktop.Skill, error) {
 			Description:     entry.Description,
 			Origin:          string(entry.Origin),
 			Path:            entry.Dir,
-			Editable:        string(entry.Origin) == "local",
+			ReadOnly:        entry.ReadOnly,
+			Editable:        string(entry.Origin) == "local" && !entry.ReadOnly,
 			SupportingFiles: supporting,
 		})
 	}
@@ -754,8 +755,8 @@ func (b *desktopBackend) ImportSkill(source string, replace bool) error {
 func editableSkill(catalog *skillsCatalog, id string) (SkillEntry, error) {
 	for _, entry := range catalog.List() {
 		if entry.URI == id {
-			if string(entry.Origin) != "local" {
-				return SkillEntry{}, errors.New("只能编辑本地 Skill")
+			if entry.ReadOnly || string(entry.Origin) != "local" {
+				return SkillEntry{}, fmt.Errorf("%w: 只能编辑本地可写 Skill", errSkillReadOnly)
 			}
 			return entry, nil
 		}

@@ -24,6 +24,10 @@ type Activity struct {
 
 type toolService struct {
 	pool       *Pool
+	catalog    *skillsCatalog
+	jobs       *jobManager
+	leases     fleetLeaseProvider
+	now        func() time.Time
 	configFile string
 	timeout    time.Duration
 	background context.Context
@@ -96,6 +100,20 @@ func (s *toolService) register(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{Name: "list_hosts", Description: "List configured nodes, routes, access and connection status"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
 		return textResult(s.pool.ListHosts()), nil, nil
 	})
+	mcp.AddTool(srv, &mcp.Tool{Name: "fleet_status", Description: "Read-only fleet GPU/DCU availability, freshness, process attribution and cooperative lease status normalized per physical host"}, func(ctx context.Context, _ *mcp.CallToolRequest, args fleetStatusArgs) (*mcp.CallToolResult, any, error) {
+		label := "fleet"
+		if len(args.Hosts) > 0 {
+			label = strings.Join(args.Hosts, ",")
+		}
+		id := s.beginActivity(label, "fleet_status")
+		value, err := s.fleetStatus(ctx, args)
+		s.finishActivity(id, activityStatus(value, err, false))
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(value), nil, nil
+	})
+	s.registerJobTools(srv)
 	addNodeTool(srv, s, "exec", "Run a shell command on an authorized remote node", true, func(a execArgs) string { return a.Host }, s.exec)
 	addNodeTool(srv, s, "read_file", "Read numbered lines of a remote text file", false, func(a readArgs) string { return a.Host }, s.readFile)
 	addNodeTool(srv, s, "write_file", "Overwrite a remote file atomically", true, func(a writeArgs) string { return a.Host }, s.writeFile)
@@ -231,6 +249,13 @@ func (s *toolService) reload() (string, error) {
 	}
 	for _, alias := range r.NeedPassword {
 		out = append(out, fmt.Sprintf("[host.%s] 凭据等待输入", alias))
+	}
+	if s.catalog != nil {
+		for _, conflict := range s.catalog.Conflicts() {
+			line := formatSkillConflictWarning(conflict)
+			out = append(out, line)
+			s.pool.logf("%s", line)
+		}
 	}
 	value := strings.Join(out, "\n")
 	s.audit("-", "reload_config", strings.Join(out, " | "))

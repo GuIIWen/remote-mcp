@@ -104,3 +104,69 @@ func TestConfigDraftStructuredFormHelpers(t *testing.T) {
 		t.Fatal("expected empty skills dirs to remove key")
 	}
 }
+
+func TestConfigDraftPreservesSkillsCoreSourcesAndJobsRoundTrip(t *testing.T) {
+	raw := `[daemon]
+port = 8765
+
+[hosts]
+allowed = ["bw63"]
+
+[jobs]
+remote_state_dir = "/var/tmp/rmcp-jobs"
+summary_path = "run-summary.md"
+
+[skills]
+enabled = true
+core = ["experiment-manifest", "regression-evidence", "precision-triage", "sglang-pd-deploy"]
+list_mode = "auto"
+
+[[skills.sources]]
+dir = "D:/codes/hygon/SkillHub/skills"
+readonly = true
+domain = "dcu"
+include = ["gemm-tuning", "hcu-aiter-moe-tuning"]
+
+[host.bw63]
+via = "direct"
+address = "10.0.0.63"
+user = "tester"
+`
+	draft, err := parseDraft(raw)
+	if err != nil {
+		t.Fatalf("parseDraft failed: %v", err)
+	}
+	// Simulate editing another section via structured helpers, then round-trip serialize -> parseDraft.
+	draft.setAllowedLines("bw63\nbw64")
+	out, err := draft.serialize()
+	if err != nil {
+		t.Fatalf("serialize failed: %v", err)
+	}
+	reloaded, err := parseDraft(out)
+	if err != nil {
+		t.Fatalf("re-parseDraft failed: %v\nTOML:\n%s", err, out)
+	}
+
+	skillsTbl := reloaded.fields(configEntry{section: "skills"})
+	if gotCore := linesFromStringSlice(skillsTbl["core"]); gotCore != "experiment-manifest\nregression-evidence\nprecision-triage\nsglang-pd-deploy" {
+		t.Fatalf("skills.core lost on round-trip: got %q\nTOML:\n%s", gotCore, out)
+	}
+	if gotMode := configFieldValue(skillsTbl["list_mode"]); gotMode != "auto" {
+		t.Fatalf("skills.list_mode lost on round-trip: got %q", gotMode)
+	}
+	sources, ok := skillsTbl["sources"].([]any)
+	if !ok || len(sources) != 1 {
+		t.Fatalf("[[skills.sources]] lost on round-trip: %#v\nTOML:\n%s", skillsTbl["sources"], out)
+	}
+	src0, ok := sources[0].(map[string]any)
+	if !ok || src0["dir"] != "D:/codes/hygon/SkillHub/skills" || src0["readonly"] != true || src0["domain"] != "dcu" {
+		t.Fatalf("[[skills.sources]][0] corrupted: %#v", src0)
+	}
+	if inc := linesFromStringSlice(src0["include"]); inc != "gemm-tuning\nhcu-aiter-moe-tuning" {
+		t.Fatalf("[[skills.sources]][0].include lost: %q", inc)
+	}
+	jobsTbl, ok := reloaded["jobs"].(map[string]any)
+	if !ok || jobsTbl["remote_state_dir"] != "/var/tmp/rmcp-jobs" || jobsTbl["summary_path"] != "run-summary.md" {
+		t.Fatalf("[jobs] section lost on round-trip: %#v", reloaded["jobs"])
+	}
+}

@@ -165,6 +165,19 @@ func copyConfig(cfg *config) *config {
 	copied.Bastions = maps.Clone(cfg.Bastions)
 	copied.Hosts.Allowed = slices.Clone(cfg.Hosts.Allowed)
 	copied.Skills.Dirs = slices.Clone(cfg.Skills.Dirs)
+	copied.Skills.Core = slices.Clone(cfg.Skills.Core)
+	if len(cfg.Skills.Sources) > 0 {
+		copied.Skills.Sources = make([]SkillSourceConfig, len(cfg.Skills.Sources))
+		for i, src := range cfg.Skills.Sources {
+			srcCopy := src
+			if src.ReadOnly != nil {
+				v := *src.ReadOnly
+				srcCopy.ReadOnly = &v
+			}
+			srcCopy.Include = slices.Clone(src.Include)
+			copied.Skills.Sources[i] = srcCopy
+		}
+	}
 	copied.patterns = compileAllowed(copied.Hosts.Allowed)
 	return &copied
 }

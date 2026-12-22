@@ -85,6 +85,7 @@ type Skill struct {
 	Description     string
 	Origin          string
 	Path            string
+	ReadOnly        bool
 	Editable        bool
 	SupportingFiles []string
 }

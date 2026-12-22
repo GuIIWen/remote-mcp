@@ -1393,6 +1393,39 @@ func (p *Pool) clearGPUStatus(alias string, snapRev, snapEpoch uint64, childRevs
 	}
 }
 
+// markGPUUnavailable transitions a previously observed host (and its inherited children)
+// to Known=false with Error=reason while preserving its last UpdatedAt so fleet_status
+// reports state="error" with observed_at/age_seconds instead of erasing history into never_polled.
+// Hosts with zero prior observation history remain absent (never_polled).
+func (p *Pool) markGPUUnavailable(alias string, snapRev, snapEpoch uint64, childRevs map[string]uint64, reason string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.epoch != snapEpoch {
+		return
+	}
+	updateOne := func(key string, rev uint64, fromHost string) {
+		if p.revisions[key] != rev {
+			return
+		}
+		prev, existed := p.gpuStatus[key]
+		if !existed || (prev.UpdatedAt.IsZero() && prev.Error == "") {
+			return
+		}
+		p.gpuStatus[key] = GPUStatus{
+			Known:          false,
+			ProbeStartedAt: prev.ProbeStartedAt,
+			UpdatedAt:      prev.UpdatedAt,
+			Error:          reason,
+			FromHost:       fromHost,
+			probeSeq:       prev.probeSeq,
+		}
+	}
+	updateOne(alias, snapRev, "")
+	for child, childRev := range childRevs {
+		updateOne(child, childRev, alias)
+	}
+}
+
 // PollGPU probes all eligible allowed nodes for VRAM-based card availability.
 // It never triggers interactive TOTP/password prompts: offline bastions and
 // password-less password nodes are skipped, while direct key nodes auto-connect.
@@ -1445,12 +1478,12 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 		if n.Via != "direct" {
 			bName, err := cfg.routeBastion(n)
 			if err != nil || !p.bastionLive(bName) {
-				p.clearGPUStatus(alias, snapRevs[alias], snapEpoch, childRevsFor(alias))
+				p.markGPUUnavailable(alias, snapRevs[alias], snapEpoch, childRevsFor(alias), fmt.Sprintf("跳板机 %s 未连接", bName))
 				summary.Skipped++
 				continue
 			}
 			if n.Via == "bastion" && n.Auth == "password" && n.Password == "" && !p.hasCachedPassword(nodeAuthKey(alias)) {
-				p.clearGPUStatus(alias, snapRevs[alias], snapEpoch, childRevsFor(alias))
+				p.markGPUUnavailable(alias, snapRevs[alias], snapEpoch, childRevsFor(alias), fmt.Sprintf("节点 %s 尚未输入密码", alias))
 				summary.Skipped++
 				continue
 			}
@@ -1459,7 +1492,7 @@ func (p *Pool) PollGPU(ctx context.Context) (GPUPollSummary, error) {
 			}
 		} else {
 			if n.Auth == "password" && n.Password == "" && !p.hasCachedPassword(nodeAuthKey(alias)) {
-				p.clearGPUStatus(alias, snapRevs[alias], snapEpoch, childRevsFor(alias))
+				p.markGPUUnavailable(alias, snapRevs[alias], snapEpoch, childRevsFor(alias), fmt.Sprintf("节点 %s 尚未输入密码", alias))
 				summary.Skipped++
 				continue
 			}
@@ -1576,16 +1609,19 @@ func (p *Pool) PollNodeGPU(ctx context.Context, alias string) (GPUStatus, string
 	if n.Via != "direct" {
 		bName, err := cfg.routeBastion(n)
 		if err != nil || !p.bastionLive(bName) {
-			p.clearGPUStatus(target, snapRevs[target], snapEpoch, childRevs)
-			return GPUStatus{}, target, fmt.Errorf("跳板机 %s 未连接，无法刷新 %s", bName, target)
+			reason := fmt.Sprintf("跳板机 %s 未连接，无法刷新 %s", bName, target)
+			p.markGPUUnavailable(target, snapRevs[target], snapEpoch, childRevs, reason)
+			return GPUStatus{}, target, errors.New(reason)
 		}
 		if n.Via == "bastion" && n.Auth == "password" && n.Password == "" && !p.hasCachedPassword(nodeAuthKey(target)) {
-			p.clearGPUStatus(target, snapRevs[target], snapEpoch, childRevs)
-			return GPUStatus{}, target, fmt.Errorf("节点 %s 尚未输入密码，无法刷新", target)
+			reason := fmt.Sprintf("节点 %s 尚未输入密码，无法刷新", target)
+			p.markGPUUnavailable(target, snapRevs[target], snapEpoch, childRevs, reason)
+			return GPUStatus{}, target, errors.New(reason)
 		}
 	} else if n.Auth == "password" && n.Password == "" && !p.hasCachedPassword(nodeAuthKey(target)) {
-		p.clearGPUStatus(target, snapRevs[target], snapEpoch, childRevs)
-		return GPUStatus{}, target, fmt.Errorf("节点 %s 尚未输入密码，无法刷新", target)
+		reason := fmt.Sprintf("节点 %s 尚未输入密码，无法刷新", target)
+		p.markGPUUnavailable(target, snapRevs[target], snapEpoch, childRevs, reason)
+		return GPUStatus{}, target, errors.New(reason)
 	}
 
 	started := time.Now()

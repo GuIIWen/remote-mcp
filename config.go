@@ -31,7 +31,13 @@ type config struct {
 	Nodes    map[string]node          `toml:"host"`
 	Bastions map[string]bastionConfig `toml:"-"`
 	Skills   SkillsConfig             `toml:"skills"`
+	Jobs     JobsConfig               `toml:"jobs"`
 	patterns []*regexp.Regexp
+}
+
+type JobsConfig struct {
+	RemoteStateDir string `toml:"remote_state_dir"`
+	SummaryPath    string `toml:"summary_path"`
 }
 
 type daemonConfig struct {
@@ -173,6 +179,23 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 	cfg.Daemon.AuditLog, pathErr = credentialPath(dir, cfg.Daemon.AuditLog)
 	if pathErr != nil {
 		return nil, fmt.Errorf("invalid daemon.audit_log path: %w", pathErr)
+	}
+	if strings.ContainsAny(cfg.Jobs.RemoteStateDir, "\r\n\x00") {
+		return nil, errors.New("invalid jobs.remote_state_dir: must not contain control characters")
+	}
+	cfg.Jobs.SummaryPath, pathErr = credentialPath(dir, cfg.Jobs.SummaryPath)
+	if pathErr != nil {
+		return nil, fmt.Errorf("invalid jobs.summary_path: %w", pathErr)
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Skills.ListMode)) {
+	case "", "auto", "core", "all":
+	default:
+		return nil, fmt.Errorf("invalid skills.list_mode %q (must be auto, core, or all)", cfg.Skills.ListMode)
+	}
+	for i, src := range cfg.Skills.Sources {
+		if strings.TrimSpace(src.Dir) == "" || strings.ContainsRune(src.Dir, '\x00') {
+			return nil, fmt.Errorf("invalid skills.sources[%d].dir: must be a non-empty directory path", i)
+		}
 	}
 	for alias, target := range cfg.Nodes {
 		if !aliasPattern.MatchString(alias) || strings.HasPrefix(alias, "-") {

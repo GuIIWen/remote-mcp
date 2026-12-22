@@ -53,24 +53,36 @@ type skillEditor struct {
 	loading, dirty bool
 }
 
-func skillOriginLabel(origin string) string {
+func skillOriginLabel(origin string, readOnly bool) string {
 	switch origin {
 	case "local":
+		if readOnly {
+			return "本地只读"
+		}
 		return "本地新增"
 	case "bundled":
 		return "内置只读"
 	default:
+		if readOnly {
+			return "外部只读"
+		}
 		return "外部目录"
 	}
 }
 
-func skillOriginBadge(origin string) string {
+func skillOriginBadge(origin string, readOnly bool) string {
 	switch origin {
 	case "local":
+		if readOnly {
+			return "只读"
+		}
 		return "本地"
 	case "bundled":
 		return "内置"
 	default:
+		if readOnly {
+			return "外只读"
+		}
 		return "外部"
 	}
 }
@@ -225,7 +237,7 @@ func (e *skillEditor) build() error {
 					Label{Text: "Skill 指令正文（SKILL.md Markdown 内容）", EllipsisMode: EllipsisEnd},
 					TextEdit{
 						AssignTo: &e.body, VScroll: true, HScroll: true,
-						Font: Font{Family: "Consolas", PointSize: 10},
+						Font:          Font{Family: "Consolas", PointSize: 10},
 						OnTextChanged: e.markDirty,
 					},
 					Label{AssignTo: &e.filesLbl, TextColor: hintGray, EllipsisMode: EllipsisEnd},
@@ -276,7 +288,7 @@ func (e *skillEditor) reload(want string) {
 	list := make([][]string, 0, len(entries))
 	pick := -1
 	for i, item := range entries {
-		list = append(list, []string{item.Name, skillOriginBadge(item.Origin)})
+		list = append(list, []string{item.Name, skillOriginBadge(item.Origin, item.ReadOnly)})
 		if want != "" && (item.ID == want || item.Name == want) {
 			pick = i
 		}
@@ -335,7 +347,7 @@ func (e *skillEditor) showRow(index int) {
 	totalFiles := 1 + len(e.current.SupportingFiles)
 	_ = e.titleLbl.SetText("Skill：" + e.current.Name)
 	_ = e.metaLbl.SetText(fmt.Sprintf("来源：%s   |   URI：%s   |   共 %d 个文件",
-		skillOriginLabel(e.current.Origin), e.current.ID, totalFiles))
+		skillOriginLabel(e.current.Origin, e.current.ReadOnly), e.current.ID, totalFiles))
 	_ = e.name.SetText(e.current.Name)
 	_ = e.filesLbl.SetText(formatSupportingFiles(e.current.SupportingFiles))
 	e.open.SetEnabled(e.current.Path != "")

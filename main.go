@@ -149,6 +149,13 @@ func startService(parent context.Context, configFile, listen string, timeout tim
 		}()
 	}
 	catalog := skillsFor(cfg.ConfigPath, func() SkillsConfig { return pool.Snapshot().Skills })
+	catalog.logf = logf
+	tools.catalog = catalog
+	for _, conflict := range catalog.Conflicts() {
+		if logf != nil {
+			logf(formatSkillConflictWarning(conflict))
+		}
+	}
 	svc := &runningService{tools: tools, catalog: catalog, url: "http://" + listener.Addr().String() + "/mcp", ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	server := &http.Server{
 		Handler:           serviceHandler(tools, catalog, listener.Addr().String()),
@@ -192,6 +199,9 @@ func serviceHandler(svc *toolService, catalog *skillsCatalog, authority string) 
 	var options *mcp.ServerOptions
 	if catalog != nil {
 		options = &mcp.ServerOptions{Capabilities: skillsCapabilities()}
+		if svc != nil {
+			svc.catalog = catalog
+		}
 	}
 	srv := mcp.NewServer(&mcp.Implementation{Name: "remote-linux", Version: "0.3.0"}, options)
 	svc.register(srv)

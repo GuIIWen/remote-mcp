@@ -168,3 +168,24 @@ func TestSkillEditorBuildAllowsResizeAndFreeSplitter(t *testing.T) {
 		t.Fatalf("initial dialog size = %dx%d, want %dx%d", bounds.Width, bounds.Height, wantDefault.Width, wantDefault.Height)
 	}
 }
+
+func TestSkillOriginReadOnlyLabels(t *testing.T) {
+	if got := skillOriginLabel("external", true); got != "外部只读" {
+		t.Fatalf("external readonly label = %q, want 外部只读", got)
+	}
+	if got := skillOriginLabel("external", false); got != "外部目录" {
+		t.Fatalf("external writable label = %q, want 外部目录", got)
+	}
+	if got := skillOriginLabel("local", true); got != "本地只读" {
+		t.Fatalf("local readonly label = %q, want 本地只读", got)
+	}
+	if got := skillOriginLabel("local", false); got != "本地新增" {
+		t.Fatalf("local writable label = %q, want 本地新增", got)
+	}
+	if got := skillOriginLabel("bundled", true); got != "内置只读" {
+		t.Fatalf("bundled label = %q, want 内置只读", got)
+	}
+	if got := skillOriginBadge("external", true); got != "外只读" {
+		t.Fatalf("external readonly badge = %q, want 外只读", got)
+	}
+}

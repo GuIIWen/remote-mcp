@@ -58,6 +58,18 @@ func (c *skillsCatalog) Register(srv *mcp.Server, serverName ...string) {
 	if len(serverName) > 0 && serverName[0] != "" {
 		name = serverName[0]
 	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "find_skills",
+		Description: "Search the full Agent Skills catalog (including on-demand skills not listed in handshake instructions) by keywords and optional domain; returns at most 5 matches with URIs for read_resource",
+	}, func(_ context.Context, _ *mcp.CallToolRequest, args findSkillsArgs) (*mcp.CallToolResult, any, error) {
+		resp := c.FindSkills(args.Query, args.Domain)
+		raw, err := json.MarshalIndent(resp, "", "  ")
+		if err != nil {
+			return nil, nil, err
+		}
+		return textResult(string(raw)), nil, nil
+	})
+
 	srv.AddResourceTemplate(&mcp.ResourceTemplate{
 		URITemplate: "skill://{+path}", Name: "skill-file",
 		Description: "Read a file belonging to a skill published by this server.",
@@ -111,7 +123,12 @@ func (c *skillsCatalog) Register(srv *mcp.Server, serverName ...string) {
 				for _, resource := range result.Resources {
 					seen[resource.URI] = true
 				}
-				for _, entry := range c.List() {
+				entries, _, settings := c.ListWithConflicts()
+				coreOnly := settings.tieredCoreOnly()
+				for _, entry := range entries {
+					if coreOnly && entry.Tier != "core" {
+						continue
+					}
 					for _, file := range entry.Resources {
 						if seen[file.URI] {
 							continue
@@ -135,7 +152,12 @@ func (c *skillsCatalog) Register(srv *mcp.Server, serverName ...string) {
 				for _, prompt := range result.Prompts {
 					seen[prompt.Name] = true
 				}
-				for _, entry := range c.List() {
+				entries, _, settings := c.ListWithConflicts()
+				coreOnly := settings.tieredCoreOnly()
+				for _, entry := range entries {
+					if coreOnly && entry.Tier != "core" {
+						continue
+					}
 					if seen[entry.Name] {
 						continue
 					}

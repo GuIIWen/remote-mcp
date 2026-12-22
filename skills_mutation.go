@@ -11,7 +11,33 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var errSkillExists = errors.New("a local skill with this name already exists")
+var (
+	errSkillExists   = errors.New("a local skill with this name already exists")
+	errSkillReadOnly = errors.New("skill is read-only and cannot be modified or deleted")
+)
+
+func (c *skillsCatalog) assertWritableLocked(name, target string) error {
+	settings := c.current()
+	if c.localDir != "" && isPathWithinReadOnlySource(settings, c.localDir) {
+		return fmt.Errorf("%w: local skills directory %q overlaps a readonly skill source", errSkillReadOnly, c.localDir)
+	}
+	effectiveTarget := target
+	if effectiveTarget == "" && c.localDir != "" && name != "" {
+		if absLocal, err := filepath.Abs(c.localDir); err == nil {
+			effectiveTarget = filepath.Join(absLocal, name)
+		}
+	}
+	if effectiveTarget != "" && overlapsReadOnlySource(settings, effectiveTarget) {
+		return fmt.Errorf("%w: target path %q overlaps a readonly skill source", errSkillReadOnly, effectiveTarget)
+	}
+	entries, _ := c.scanWithConflicts(settings)
+	for _, entry := range entries {
+		if entry.Name == name && entry.ReadOnly {
+			return fmt.Errorf("%w: %q is owned by readonly %s source (%s)", errSkillReadOnly, name, entry.Origin, skillConflictDirLabel(entry))
+		}
+	}
+	return nil
+}
 
 // SaveMarkdown publishes an editor buffer verbatim after checking its metadata
 // and complete resource manifest, including the existing supporting files.
@@ -22,8 +48,14 @@ func (c *skillsCatalog) SaveMarkdown(name string, markdown []byte, overwrite boo
 	if len(markdown) > skillMaxBytes {
 		return SkillEntry{}, fmt.Errorf("skill resources exceed the %d-byte limit", skillMaxBytes)
 	}
+	if err := c.assertWritableLocked(name, ""); err != nil {
+		return SkillEntry{}, err
+	}
 	target, exists, err := c.localTarget(name)
 	if err != nil {
+		return SkillEntry{}, err
+	}
+	if err := c.assertWritableLocked(name, target); err != nil {
 		return SkillEntry{}, err
 	}
 	if !exists {
@@ -51,8 +83,14 @@ func (c *skillsCatalog) Create(name, description, body string) (SkillEntry, erro
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	name = strings.TrimSpace(name)
+	if err := c.assertWritableLocked(name, ""); err != nil {
+		return SkillEntry{}, err
+	}
 	target, exists, err := c.localTarget(name)
 	if err != nil {
+		return SkillEntry{}, err
+	}
+	if err := c.assertWritableLocked(name, target); err != nil {
 		return SkillEntry{}, err
 	}
 	if exists {
@@ -69,8 +107,14 @@ func (c *skillsCatalog) Update(name, description, body string) (SkillEntry, erro
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	name = strings.TrimSpace(name)
+	if err := c.assertWritableLocked(name, ""); err != nil {
+		return SkillEntry{}, err
+	}
 	target, exists, err := c.localTarget(name)
 	if err != nil {
+		return SkillEntry{}, err
+	}
+	if err := c.assertWritableLocked(name, target); err != nil {
 		return SkillEntry{}, err
 	}
 	if !exists {
@@ -125,8 +169,14 @@ func (c *skillsCatalog) Import(source string, overwrite bool) (SkillEntry, error
 	if err != nil {
 		return SkillEntry{}, err
 	}
+	if err := c.assertWritableLocked(name, ""); err != nil {
+		return SkillEntry{}, err
+	}
 	target, exists, err := c.localTarget(name)
 	if err != nil {
+		return SkillEntry{}, err
+	}
+	if err := c.assertWritableLocked(name, target); err != nil {
 		return SkillEntry{}, err
 	}
 	if sameSkillPath(src, target) {
@@ -183,8 +233,14 @@ func (c *skillsCatalog) Delete(name string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	name = strings.TrimSpace(name)
+	if err := c.assertWritableLocked(name, ""); err != nil {
+		return err
+	}
 	target, exists, err := c.localTarget(name)
 	if err != nil {
+		return err
+	}
+	if err := c.assertWritableLocked(name, target); err != nil {
 		return err
 	}
 	if !exists {

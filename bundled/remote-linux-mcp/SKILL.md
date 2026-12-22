@@ -71,7 +71,8 @@ go run -mod=readonly . -config config.toml -listen 127.0.0.1:8765
 | `auth` / `key` / `cert` / `password` / `known_hosts` | 仅 `direct` / `bastion` 使用；配置 `known_hosts` 后严格校验主机密钥 |
 | `node` / `container` / `container_user` | 仅 `hop` 使用：`node` 为跳板机 SSH 目标（省略取别名）；设 `container` 后以 `docker exec -i [-u <container_user>]` 在容器内执行 |
 | `default_cwd` | 远端默认工作目录，相对路径以此为基准 |
-| `[skills]` | `enabled`、`include_bundled`、`dirs`、`ttl_ms`、`cache_scope`、`page_size` |
+| `[skills]` | `enabled`、`include_bundled`、`dirs`、`core`（首屏核心技能列表）、`list_mode`（`auto`/`core`/`all`）、`[[skills.sources]]`（`dir`、`readonly` 默认 `true`、`include` 白名单、`domain` 领域标签）、`ttl_ms`、`cache_scope`、`page_size` |
+| `[jobs]` | `remote_state_dir`（远端任务状态目录覆盖，默认 `${XDG_STATE_HOME:-$HOME/.local/state}/remote-mcp-jobs`）、`summary_path`（本地 `run-summary.md/.json` 路径覆盖） |
 
 ### 四种节点示例
 
@@ -137,13 +138,20 @@ codex mcp add remote-linux --url http://127.0.0.1:8765/mcp
 
 接入后先调用 `list_hosts` 核对跳板机状态、白名单、节点别名与读写权限。
 
-## 4. MCP 工具速查（共 10 个）
+## 4. MCP 工具速查
 
 相对路径均以目标节点的 `default_cwd` 为基准，支持 `~` 与 `~/...`。输出统一按 30,000 字符截断。
 
 | 工具 | 权限要求 | 参数与行为 |
 | --- | --- | --- |
 | `list_hosts` | 无 | 列出跳板机状态、白名单、所有节点路由、认证方式、权限与连接状态 |
+| `fleet_status` | 无（只读） | `hosts?, refresh=false, include_processes=false`；按物理宿主机归一化展示 GPU/DCU 显存、进程归属、租约状态（`managed_job_id`/`lease_state`）与新鲜度（`known`/`stale`/`error`/`never_polled`）；`vram_low_heuristic` 仅供观测，不得直接抢占 |
+| `job_start` | `full`（物理机） | 单机受管 Docker 任务：`host, image, command, gpu_ids, ttl_seconds=3600, owner?, ports?, gpu_mode?, docker_args?, auto_cleanup_on_exit=true, question?, baseline?, stop_condition?, result_path?`；先 `flock` 占卡租约与挂远端 TTL 兜底再启专属容器，自动更新 `run-summary` |
+| `job_status` | 物理机 | `host, job_id`；查询容器实时状态、断连恢复不重跑、退出/超时触发定向释卡三重验收并更新 `run-summary` |
+| `job_tail` | 物理机 | `host, job_id, lines=100`（1–1000）；查看任务容器或落盘日志尾部 |
+| `job_stop` | `full`（物理机） | `host, job_id, reason?`；严格核验 `container_id + StartedAt` 后停服，执行定向释卡三重断言，失败落入 `cleanup_pending` 绝不假标空闲 |
+| `job_list` | 物理机 | `host?, include_finished=false`；列出在跑或全部受管任务与租约 |
+| `find_skills` | 无（只读） | `query, domain?`；按中英文关键词与领域检索全量 Skills 目录（最多返回 5 条摘要与 URI，正文仍走 `read_resource`），并报告同名冲突 |
 | `read_file` | `read_only` / `full` | `host, path, offset=1, limit=2000`；带行号读取，支持任意大 `offset`，`limit` 上限 2,000 行；超过 1 MiB 自动改由远端 `awk` 读取 |
 | `grep` | `read_only` / `full` | `host, pattern, path=".", glob="", context=0`；优先使用 `rg`，无 `rg` 时回退 `grep -rnE` |
 | `glob_files` | `read_only` / `full` | `host, pattern, base="."`；支持 `**`，最多返回 200 条 |

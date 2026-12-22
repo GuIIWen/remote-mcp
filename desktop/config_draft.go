@@ -446,3 +446,21 @@ func viaHintText(via, selectedBastion string, bastionCount int) string {
 	}
 	return text
 }
+
+// syncHostEndpointForVia carries the non-empty endpoint value across the
+// address <-> node boundary when switching between hop and direct/bastion
+// modes, only populating the target field when it is currently blank.
+func syncHostEndpointForVia(via, address, node string) (nextAddress, nextNode string) {
+	addr := strings.TrimSpace(address)
+	hopNode := strings.TrimSpace(node)
+	if via == "hop" {
+		if hopNode == "" && addr != "" {
+			return address, addr
+		}
+		return address, node
+	}
+	if addr == "" && hopNode != "" {
+		return hopNode, node
+	}
+	return address, node
+}

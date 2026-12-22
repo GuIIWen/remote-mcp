@@ -106,6 +106,40 @@ func (m *checkableNodeModel) selectedTargets() []SSHKeyTarget {
 	return out
 }
 
+func (m *checkableNodeModel) existingRoutes() []ExistingNodeRoute {
+	out := make([]ExistingNodeRoute, len(m.items))
+	for i, item := range m.items {
+		out[i] = ExistingNodeRoute{
+			Alias:   item.alias,
+			Via:     item.route,
+			Bastion: item.bastion,
+		}
+	}
+	return out
+}
+
+func (m *checkableNodeModel) applySavedRoute(aliases map[string]bool, via, bastion string) {
+	if len(aliases) == 0 || via == "" {
+		return
+	}
+	changed := false
+	for i := range m.items {
+		if !aliases[m.items[i].alias] {
+			continue
+		}
+		m.items[i].route = via
+		if via == "direct" {
+			m.items[i].bastion = ""
+		} else if bastion != "" {
+			m.items[i].bastion = bastion
+		}
+		changed = true
+	}
+	if changed {
+		m.PublishRowsReset()
+	}
+}
+
 func defaultKeyDisplayPath() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -144,6 +178,9 @@ func (a *application) openSSHKeySetup() {
 					for _, alias := range aliases {
 						fields, _ := hostTable[alias].(map[string]any)
 						via, _ := fields["via"].(string)
+						if via == "" {
+							via = "bastion"
+						}
 						bastion, _ := fields["bastion"].(string)
 						status.Nodes = append(status.Nodes, Node{
 							Alias:   alias,
@@ -204,9 +241,13 @@ func (a *application) openSSHKeySetup() {
 		items: make([]checkableNodeRow, 0, len(status.Nodes)),
 	}
 	for _, n := range status.Nodes {
+		route := strings.TrimSpace(n.Route)
+		if route == "" {
+			route = "bastion"
+		}
 		model.items = append(model.items, checkableNodeRow{
 			alias:   n.Alias,
-			route:   n.Route,
+			route:   route,
 			bastion: n.Bastion,
 			checked: selectedAlias != "" && n.Alias == selectedAlias,
 		})
@@ -270,6 +311,14 @@ func (a *application) openSSHKeySetup() {
 		return sshModeOptions[idx].code
 	}
 
+	currentModeLabel := func() string {
+		idx := 0
+		if modeCombo != nil && modeCombo.CurrentIndex() >= 0 && modeCombo.CurrentIndex() < len(sshModeOptions) {
+			idx = modeCombo.CurrentIndex()
+		}
+		return sshModeOptions[idx].label
+	}
+
 	currentBastion := func() string {
 		if bastionCombo == nil {
 			return ""
@@ -280,6 +329,8 @@ func (a *application) openSSHKeySetup() {
 		}
 		return ""
 	}
+
+	var defaultCountColor walk.Color
 
 	updateTargetCount := func() {
 		if targetCountLabel == nil {
@@ -295,6 +346,15 @@ func (a *application) openSSHKeySetup() {
 		text := fmt.Sprintf("已选已有节点 %d · 导入/手填 %d · 去重合计 %d 个目标", len(checked), len(extra), len(merged))
 		if len(parseErrs) > 0 {
 			text += fmt.Sprintf("（%d 行格式待修正）", len(parseErrs))
+		}
+		mismatches := FindRouteMismatches(merged, model.existingRoutes(), currentMode(), currentBastion())
+		wantColor := defaultCountColor
+		if len(mismatches) > 0 {
+			text += fmt.Sprintf(" · ⚠ %d 个节点路由与当前模式不一致", len(mismatches))
+			wantColor = hintAmber
+		}
+		if targetCountLabel.TextColor() != wantColor {
+			targetCountLabel.SetTextColor(wantColor)
 		}
 		_ = targetCountLabel.SetText(text)
 	}
@@ -419,6 +479,15 @@ func (a *application) openSSHKeySetup() {
 			defaultPort = p
 		}
 
+		saveToConfig := configOnly || saveConfigBox.Checked()
+		if mismatches := FindRouteMismatches(targets, model.existingRoutes(), mode, bastion); len(mismatches) > 0 {
+			warning := FormatRouteMismatchWarning(mismatches, currentModeLabel(), saveToConfig, configOnly)
+			ans := walk.MsgBox(dlg, "路由方式不一致确认", warning, walk.MsgBoxYesNo|walk.MsgBoxIconWarning|walk.MsgBoxDefButton2)
+			if ans != walk.DlgCmdYes {
+				return
+			}
+		}
+
 		authVal := "key"
 		if configOnly && authCombo != nil && authCombo.CurrentIndex() == 1 {
 			authVal = "password"
@@ -437,7 +506,7 @@ func (a *application) openSSHKeySetup() {
 			KeyPath:                 strings.TrimSpace(keyPathEdit.Text()),
 			AutoGenKey:              autoGenBox.Checked(),
 			ConfigOnly:              configOnly,
-			SaveToConfig:            configOnly || saveConfigBox.Checked(),
+			SaveToConfig:            saveToConfig,
 			ConfigAuth:              authVal,
 			ConfigAccess:            accessVal,
 			AddToAllowlist:          allowlistBox.Checked(),
@@ -518,6 +587,16 @@ func (a *application) openSSHKeySetup() {
 				}
 				appendOutput(line)
 				a.log("批量配置免密: " + line)
+				if req.SaveToConfig && summary.ConfigSaved > 0 {
+					saved := make(map[string]bool, summary.ConfigSaved)
+					for _, r := range summary.Results {
+						if r.OK && r.ConfigSaved && r.Alias != "" {
+							saved[r.Alias] = true
+						}
+					}
+					model.applySavedRoute(saved, ModeToVia(req.Mode), req.Bastion)
+					updateTargetCount()
+				}
 				a.refresh()
 			})
 		}()
@@ -610,16 +689,20 @@ func (a *application) openSSHKeySetup() {
 				Children: []Widget{
 					Label{Text: "免密方向 / 连接方式:"},
 					ComboBox{
-						AssignTo:              &modeCombo,
-						Model:                 modeLabels,
-						CurrentIndex:          defaultModeIdx,
-						OnCurrentIndexChanged: updateFieldStates,
+						AssignTo:     &modeCombo,
+						Model:        modeLabels,
+						CurrentIndex: defaultModeIdx,
+						OnCurrentIndexChanged: func() {
+							updateFieldStates()
+							updateTargetCount()
+						},
 					},
 					Label{Text: "跳板机:"},
 					ComboBox{
-						AssignTo:     &bastionCombo,
-						Model:        bastionChoices,
-						CurrentIndex: defaultBastionIdx,
+						AssignTo:              &bastionCombo,
+						Model:                 bastionChoices,
+						CurrentIndex:          defaultBastionIdx,
+						OnCurrentIndexChanged: updateTargetCount,
 					},
 
 					Label{Text: "统一用户名:"},
@@ -744,6 +827,9 @@ func (a *application) openSSHKeySetup() {
 		dlgClosed.Store(true)
 	})
 
+	if targetCountLabel != nil {
+		defaultCountColor = targetCountLabel.TextColor()
+	}
 	updateTargetCount()
 	updateFieldStates()
 	dlg.Run()

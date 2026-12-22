@@ -170,3 +170,30 @@ user = "tester"
 		t.Fatalf("[jobs] section lost on round-trip: %#v", reloaded["jobs"])
 	}
 }
+
+func TestSyncHostEndpointForVia(t *testing.T) {
+	// hop -> direct carries node into blank address while preserving node.
+	addr, node := syncHostEndpointForVia("direct", "", " 42.228.13.157 ")
+	if addr != "42.228.13.157" || node != " 42.228.13.157 " {
+		t.Fatalf("hop->direct = (%q, %q)", addr, node)
+	}
+	// hop -> bastion also carries node into blank address.
+	addr, node = syncHostEndpointForVia("bastion", "   ", "10.0.0.5")
+	if addr != "10.0.0.5" || node != "10.0.0.5" {
+		t.Fatalf("hop->bastion = (%q, %q)", addr, node)
+	}
+	// direct -> hop carries address into blank node while preserving address.
+	addr, node = syncHostEndpointForVia("hop", " 42.228.13.157 ", "")
+	if addr != " 42.228.13.157 " || node != "42.228.13.157" {
+		t.Fatalf("direct->hop = (%q, %q)", addr, node)
+	}
+	// Non-empty target field is never overwritten in either direction.
+	addr, node = syncHostEndpointForVia("direct", "1.2.3.4", "5.6.7.8")
+	if addr != "1.2.3.4" || node != "5.6.7.8" {
+		t.Fatalf("preserve existing address = (%q, %q)", addr, node)
+	}
+	addr, node = syncHostEndpointForVia("hop", "1.2.3.4", "5.6.7.8")
+	if addr != "1.2.3.4" || node != "5.6.7.8" {
+		t.Fatalf("preserve existing node = (%q, %q)", addr, node)
+	}
+}

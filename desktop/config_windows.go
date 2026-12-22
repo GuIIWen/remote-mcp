@@ -341,7 +341,7 @@ func (e *configurationEditor) build() error {
 							}},
 							// 5. Host panel
 							Composite{AssignTo: &e.hostPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
-								e.comboRow("路由方式", "bastion=经跳板机隧道；hop=跳板机代 ssh 免密；direct=本机直连", viaChoices, &e.hostVia, e.updateHostViaLayout),
+								e.comboRow("路由方式", "bastion=经跳板机隧道；hop=跳板机代 ssh 免密；direct=本机直连", viaChoices, &e.hostVia, e.onHostViaChanged),
 								Composite{
 									AssignTo: &e.hostBastionRow,
 									Layout:   HBox{MarginsZero: true},
@@ -782,6 +782,22 @@ func (e *configurationEditor) currentChoice(cb *walk.ComboBox, choices []string,
 		return choices[idx]
 	}
 	return fallback
+}
+
+func (e *configurationEditor) onHostViaChanged() {
+	via := e.currentChoice(e.hostVia, viaChoices, "bastion")
+	if e.hostAddress != nil && e.hostNode != nil {
+		curAddr := e.hostAddress.Text()
+		curNode := e.hostNode.Text()
+		nextAddr, nextNode := syncHostEndpointForVia(via, curAddr, curNode)
+		if nextAddr != curAddr {
+			_ = e.hostAddress.SetText(nextAddr)
+		}
+		if nextNode != curNode {
+			_ = e.hostNode.SetText(nextNode)
+		}
+	}
+	e.updateHostViaLayout()
 }
 
 func (e *configurationEditor) updateHostViaLayout() {

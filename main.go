@@ -167,7 +167,9 @@ func startService(parent context.Context, configFile, listen string, timeout tim
 	}
 	go pool.Maintain(ctx)
 	if !lazy {
-		go pool.MaintainGPU(ctx, warmUpDone)
+		go pool.MaintainGPU(ctx, warmUpDone, func(pollCtx context.Context) {
+			syncDesktopHostLeases(pollCtx, svc, "")
+		})
 	}
 	go func() {
 		defer close(svc.done)

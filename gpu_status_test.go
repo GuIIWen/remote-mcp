@@ -1587,4 +1587,67 @@ fi`)
 			t.Fatalf("expected known CPU-only node, got %+v", st)
 		}
 	})
+
+	t.Run("idle hy-smi rejecting --showpidgpus must not mark process probe incomplete", func(t *testing.T) {
+		binDir := t.TempDir()
+		procDir := t.TempDir()
+		writeFakeExecutable(t, binDir, "hy-smi", `
+case "$*" in
+  *"--showmeminfo vram --csv"*)
+    printf 'device,vram Total Memory (MiB),vram Total Used Memory (MiB)\ncard0,65520,4\ncard1,65520,4\n'
+    ;;
+  *"--showpids"*)
+    printf '\n================================= System Management Interface ==================================\nNo KFD PIDs currently running!\n======================================== End of SMI Log ========================================\n'
+    ;;
+  *"--showpidgpus"*)
+    echo "Error: Invalid arguments: --showpidgpus" >&2
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac`)
+		stdout, stderr, code := runGPUProbeScriptWithFakeEnv(t, bashPath, posixDirs, binDir, procDir)
+		st, err := parseGPUProbeOutput(stdout, code, stderr)
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
+		}
+		if !st.Known || st.Vendor != gpuVendorHygon || st.Available != 2 || st.Total != 2 {
+			t.Fatalf("unexpected idle hygon status: %+v", st)
+		}
+		if st.ProcessProbeIncomplete {
+			t.Fatalf("idle hy-smi must NOT set ProcessProbeIncomplete=true, stdout:\n%s", stdout)
+		}
+		if len(st.Processes) != 0 {
+			t.Fatalf("expected 0 processes on idle hy-smi, got %+v", st.Processes)
+		}
+	})
+
+	t.Run("busy rocm-smi tabular PIDs still requires --showpidgpus and fails closed on error", func(t *testing.T) {
+		binDir := t.TempDir()
+		procDir := t.TempDir()
+		writeFakeExecutable(t, binDir, "rocm-smi", `
+case "$*" in
+  *"--showmeminfo vram --csv"*)
+    printf 'device,vram Total Memory (MiB),vram Total Used Memory (MiB)\ncard0,65520,4\n'
+    ;;
+  *"--showpids"*)
+    printf 'PID   PROCESS NAME   GPU(s)   VRAM USED   SDMA USED   CU OCCUPANCY\n12345 python 1 8589934592 0 10\n'
+    ;;
+  *"--showpidgpus"*)
+    exit 1
+    ;;
+  *)
+    exit 1
+    ;;
+esac`)
+		stdout, stderr, code := runGPUProbeScriptWithFakeEnv(t, bashPath, posixDirs, binDir, procDir)
+		st, err := parseGPUProbeOutput(stdout, code, stderr)
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v\nstdout:\n%s", err, stdout)
+		}
+		if !st.ProcessProbeIncomplete {
+			t.Fatalf("busy rocm-smi tabular output with failing --showpidgpus MUST set ProcessProbeIncomplete=true, stdout:\n%s", stdout)
+		}
+	})
 }

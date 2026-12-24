@@ -132,7 +132,7 @@ _probe_hy_smi() {
     if [ -n "$_spids" ]; then
       echo "__GPU_HY_PROCS__"
       printf '%s\n' "$_spids"
-      if ! printf '%s\n' "$_spids" | grep -qE '^[[:blank:]]*PID:[[:blank:]]*[0-9]+'; then
+      if ! printf '%s\n' "$_spids" | grep -qE '^[[:blank:]]*PID:[[:blank:]]*[0-9]+' && printf '%s\n' "$_spids" | grep -qE '^[[:blank:]]*[0-9]+[[:blank:]]+'; then
         if _sgpus=$("$_smi" --showpidgpus 2>/dev/null); then
           if [ -n "$_sgpus" ]; then
             echo "__GPU_ROCM_PIDGPUS__"
@@ -1667,7 +1667,18 @@ func (p *Pool) PollNodeGPU(ctx context.Context, alias string) (GPUStatus, string
 
 // MaintainGPU runs periodic background GPU status polling. Interval updates
 // via SetGPUPollInterval or config reload take effect immediately.
-func (p *Pool) MaintainGPU(ctx context.Context, afterWarmUp <-chan struct{}) {
+// Optional afterPoll callbacks run after each completed poll (e.g., to keep remote
+// job lease state fresh alongside periodic GPU snapshots).
+func (p *Pool) MaintainGPU(ctx context.Context, afterWarmUp <-chan struct{}, afterPoll ...func(context.Context)) {
+	runPoll := func() {
+		if _, err := p.PollGPU(ctx); err == nil {
+			for _, fn := range afterPoll {
+				if fn != nil {
+					fn(ctx)
+				}
+			}
+		}
+	}
 	if afterWarmUp != nil {
 		select {
 		case <-ctx.Done():
@@ -1676,7 +1687,7 @@ func (p *Pool) MaintainGPU(ctx context.Context, afterWarmUp <-chan struct{}) {
 		}
 	}
 	if p.GPUPollInterval() > 0 {
-		_, _ = p.PollGPU(ctx)
+		runPoll()
 	}
 	wasDisabled := p.GPUPollInterval() <= 0
 	for {
@@ -1692,7 +1703,7 @@ func (p *Pool) MaintainGPU(ctx context.Context, afterWarmUp <-chan struct{}) {
 		}
 		if wasDisabled {
 			wasDisabled = false
-			_, _ = p.PollGPU(ctx)
+			runPoll()
 		}
 		d := time.Duration(intervalSec * float64(time.Second))
 		if d < time.Second {
@@ -1704,7 +1715,7 @@ func (p *Pool) MaintainGPU(ctx context.Context, afterWarmUp <-chan struct{}) {
 			timer.Stop()
 			return
 		case <-timer.C:
-			_, _ = p.PollGPU(ctx)
+			runPoll()
 		case <-p.gpuIntervalWake:
 			timer.Stop()
 		}

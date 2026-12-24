@@ -420,3 +420,71 @@ func TestPoolApplyFailureLeavesRemoteAuthUnchanged(t *testing.T) {
 		t.Fatal("Pool.Apply mutated snapshot Daemon.RemoteAuth despite returning an error")
 	}
 }
+
+func TestForceLocalAuthReconnectBastionPromptsLocallyWhileRemoteAuthEnabled(t *testing.T) {
+	fixture := startAdminSSH(t, "", func(cmd string) testExecution {
+		return testExecution{stdout: "ok\n", known: true}
+	})
+	fixture.server.PublicKeyCallback = nil
+	fixture.server.PasswordCallback = nil
+	fixture.server.KeyboardInteractiveCallback = func(_ ssh.ConnMetadata, challenge ssh.KeyboardInteractiveChallenge) (*ssh.Permissions, error) {
+		pwVals, err := challenge("", "", []string{"Password: "}, []bool{false})
+		if err != nil || len(pwVals) != 1 || pwVals[0] != "static-secret" {
+			return nil, errors.New("bad password")
+		}
+		otpVals, err := challenge("", "", []string{"Verification code: "}, []bool{true})
+		if err != nil || len(otpVals) != 1 || otpVals[0] != "246810" {
+			return nil, errors.New("bad otp")
+		}
+		return nil, nil
+	}
+
+	dir := t.TempDir()
+	host, port := hostPort(t, fixture.listener.Addr().String())
+	cfg := &config{
+		ConfigPath: filepath.Join(dir, "config.toml"),
+		Bastions: map[string]bastionConfig{
+			defaultBastionName: {
+				Host: host, Port: port, User: "fixture", Auth: "password",
+				Password: "static-secret", KnownHosts: fixture.trust,
+			},
+		},
+		Nodes: map[string]node{
+			"gpu01": {Via: "hop", Bastion: defaultBastionName, Access: "full"},
+		},
+	}
+	cfg.Daemon.Port = 8765
+	cfg.Daemon.ConnectTimeout = 10
+	cfg.Daemon.RemoteAuth = true
+	cfg.Hosts.Allowed = []string{"*"}
+
+	var promptCalls atomic.Int32
+	pool := newPool(cfg, func(_ context.Context, _ string, _ bool) (string, error) {
+		promptCalls.Add(1)
+		return "246810", nil
+	})
+	defer pool.Reset()
+
+	// Normal dial with RemoteAuth=true must NOT invoke local prompt and must return ErrMFARequired.
+	if _, _, err := pool.getBastion(context.Background(), defaultBastionName); !errors.Is(err, ErrMFARequired) {
+		t.Fatalf("expected ErrMFARequired in remote_auth mode, got %v", err)
+	}
+	if promptCalls.Load() != 0 {
+		t.Fatalf("expected 0 local prompts during remote_auth dial, got %d", promptCalls.Load())
+	}
+
+	// Explicit local reconnect (triggered by desktop button "本地输入动态码") MUST prompt locally and succeed!
+	msg, err := pool.ReconnectBastion(withForceLocalAuth(context.Background()), defaultBastionName)
+	if err != nil {
+		t.Fatalf("ReconnectBastion(withForceLocalAuth) failed: %v", err)
+	}
+	if !strings.Contains(msg, "connected") {
+		t.Fatalf("unexpected ReconnectBastion message: %q", msg)
+	}
+	if promptCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 local OTP prompt, got %d", promptCalls.Load())
+	}
+	if !pool.RemoteAuth() {
+		t.Fatal("local reconnect must not disable RemoteAuth for MCP clients")
+	}
+}

@@ -16,7 +16,7 @@ const (
 	fleetDefaultStaleAfter = 600 * time.Second
 	fleetRefreshWorkers    = 4
 	fleetLeaseSyncTimeout  = 5 * time.Second
-	fleetVRAMAdvisory      = "vram_low_heuristic (<1024 MiB and <5% VRAM) is observational only; do NOT treat it as authorization to preempt workloads or launch jobs without checking active processes/owners and acquiring a cooperative lease via job_start."
+	fleetVRAMAdvisory      = "vram_low_heuristic (MiB: <1024 MiB and <5% VRAM; percent_only fallback: <5% only) is observational only. Use candidate_gpu_ids only when state=known, process_probe_complete=true, and lease_state=none (after refresh=true); job_start performs final lease and live occupancy verification before launch."
 )
 
 type fleetStatusArgs struct {
@@ -34,19 +34,29 @@ type fleetStatusResponse struct {
 }
 
 type fleetHostStatus struct {
-	PhysicalHost string              `json:"physical_host"`
-	Aliases      []string            `json:"aliases"`
-	Route        string              `json:"route"`
-	Bastion      string              `json:"bastion,omitempty"`
-	State        string              `json:"state"` // "known" | "stale" | "error" | "never_polled"
-	ObservedAt   string              `json:"observed_at,omitempty"`
-	AgeSeconds   *int                `json:"age_seconds,omitempty"`
-	Vendor       string              `json:"vendor,omitempty"`
-	Available    int                 `json:"available"`
-	Total        int                 `json:"total"`
-	Error        string              `json:"error,omitempty"`
-	Cards        []fleetCardStatus   `json:"cards,omitempty"`
-	Processes    *[]fleetProcessInfo `json:"processes,omitempty"`
+	PhysicalHost         string              `json:"physical_host"`
+	Aliases              []string            `json:"aliases"`
+	Route                string              `json:"route"`
+	Bastion              string              `json:"bastion,omitempty"`
+	State                string              `json:"state"` // "known" | "stale" | "error" | "never_polled"
+	ObservedAt           string              `json:"observed_at,omitempty"`
+	AgeSeconds           *int                `json:"age_seconds,omitempty"`
+	LeaseObservedAt      string              `json:"lease_observed_at,omitempty"`
+	Vendor               string              `json:"vendor,omitempty"`
+	Available            int                 `json:"available"`
+	LowVRAMCount         int                 `json:"low_vram_count"`
+	Total                int                 `json:"total"`
+	ProcessProbeComplete bool                `json:"process_probe_complete"`
+	JobStartSupported    bool                `json:"job_start_supported"`
+	CandidateGPUIDs      []int               `json:"candidate_gpu_ids,omitempty"`
+	BlockedGPUIDs        []int               `json:"blocked_gpu_ids,omitempty"`
+	UnknownGPUIDs        []int               `json:"unknown_gpu_ids,omitempty"`
+	AuthRequired         bool                `json:"auth_required,omitempty"`
+	AuthMode             string              `json:"auth_mode,omitempty"`
+	NextAction           string              `json:"next_action,omitempty"`
+	Error                string              `json:"error,omitempty"`
+	Cards                []fleetCardStatus   `json:"cards,omitempty"`
+	Processes            *[]fleetProcessInfo `json:"processes,omitempty"`
 }
 
 type fleetCardStatus struct {
@@ -55,11 +65,13 @@ type fleetCardStatus struct {
 	MemoryUsedMiB    int    `json:"memory_used_mib"`
 	MemoryTotalMiB   int    `json:"memory_total_mib"`
 	MemoryUsedPct    *int   `json:"memory_used_pct,omitempty"`
+	VRAMMeasurement  string `json:"vram_measurement,omitempty"` // "mib" | "percent_only"
 	VRAMLowHeuristic bool   `json:"vram_low_heuristic"`
+	Candidate        bool   `json:"candidate"`
 	ProcessOwner     string `json:"process_owner,omitempty"`
 	Container        string `json:"container,omitempty"`
 	ManagedJobID     string `json:"managed_job_id,omitempty"`
-	LeaseState       string `json:"lease_state"` // "none" | "active" | "cleanup_pending" | "unknown"
+	LeaseState       string `json:"lease_state"` // "none" | "unchecked" | "stale" | "active" | "cleanup_pending" | "unknown"
 }
 
 type fleetProcessInfo struct {
@@ -75,12 +87,217 @@ type fleetProcessInfo struct {
 
 type cardLeaseInfo struct {
 	JobID      string
+	Owner      string
 	LeaseState string // "active" | "cleanup_pending"
 }
 
 type fleetLeaseProvider interface {
 	cardLeasesForHost(physicalKey string) map[int]cardLeaseInfo
 	syncHostLeases(ctx context.Context, hostAlias string) error
+	leaseSyncedAt(physicalKey string) (time.Time, bool)
+	leaseSyncFailed(physicalKey string) (string, bool)
+}
+
+type evaluatedCard struct {
+	GPUIndex         int
+	UsedMiB          int
+	TotalMiB         int
+	UsedPct          int
+	VRAMMeasurement  string
+	VRAMLowHeuristic bool
+	HasProcess       bool
+	ProcessOwner     string
+	Container        string
+	ManagedJobID     string
+	LeaseOwner       string
+	LeaseState       string // "none" | "unchecked" | "stale" | "active" | "cleanup_pending" | "unknown"
+	State            string // "candidate" | "blocked" | "unknown"
+	BlockReason      string // "lease_cleanup_pending" | "lease_active" | "process" | "high_vram" | ""
+	UnknownReason    string // "process_probe_incomplete" | "stale_gpu" | "unmapped_process" | "lease_unknown" | "lease_stale" | "lease_unchecked" | ""
+}
+
+type evaluatedHostGPU struct {
+	FreshnessState       string // "known" | "stale" | "error" | "never_polled"
+	ObservedAt           string
+	AgeSeconds           *int
+	Error                string
+	ProcessProbeComplete bool
+	HasUnmappedProcess   bool
+	LeaseObservedAt      string
+	LeaseStateSummary    string // "none" | "unchecked" | "stale" | "active" | "cleanup_pending" | "unknown"
+	Cards                []evaluatedCard
+	CandidateGPUIDs      []int
+	BlockedGPUIDs        []int
+	UnknownGPUIDs        []int
+}
+
+// evaluateHostGPU is the single source of truth shared by MCP fleet_status and the desktop UI
+// for classifying every GPU card into candidate, blocked, or unknown.
+func evaluateHostGPU(
+	st GPUStatus,
+	now time.Time,
+	staleAfter time.Duration,
+	leaseMap map[int]cardLeaseInfo,
+	leaseSyncedAt time.Time,
+	hasLeaseSync bool,
+	leaseSyncFailed bool,
+) evaluatedHostGPU {
+	freshnessState, observedAt, ageSec, errText := classifyGPUFreshness(st, now, staleAfter)
+	processProbeComplete := st.Known && !st.ProcessProbeIncomplete
+
+	baseLeaseState := "unchecked"
+	leaseObservedAt := ""
+	switch {
+	case leaseSyncFailed:
+		baseLeaseState = "unknown"
+	case hasLeaseSync && !leaseSyncedAt.IsZero():
+		leaseObservedAt = leaseSyncedAt.UTC().Format(time.RFC3339)
+		if now.Sub(leaseSyncedAt) > staleAfter {
+			baseLeaseState = "stale"
+		} else {
+			baseLeaseState = "none"
+		}
+	}
+
+	cardHasProc := map[int]bool{}
+	cardOwners := map[int][]string{}
+	cardContainers := map[int][]string{}
+	hasUnmappedProc := false
+	for _, proc := range st.Processes {
+		if len(proc.Cards) == 0 {
+			hasUnmappedProc = true
+			continue
+		}
+		owner := strings.TrimSpace(proc.User)
+		if owner == "" {
+			owner = strings.TrimSpace(proc.OSUser)
+		}
+		ctr := strings.TrimSpace(proc.Container)
+		if ctr == "" {
+			ctr = strings.TrimSpace(proc.ContainerID)
+		}
+		for _, cardIdx := range proc.Cards {
+			cardHasProc[cardIdx] = true
+			cardOwners[cardIdx] = appendUniqueSorted(cardOwners[cardIdx], owner)
+			cardContainers[cardIdx] = appendUniqueSorted(cardContainers[cardIdx], ctr)
+		}
+	}
+
+	out := evaluatedHostGPU{
+		FreshnessState:       freshnessState,
+		ObservedAt:           observedAt,
+		AgeSeconds:           ageSec,
+		Error:                errText,
+		ProcessProbeComplete: processProbeComplete,
+		HasUnmappedProcess:   hasUnmappedProc,
+		LeaseObservedAt:      leaseObservedAt,
+		LeaseStateSummary:    baseLeaseState,
+	}
+
+	hasCleanupPending := false
+	hasActiveLease := false
+	if st.Known && len(st.Cards) > 0 {
+		out.Cards = make([]evaluatedCard, 0, len(st.Cards))
+		for _, c := range st.Cards {
+			vramMeasurement := "mib"
+			if c.UsedMiB < 0 && c.UsedPct >= 0 {
+				vramMeasurement = "percent_only"
+			}
+			leaseState := baseLeaseState
+			managedJobID := ""
+			leaseOwner := ""
+			if info, ok := leaseMap[c.Index]; ok && info.LeaseState != "" {
+				leaseState = info.LeaseState
+				managedJobID = info.JobID
+				leaseOwner = info.Owner
+			}
+			if leaseState == "cleanup_pending" {
+				hasCleanupPending = true
+			} else if leaseState == "active" {
+				hasActiveLease = true
+			}
+
+			ownerStr := strings.Join(cardOwners[c.Index], ", ")
+			ctrStr := strings.Join(cardContainers[c.Index], ", ")
+			hasProc := cardHasProc[c.Index]
+			if hasProc && ownerStr == "" && ctrStr == "" {
+				ownerStr = "unknown_pid"
+			}
+
+			hasActiveOccupancy := hasProc || ownerStr != "" || ctrStr != "" || !c.Free
+			hasBlockingLease := leaseState == "active" || leaseState == "cleanup_pending"
+			isCandidate := freshnessState == "known" && processProbeComplete && !hasUnmappedProc && leaseState == "none" && !hasActiveOccupancy
+
+			cardState := "unknown"
+			blockReason := ""
+			unknownReason := ""
+			switch {
+			case hasBlockingLease || hasActiveOccupancy:
+				cardState = "blocked"
+				switch {
+				case leaseState == "cleanup_pending":
+					blockReason = "lease_cleanup_pending"
+				case leaseState == "active":
+					blockReason = "lease_active"
+				case hasProc || ownerStr != "" || ctrStr != "":
+					blockReason = "process"
+				default:
+					blockReason = "high_vram"
+				}
+				out.BlockedGPUIDs = append(out.BlockedGPUIDs, c.Index)
+			case isCandidate:
+				cardState = "candidate"
+				out.CandidateGPUIDs = append(out.CandidateGPUIDs, c.Index)
+			default:
+				cardState = "unknown"
+				switch {
+				case !processProbeComplete:
+					unknownReason = "process_probe_incomplete"
+				case freshnessState != "known":
+					unknownReason = "stale_gpu"
+				case hasUnmappedProc:
+					unknownReason = "unmapped_process"
+				case leaseState == "unknown":
+					unknownReason = "lease_unknown"
+				case leaseState == "stale":
+					unknownReason = "lease_stale"
+				default:
+					unknownReason = "lease_unchecked"
+				}
+				out.UnknownGPUIDs = append(out.UnknownGPUIDs, c.Index)
+			}
+
+			out.Cards = append(out.Cards, evaluatedCard{
+				GPUIndex:         c.Index,
+				UsedMiB:          c.UsedMiB,
+				TotalMiB:         c.TotalMiB,
+				UsedPct:          c.UsedPct,
+				VRAMMeasurement:  vramMeasurement,
+				VRAMLowHeuristic: c.Free,
+				HasProcess:       hasProc,
+				ProcessOwner:     ownerStr,
+				Container:        ctrStr,
+				ManagedJobID:     managedJobID,
+				LeaseOwner:       leaseOwner,
+				LeaseState:       leaseState,
+				State:            cardState,
+				BlockReason:      blockReason,
+				UnknownReason:    unknownReason,
+			})
+		}
+	}
+
+	switch {
+	case hasCleanupPending:
+		out.LeaseStateSummary = "cleanup_pending"
+	case baseLeaseState == "unknown" || baseLeaseState == "stale" || baseLeaseState == "unchecked":
+		out.LeaseStateSummary = baseLeaseState
+	case hasActiveLease:
+		out.LeaseStateSummary = "active"
+	default:
+		out.LeaseStateSummary = "none"
+	}
+	return out
 }
 
 // fleetPhysicalKey uniquely identifies a physical host within a route family.
@@ -503,34 +720,75 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 			g = updated
 		}
 		st := selectGroupGPUStatus(snapCfg, g, gpuMap)
-		state, observedAt, ageSec, errText := classifyGPUFreshness(st, now, staleAfter)
 
 		var leaseMap map[int]cardLeaseInfo
+		var leaseSyncedAt time.Time
+		var hasLeaseSync bool
+		var leaseFailed bool
+		var leaseFailMsg string
+		physKey := g.Key.stringKey()
 		if s.leases != nil {
-			leaseMap = s.leases.cardLeasesForHost(g.Key.stringKey())
+			leaseMap = s.leases.cardLeasesForHost(physKey)
+			leaseSyncedAt, hasLeaseSync = s.leases.leaseSyncedAt(physKey)
+			leaseFailMsg, leaseFailed = s.leases.leaseSyncFailed(physKey)
+		}
+		if syncFailedHosts[physKey] {
+			leaseFailed = true
 		}
 
-		cardOwners := map[int][]string{}
-		cardContainers := map[int][]string{}
-		for _, proc := range st.Processes {
-			owner := strings.TrimSpace(proc.User)
-			if owner == "" {
-				owner = strings.TrimSpace(proc.OSUser)
+		eval := evaluateHostGPU(st, now, staleAfter, leaseMap, leaseSyncedAt, hasLeaseSync, leaseFailed)
+
+		// Determine if job_start is supported on this physical host group (allowed full-access non-container alias).
+		jobStartSupported := false
+		if g.HasHostAlias {
+			if n, ok := snapCfg.Nodes[g.PhysicalHost]; ok && n.Container == "" && n.Access != "read_only" {
+				jobStartSupported = true
 			}
-			ctr := strings.TrimSpace(proc.Container)
-			if ctr == "" {
-				ctr = strings.TrimSpace(proc.ContainerID)
+		}
+
+		// Detect auth requirement (disconnected bastion or uncached password) so Agents get actionable next steps.
+		authRequired := false
+		authMode := ""
+		nextAction := ""
+		if n, ok := snapCfg.Nodes[g.PhysicalHost]; ok {
+			if n.Via != "direct" {
+				if bName, bErr := snapCfg.routeBastion(n); bErr == nil && !s.pool.bastionLive(bName) {
+					authRequired = true
+					if s.pool.RemoteAuth() {
+						authMode = "remote_mfa"
+						nextAction = fmt.Sprintf("ask user for a live one-time OTP code for bastion %q, call authenticate_bastion(bastion=%q, code=...), then re-run fleet_status(refresh=true)", bName, bName)
+					} else {
+						authMode = "local_interactive"
+						nextAction = fmt.Sprintf("bastion %q is disconnected and remote_auth is disabled; authenticate locally in the desktop app or enable remote_auth", bName)
+					}
+				} else if n.Via == "bastion" && n.Auth == "password" && n.Password == "" && !s.pool.hasCachedPassword(nodeAuthKey(g.PhysicalHost)) {
+					authRequired = true
+					authMode = "local_password"
+					nextAction = fmt.Sprintf("node %q requires a local SSH password prompt in the desktop app", g.PhysicalHost)
+				}
+			} else if n.Auth == "password" && n.Password == "" && !s.pool.hasCachedPassword(nodeAuthKey(g.PhysicalHost)) {
+				authRequired = true
+				authMode = "local_password"
+				nextAction = fmt.Sprintf("node %q requires a local SSH password prompt in the desktop app", g.PhysicalHost)
 			}
-			for _, cardIdx := range proc.Cards {
-				cardOwners[cardIdx] = appendUniqueSorted(cardOwners[cardIdx], owner)
-				cardContainers[cardIdx] = appendUniqueSorted(cardContainers[cardIdx], ctr)
-			}
+		}
+
+		if st.Known && st.ProcessProbeIncomplete {
+			warnings = append(warnings, fmt.Sprintf("host %s: GPU process query failed; cards cannot be confirmed idle", g.PhysicalHost))
+		}
+		if eval.HasUnmappedProcess {
+			warnings = append(warnings, fmt.Sprintf("host %s: detected GPU process without card index mapping; cards cannot be confirmed idle", g.PhysicalHost))
+		}
+		if leaseFailed && !syncFailedHosts[physKey] && leaseFailMsg != "" {
+			warnings = append(warnings, fmt.Sprintf("host %s: last lease sync failed (%s); lease state is unknown", g.PhysicalHost, leaseFailMsg))
+		} else if eval.LeaseStateSummary == "stale" {
+			warnings = append(warnings, fmt.Sprintf("host %s: cached lease sync is stale; re-run fleet_status(refresh=true) before launching", g.PhysicalHost))
 		}
 
 		var cards []fleetCardStatus
-		if st.Known && len(st.Cards) > 0 {
-			cards = make([]fleetCardStatus, 0, len(st.Cards))
-			for _, c := range st.Cards {
+		if len(eval.Cards) > 0 {
+			cards = make([]fleetCardStatus, 0, len(eval.Cards))
+			for _, c := range eval.Cards {
 				var pctPtr *int
 				if c.UsedPct >= 0 {
 					v := c.UsedPct
@@ -539,25 +797,19 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 					v := int(math.Round(float64(c.UsedMiB) * 100.0 / float64(c.TotalMiB)))
 					pctPtr = &v
 				}
-				leaseState := "none"
-				managedJobID := ""
-				if info, ok := leaseMap[c.Index]; ok && info.LeaseState != "" {
-					leaseState = info.LeaseState
-					managedJobID = info.JobID
-				} else if syncFailedHosts[g.Key.stringKey()] {
-					leaseState = "unknown"
-				}
 				cards = append(cards, fleetCardStatus{
-					GPUIndex:         c.Index,
+					GPUIndex:         c.GPUIndex,
 					Vendor:           st.Vendor,
 					MemoryUsedMiB:    c.UsedMiB,
 					MemoryTotalMiB:   c.TotalMiB,
 					MemoryUsedPct:    pctPtr,
-					VRAMLowHeuristic: c.Free,
-					ProcessOwner:     strings.Join(cardOwners[c.Index], ", "),
-					Container:        strings.Join(cardContainers[c.Index], ", "),
-					ManagedJobID:     managedJobID,
-					LeaseState:       leaseState,
+					VRAMMeasurement:  c.VRAMMeasurement,
+					VRAMLowHeuristic: c.VRAMLowHeuristic,
+					Candidate:        c.State == "candidate",
+					ProcessOwner:     c.ProcessOwner,
+					Container:        c.Container,
+					ManagedJobID:     c.ManagedJobID,
+					LeaseState:       c.LeaseState,
 				})
 			}
 		}
@@ -581,19 +833,29 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 		}
 
 		hs := fleetHostStatus{
-			PhysicalHost: g.PhysicalHost,
-			Aliases:      g.Aliases,
-			Route:        g.Route,
-			Bastion:      g.Bastion,
-			State:        state,
-			ObservedAt:   observedAt,
-			AgeSeconds:   ageSec,
-			Vendor:       st.Vendor,
-			Available:    st.Available,
-			Total:        st.Total,
-			Error:        errText,
-			Cards:        cards,
-			Processes:    procsPtr,
+			PhysicalHost:         g.PhysicalHost,
+			Aliases:              g.Aliases,
+			Route:                g.Route,
+			Bastion:              g.Bastion,
+			State:                eval.FreshnessState,
+			ObservedAt:           eval.ObservedAt,
+			AgeSeconds:           eval.AgeSeconds,
+			LeaseObservedAt:      eval.LeaseObservedAt,
+			Vendor:               st.Vendor,
+			Available:            st.Available,
+			LowVRAMCount:         st.Available,
+			Total:                st.Total,
+			ProcessProbeComplete: eval.ProcessProbeComplete,
+			JobStartSupported:    jobStartSupported,
+			CandidateGPUIDs:      eval.CandidateGPUIDs,
+			BlockedGPUIDs:        eval.BlockedGPUIDs,
+			UnknownGPUIDs:        eval.UnknownGPUIDs,
+			AuthRequired:         authRequired,
+			AuthMode:             authMode,
+			NextAction:           nextAction,
+			Error:                eval.Error,
+			Cards:                cards,
+			Processes:            procsPtr,
 		}
 		hostStatuses = append(hostStatuses, hs)
 	}

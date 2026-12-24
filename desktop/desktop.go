@@ -13,11 +13,16 @@ type PromptFunc func(context.Context, string, bool) (string, error)
 var ErrPromptCanceled = errors.New("authentication prompt canceled")
 
 type GPUCard struct {
-	Index    int
-	UsedMiB  int
-	TotalMiB int
-	UsedPct  int
-	Free     bool
+	Index         int
+	UsedMiB       int
+	TotalMiB      int
+	UsedPct       int
+	Free          bool
+	State         string // "", "candidate", "blocked", "unknown"
+	LeaseState    string // "", "none", "unchecked", "stale", "active", "cleanup_pending", "unknown"
+	ManagedJobID  string
+	LeaseOwner    string
+	UnknownReason string
 }
 
 type GPUProcess struct {
@@ -32,24 +37,31 @@ type GPUProcess struct {
 }
 
 type Node struct {
-	Alias        string
-	Route        string
-	Bastion      string
-	Connection   string
-	Access       string
-	Detail       string
-	ConnectedAt  time.Time
-	ProbeAt      time.Time
-	ProbeTook    time.Duration
-	GPUKnown     bool
-	GPUVendor    string
-	GPUAvailable int
-	GPUTotal     int
-	GPUUpdatedAt time.Time
-	GPUError     string
-	GPUFromHost  string
-	GPUCards     []GPUCard
-	GPUProcesses []GPUProcess
+	Alias                string
+	Route                string
+	Bastion              string
+	Connection           string
+	Access               string
+	Detail               string
+	ConnectedAt          time.Time
+	ProbeAt              time.Time
+	ProbeTook            time.Duration
+	GPUKnown             bool
+	GPUVendor            string
+	GPUAvailable         int
+	GPUTotal             int
+	GPUUpdatedAt         time.Time
+	GPUError             string
+	GPUFromHost          string
+	GPUProcessIncomplete bool
+	GPUFreshness         string // "", "known", "stale", "error", "never_polled"
+	GPULeaseState        string // "", "none", "unchecked", "stale", "active", "cleanup_pending", "unknown"
+	GPUCandidateCount    int
+	GPUBlockedCount      int
+	GPUUnknownCount      int
+	GPUTruthEvaluated    bool
+	GPUCards             []GPUCard
+	GPUProcesses         []GPUProcess
 }
 
 type Bastion struct {
@@ -68,15 +80,32 @@ type Activity struct {
 	Detail string
 }
 
+type ManagedJob struct {
+	JobID                string
+	PhysicalHost         string
+	GPUIDs               []int
+	Owner                string
+	State                string
+	LeaseState           string
+	ExpiresAt            string
+	Question             string
+	CleanupError         string
+	AutoReclaimSupported bool
+	OwnershipMismatch    bool
+}
+
 type Status struct {
 	// State is stopped, starting, running, or stopping.
-	State          string
-	URL            string
-	RemoteAuth     bool
-	GPUPollSeconds int
-	Nodes          []Node
-	Bastions       []Bastion
-	Activity       []Activity
+	State              string
+	URL                string
+	RemoteAuth         bool
+	RemoteAuthOverride bool
+	ConfigIsExample    bool
+	GPUPollSeconds     int
+	Nodes              []Node
+	Bastions           []Bastion
+	Jobs               []ManagedJob
+	Activity           []Activity
 }
 
 type Skill struct {
@@ -165,6 +194,8 @@ type Backend interface {
 	SetGPUPollInterval(int) (string, error)
 	RefreshGPU(context.Context) (string, error)
 	RefreshNodeGPU(context.Context, string) (string, error)
+	RefreshJobs(context.Context) (string, error)
+	StopJob(ctx context.Context, host, jobID string) (string, error)
 	SetupSSHKeys(ctx context.Context, req SSHKeySetupRequest, confirm HostKeyConfirmFunc, progress func(SSHKeyTargetResult)) (SSHKeySetupSummary, error)
 	InstallClient(target string) (string, error)
 	TestNode(context.Context, string) (string, error)

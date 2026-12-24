@@ -49,17 +49,18 @@ type GPUProcess struct {
 
 // GPUStatus holds the latest accelerator availability and occupancy summary for one host alias.
 type GPUStatus struct {
-	Known          bool
-	Vendor         string
-	Available      int
-	Total          int
-	ProbeStartedAt time.Time
-	UpdatedAt      time.Time
-	Error          string
-	FromHost       string
-	Cards          []GPUCard
-	Processes      []GPUProcess
-	probeSeq       uint64
+	Known                  bool
+	Vendor                 string
+	Available              int
+	Total                  int
+	ProbeStartedAt         time.Time
+	UpdatedAt              time.Time
+	Error                  string
+	FromHost               string
+	Cards                  []GPUCard
+	Processes              []GPUProcess
+	ProcessProbeIncomplete bool
+	probeSeq               uint64
 }
 
 // GPUPollSummary summarizes one full GPU polling pass.
@@ -127,19 +128,25 @@ _probe_hy_smi() {
   _smi="$1"
   echo "__HY_CSV__"
   "$_smi" --showmeminfo vram --csv 2>/dev/null || { echo "__HY_TXT__"; "$_smi" --showmeminfo vram 2>/dev/null; } || { echo "__HY_PCT__"; "$_smi" --showmemuse; } || exit $?
-  _spids=$("$_smi" --showpids 2>/dev/null)
-  if [ -n "$_spids" ]; then
-    echo "__GPU_HY_PROCS__"
-    printf '%s\n' "$_spids"
-    if ! printf '%s\n' "$_spids" | grep -qE '^[[:blank:]]*PID:[[:blank:]]*[0-9]+'; then
-      _sgpus=$("$_smi" --showpidgpus 2>/dev/null)
-      if [ -n "$_sgpus" ]; then
-        echo "__GPU_ROCM_PIDGPUS__"
-        printf '%s\n' "$_sgpus"
+  if _spids=$("$_smi" --showpids 2>/dev/null); then
+    if [ -n "$_spids" ]; then
+      echo "__GPU_HY_PROCS__"
+      printf '%s\n' "$_spids"
+      if ! printf '%s\n' "$_spids" | grep -qE '^[[:blank:]]*PID:[[:blank:]]*[0-9]+'; then
+        if _sgpus=$("$_smi" --showpidgpus 2>/dev/null); then
+          if [ -n "$_sgpus" ]; then
+            echo "__GPU_ROCM_PIDGPUS__"
+            printf '%s\n' "$_sgpus"
+          fi
+        else
+          echo "__GPU_PROC_ERR__"
+        fi
       fi
+      _pids=$(printf '%s\n' "$_spids" | awk '/^[ \t]*PID:[ \t]*[0-9]+/ { sub(/^[ \t]*PID:[ \t]*/, ""); sub(/[^0-9].*/, ""); print; next } /^[ \t]*[0-9]+[ \t]+/ { print $1 }' | sort -u)
+      _collect_pids "$_pids"
     fi
-    _pids=$(printf '%s\n' "$_spids" | awk '/^[ \t]*PID:[ \t]*[0-9]+/ { sub(/^[ \t]*PID:[ \t]*/, ""); sub(/[^0-9].*/, ""); print; next } /^[ \t]*[0-9]+[ \t]+/ { print $1 }' | sort -u)
-    _collect_pids "$_pids"
+  else
+    echo "__GPU_PROC_ERR__"
   fi
   exit 0
 }
@@ -147,12 +154,15 @@ _probe_hy_smi() {
 if command -v nvidia-smi >/dev/null 2>&1; then
   echo "__NV__"
   nvidia-smi --query-gpu=index,uuid,memory.used,memory.total --format=csv,noheader,nounits || exit $?
-  _apps=$(nvidia-smi --query-compute-apps=pid,gpu_uuid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null)
-  if [ -n "$_apps" ]; then
-    echo "__GPU_NV_PROCS__"
-    printf '%s\n' "$_apps"
-    _pids=$(printf '%s\n' "$_apps" | awk -F',' '{gsub(/^[ \t]+|[ \t]+$/,"",$1); if($1 ~ /^[0-9]+$/) print $1}' | sort -u)
-    _collect_pids "$_pids"
+  if _apps=$(nvidia-smi --query-compute-apps=pid,gpu_uuid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null); then
+    if [ -n "$_apps" ]; then
+      echo "__GPU_NV_PROCS__"
+      printf '%s\n' "$_apps"
+      _pids=$(printf '%s\n' "$_apps" | awk -F',' '{gsub(/^[ \t]+|[ \t]+$/,"",$1); if($1 ~ /^[0-9]+$/) print $1}' | sort -u)
+      _collect_pids "$_pids"
+    fi
+  else
+    echo "__GPU_PROC_ERR__"
   fi
   exit 0
 elif command -v hy-smi >/dev/null 2>&1; then
@@ -170,7 +180,7 @@ var (
 	hyPIDHeaderRe      = regexp.MustCompile(`(?i)^\s*PID\s*:\s*(\d+)`)
 	hyPIDCardsRe       = regexp.MustCompile(`(?i)^\s*(?:HCU|GPU|DCU)\s+Index\s*:\s*(.*)$`)
 	hyPIDVRAMRe        = regexp.MustCompile(`(?i)^\s*VRAM\s+USED\s*\(([^)]+)\)\s*:\s*([0-9]+(?:\.[0-9]+)?)`)
-	rocmPIDTableLineRe = regexp.MustCompile(`^\s*(\d+)\s+(\S+)\s+(\d+)\s+(\d+)\b`)
+	rocmPIDTableLineRe = regexp.MustCompile(`^\s*(\d+)\s+(\S+)\s+(\d+)\s+(\S+)`)
 	rocmPIDGPUsLineRe  = regexp.MustCompile(`(?i)PID\s+(\d+)\s+is\s+using\s+\d+\s+DRM\s+device\(s\)\s*:\s*(.*)$`)
 	strictHomeUserRe   = regexp.MustCompile(`(?:^|[\s"'=])/(?:public\d*/home|home|users?)/([a-zA-Z][a-zA-Z0-9._-]{1,31})(?:/|$|[\s"'])`)
 	sharePathUserRe    = regexp.MustCompile(`(?:^|[\s"'=])/parastor/share/([a-zA-Z][a-zA-Z0-9._-]{1,31})(?:/|$|[\s"'])`)
@@ -261,10 +271,11 @@ type gpuProbeSections struct {
 	rocmPIDGPUs string
 	psBody      string
 	dockerBody  string
+	procErr     bool
 }
 
 func splitGPUProbeSections(stdout string) gpuProbeSections {
-	occMarkers := []string{"__GPU_NV_PROCS__", "__GPU_HY_PROCS__", "__GPU_ROCM_PIDGPUS__", "__GPU_PS__", "__GPU_DOCKER__"}
+	occMarkers := []string{"__GPU_NV_PROCS__", "__GPU_HY_PROCS__", "__GPU_ROCM_PIDGPUS__", "__GPU_PS__", "__GPU_DOCKER__", "__GPU_PROC_ERR__"}
 	type markerPos struct {
 		name string
 		pos  int
@@ -315,6 +326,8 @@ func splitGPUProbeSections(stdout string) gpuProbeSections {
 			sec.psBody = body
 		case "__GPU_DOCKER__":
 			sec.dockerBody = body
+		case "__GPU_PROC_ERR__":
+			sec.procErr = true
 		}
 	}
 	return sec
@@ -445,12 +458,13 @@ func parseGPUProbeOutput(stdout string, exitCode int, stderr string) (GPUStatus,
 	}
 
 	return GPUStatus{
-		Known:     true,
-		Vendor:    vendor,
-		Available: avail,
-		Total:     tot,
-		Cards:     cards,
-		Processes: procs,
+		Known:                  true,
+		Vendor:                 vendor,
+		Available:              avail,
+		Total:                  tot,
+		Cards:                  cards,
+		Processes:              procs,
+		ProcessProbeIncomplete: sec.procErr,
 	}, nil
 }
 
@@ -734,8 +748,9 @@ func parseHygonPIDs(body, rocmPIDGPUs string) []GPUProcess {
 		if current == nil {
 			return
 		}
-		// Skip idle/launcher KFD handles with no assigned card and <=1 MiB VRAM.
-		if len(current.Cards) == 0 && current.UsedMiB <= 1 {
+		// Skip idle/launcher KFD handles with no assigned card and explicitly observed 0-1 MiB VRAM.
+		// Never drop unknown-VRAM (UsedMiB < 0) PIDs so unmapped occupancy fails closed.
+		if len(current.Cards) == 0 && current.UsedMiB >= 0 && current.UsedMiB <= 1 {
 			current = nil
 			return
 		}
@@ -809,11 +824,13 @@ func parseHygonPIDs(body, rocmPIDGPUs string) []GPUProcess {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		vramRaw, _ := strconv.ParseFloat(m[4], 64)
-		// rocm-smi --showpids reports VRAM USED in bytes when >= 1<<20, or 0.
-		usedMiB := roundMiB(vramRaw / (1024.0 * 1024.0))
+		usedMiB := -1
+		if vramRaw, parseErr := strconv.ParseFloat(m[4], 64); parseErr == nil && vramRaw >= 0 {
+			// rocm-smi --showpids reports VRAM USED in bytes when >= 1<<20, or 0.
+			usedMiB = roundMiB(vramRaw / (1024.0 * 1024.0))
+		}
 		cards := slices.Clone(pidCards[pid])
-		if len(cards) == 0 && usedMiB <= 1 {
+		if len(cards) == 0 && usedMiB >= 0 && usedMiB <= 1 {
 			continue
 		}
 		procs = append(procs, GPUProcess{

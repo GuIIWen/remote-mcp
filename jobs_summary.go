@@ -21,6 +21,7 @@ type runSummaryJob struct {
 	State                string `json:"state"`
 	LeaseState           string `json:"lease_state"`
 	ExpiresAt            string `json:"expires_at"`
+	Question             string `json:"question,omitempty"`
 	AutoReclaimSupported bool   `json:"auto_reclaim_supported"`
 	ResultPath           string `json:"result_path,omitempty"`
 	CleanupError         string `json:"cleanup_error,omitempty"`
@@ -152,6 +153,7 @@ func buildRunSummaryArtifact(records []JobRecord, now time.Time) runSummaryArtif
 			State:                r.State,
 			LeaseState:           r.LeaseState,
 			ExpiresAt:            r.ExpiresAt,
+			Question:             r.Question,
 			AutoReclaimSupported: r.AutoReclaimSupported,
 			ResultPath:           r.ResultPath,
 			CleanupError:         r.CleanupError,
@@ -247,8 +249,18 @@ func (m *jobManager) writeRunSummary(cfg *config, now time.Time) (string, error)
 	}
 	m.mu.RUnlock()
 
-	artifact := buildRunSummaryArtifact(records, now)
 	mdPath, jsonPath := resolveSummaryPaths(cfg)
+	// Avoid clobbering an existing non-empty summary from an empty process-local cache after cold restart.
+	if len(records) == 0 {
+		if existingRaw, err := os.ReadFile(jsonPath); err == nil && len(existingRaw) > 0 {
+			var prev runSummaryArtifact
+			if json.Unmarshal(existingRaw, &prev) == nil && (len(prev.ActiveJobs) > 0 || len(prev.RecentJobs) > 0 || len(prev.Blockers) > 0) {
+				return mdPath, nil
+			}
+		}
+	}
+
+	artifact := buildRunSummaryArtifact(records, now)
 
 	jsonBytes, err := json.MarshalIndent(artifact, "", "  ")
 	if err != nil {
@@ -262,4 +274,40 @@ func (m *jobManager) writeRunSummary(cfg *config, now time.Time) (string, error)
 		return mdPath, err
 	}
 	return mdPath, nil
+}
+
+// loadSummaryJobsForDisplay reads previously persisted run-summary.json records on cold startup
+// so the desktop UI immediately surfaces active or pending-cleanup experiments before the first poll.
+func loadSummaryJobsForDisplay(cfg *config) []JobRecord {
+	_, jsonPath := resolveSummaryPaths(cfg)
+	raw, err := os.ReadFile(jsonPath)
+	if err != nil || len(raw) == 0 {
+		return nil
+	}
+	var art runSummaryArtifact
+	if err := json.Unmarshal(raw, &art); err != nil {
+		return nil
+	}
+	all := append(slices.Clone(art.ActiveJobs), art.RecentJobs...)
+	out := make([]JobRecord, 0, len(all))
+	for _, j := range all {
+		q := j.Question
+		if strings.TrimSpace(q) == "" && len(all) == 1 {
+			q = art.Question
+		}
+		out = append(out, JobRecord{
+			JobID:                j.JobID,
+			PhysicalHost:         j.PhysicalHost,
+			GPUIDs:               slices.Clone(j.GPUIDs),
+			Owner:                j.Owner,
+			State:                j.State,
+			LeaseState:           j.LeaseState,
+			ExpiresAt:            j.ExpiresAt,
+			AutoReclaimSupported: j.AutoReclaimSupported,
+			OwnershipMismatch:    j.OwnershipMismatch,
+			CleanupError:         j.CleanupError,
+			Question:             q,
+		})
+	}
+	return out
 }

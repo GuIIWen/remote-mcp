@@ -101,17 +101,39 @@ func TestFleetStatusPhysicalHostDedupAllRoutes(t *testing.T) {
 }
 
 type stubLeaseProvider struct {
-	mu      sync.Mutex
-	leases  map[string]map[int]cardLeaseInfo
-	synced  []string
-	onSync  func(host string)
-	syncErr error
+	mu         sync.Mutex
+	leases     map[string]map[int]cardLeaseInfo
+	syncedKeys map[string]time.Time
+	failedKeys map[string]string
+	synced     []string
+	onSync     func(host string)
+	syncErr    error
 }
 
 func (s *stubLeaseProvider) cardLeasesForHost(physicalKey string) map[int]cardLeaseInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.leases[physicalKey]
+}
+
+func (s *stubLeaseProvider) leaseSyncedAt(physicalKey string) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.syncedKeys == nil {
+		return time.Time{}, false
+	}
+	t, ok := s.syncedKeys[physicalKey]
+	return t, ok
+}
+
+func (s *stubLeaseProvider) leaseSyncFailed(physicalKey string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failedKeys == nil {
+		return "", false
+	}
+	msg, ok := s.failedKeys[physicalKey]
+	return msg, ok
 }
 
 func (s *stubLeaseProvider) syncHostLeases(_ context.Context, hostAlias string) error {
@@ -231,8 +253,13 @@ func TestFleetStatusFreshnessStatesProcessesAndLeases(t *testing.T) {
 	if hs.State != "stale" || hs.AgeSeconds == nil || *hs.AgeSeconds != 1000 {
 		t.Fatalf("h-stale freshness mismatch: %+v", hs)
 	}
-	if len(hs.Cards) != 1 || hs.Cards[0].LeaseState != "none" || hs.Cards[0].ManagedJobID != "" {
-		t.Fatalf("h-stale unleased card mismatch: %+v", hs.Cards)
+	// Un-refreshed host with no prior lease sync must report lease_state="unchecked" (NEVER false "none")
+	// and classify its card into unknown_gpu_ids (NEVER candidate_gpu_ids).
+	if len(hs.Cards) != 1 || hs.Cards[0].LeaseState != "unchecked" || hs.Cards[0].ManagedJobID != "" || hs.Cards[0].Candidate {
+		t.Fatalf("h-stale unleased/unchecked card mismatch: %+v", hs.Cards)
+	}
+	if len(hs.CandidateGPUIDs) != 0 || len(hs.UnknownGPUIDs) != 1 || hs.UnknownGPUIDs[0] != 0 {
+		t.Fatalf("h-stale must classify unchecked/stale card as unknown, got cand=%v unknown=%v", hs.CandidateGPUIDs, hs.UnknownGPUIDs)
 	}
 
 	he := byHost["h-error"]
@@ -445,5 +472,131 @@ func TestFleetStatusPreservesObservationHistoryOnBastionDisconnect(t *testing.T)
 	neverAfter := byHost2["never-node"]
 	if neverAfter.State != "never_polled" || neverAfter.ObservedAt != "" || neverAfter.AgeSeconds != nil {
 		t.Fatalf("never-node with zero history must remain never_polled, got %+v", neverAfter)
+	}
+	// Disconnected bastion must populate structured auth_required & next_action.
+	if !seenAfter.AuthRequired || seenAfter.AuthMode != "local_interactive" || !strings.Contains(seenAfter.NextAction, "jump") {
+		t.Fatalf("expected structured local_interactive auth guidance on disconnected bastion, got %+v", seenAfter)
+	}
+	pool.SetRemoteAuth(true)
+	raw3, err := svc.fleetStatus(ctx, fleetStatusArgs{Hosts: []string{"seen-node"}})
+	if err != nil {
+		t.Fatalf("third fleetStatus failed: %v", err)
+	}
+	resp3 := decodeFleetResponse(t, raw3)
+	if !resp3.PhysicalHosts[0].AuthRequired || resp3.PhysicalHosts[0].AuthMode != "remote_mfa" || !strings.Contains(resp3.PhysicalHosts[0].NextAction, "authenticate_bastion") {
+		t.Fatalf("expected structured remote_mfa auth guidance when remote_auth=true, got %+v", resp3.PhysicalHosts[0])
+	}
+}
+
+func TestFleetStatusProcessProbeIncompleteNeverMarksCandidate(t *testing.T) {
+	now := time.Date(2026, 12, 24, 11, 0, 0, 0, time.UTC)
+	cfg := &config{
+		Daemon: daemonConfig{Port: 8765, ConnectTimeout: 10, GPUPollInterval: 300},
+		Nodes: map[string]node{
+			"h-inc": {Via: "direct", Address: "10.0.0.9", Port: 22, User: "u", Auth: "key", Access: "full"},
+		},
+	}
+	cfg.Hosts.Allowed = []string{"*"}
+	pool := newPool(cfg, nil)
+	parsed, err := parseGPUProbeOutput("__HY_PCT__\nHCU[0] : HCU memory use (%): 2\n__GPU_PROC_ERR__\n", 0, "")
+	if err != nil || !parsed.ProcessProbeIncomplete {
+		t.Fatalf("expected ProcessProbeIncomplete=true on __GPU_PROC_ERR__, got %+v err=%v", parsed, err)
+	}
+	parsed.UpdatedAt = now.Add(-10 * time.Second)
+	pool.mu.Lock()
+	pool.gpuStatus["h-inc"] = parsed
+	pool.mu.Unlock()
+
+	grp, _ := resolvePhysicalHostGroup(cfg, "h-inc")
+	leases := &stubLeaseProvider{
+		leases:     map[string]map[int]cardLeaseInfo{},
+		syncedKeys: map[string]time.Time{grp.Key.stringKey(): now},
+	}
+	svc := &toolService{pool: pool, leases: leases, now: func() time.Time { return now }, timeout: 10 * time.Second}
+	raw, err := svc.fleetStatus(context.Background(), fleetStatusArgs{})
+	if err != nil {
+		t.Fatalf("fleetStatus failed: %v", err)
+	}
+	resp := decodeFleetResponse(t, raw)
+	h := resp.PhysicalHosts[0]
+	if h.ProcessProbeComplete || len(h.CandidateGPUIDs) != 0 || len(h.UnknownGPUIDs) != 1 || h.UnknownGPUIDs[0] != 0 {
+		t.Fatalf("incomplete process probe must NEVER mark card candidate, got %+v", h)
+	}
+	if len(h.Cards) != 1 || h.Cards[0].VRAMMeasurement != "percent_only" || h.Cards[0].Candidate {
+		t.Fatalf("expected percent_only & Candidate=false, got %+v", h.Cards)
+	}
+}
+
+func TestFleetStatusUnidentifiedPIDStaleAndFailedLeaseNeverCandidate(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	cfg := &config{
+		Daemon: daemonConfig{Port: 8765, ConnectTimeout: 10, GPUPollInterval: 300}, // stale threshold = 600s
+		Nodes: map[string]node{
+			"h-anon-pid":    {Via: "direct", Address: "10.0.1.1", Port: 22, User: "u", Auth: "key", Access: "full"},
+			"h-unmapped":    {Via: "direct", Address: "10.0.1.2", Port: 22, User: "u", Auth: "key", Access: "full"},
+			"h-stale-lease": {Via: "direct", Address: "10.0.1.3", Port: 22, User: "u", Auth: "key", Access: "full"},
+			"h-fail-lease":  {Via: "direct", Address: "10.0.1.4", Port: 22, User: "u", Auth: "key", Access: "full"},
+		},
+	}
+	cfg.Hosts.Allowed = []string{"*"}
+	pool := newPool(cfg, nil)
+	pool.mu.Lock()
+	pool.gpuStatus["h-anon-pid"] = GPUStatus{
+		Known: true, Vendor: gpuVendorHygon, Available: 1, Total: 1, UpdatedAt: now.Add(-15 * time.Second),
+		Cards:     []GPUCard{{Index: 0, UsedMiB: 16, TotalMiB: 65520, UsedPct: -1, Free: true}},
+		Processes: []GPUProcess{{PID: 9988, Cards: []int{0}, UsedMiB: 16}}, // empty User, OSUser, Container, ContainerID!
+	}
+	pool.gpuStatus["h-unmapped"] = GPUStatus{
+		Known: true, Vendor: gpuVendorHygon, Available: 1, Total: 1, UpdatedAt: now.Add(-15 * time.Second),
+		Cards:     []GPUCard{{Index: 0, UsedMiB: 16, TotalMiB: 65520, UsedPct: -1, Free: true}},
+		Processes: []GPUProcess{{PID: 7766, Cards: nil, UsedMiB: 16}},
+	}
+	pool.gpuStatus["h-stale-lease"] = GPUStatus{
+		Known: true, Vendor: gpuVendorHygon, Available: 1, Total: 1, UpdatedAt: now.Add(-15 * time.Second),
+		Cards: []GPUCard{{Index: 0, UsedMiB: 4, TotalMiB: 65520, UsedPct: -1, Free: true}},
+	}
+	pool.gpuStatus["h-fail-lease"] = GPUStatus{
+		Known: true, Vendor: gpuVendorHygon, Available: 1, Total: 1, UpdatedAt: now.Add(-15 * time.Second),
+		Cards: []GPUCard{{Index: 0, UsedMiB: 4, TotalMiB: 65520, UsedPct: -1, Free: true}},
+	}
+	pool.mu.Unlock()
+
+	gAnon, _ := resolvePhysicalHostGroup(cfg, "h-anon-pid")
+	gUnmap, _ := resolvePhysicalHostGroup(cfg, "h-unmapped")
+	gStale, _ := resolvePhysicalHostGroup(cfg, "h-stale-lease")
+	gFail, _ := resolvePhysicalHostGroup(cfg, "h-fail-lease")
+	leases := &stubLeaseProvider{
+		leases: map[string]map[int]cardLeaseInfo{},
+		syncedKeys: map[string]time.Time{
+			gAnon.Key.stringKey():  now.Add(-10 * time.Second),
+			gUnmap.Key.stringKey(): now.Add(-10 * time.Second),
+			gStale.Key.stringKey(): now.Add(-700 * time.Second), // > 600s stale threshold!
+		},
+		failedKeys: map[string]string{
+			gFail.Key.stringKey(): "corrupt lease record(s): bad.json",
+		},
+	}
+	svc := &toolService{pool: pool, leases: leases, now: func() time.Time { return now }, timeout: 10 * time.Second}
+	raw, err := svc.fleetStatus(context.Background(), fleetStatusArgs{})
+	if err != nil {
+		t.Fatalf("fleetStatus failed: %v", err)
+	}
+	resp := decodeFleetResponse(t, raw)
+	byHost := map[string]fleetHostStatus{}
+	for _, h := range resp.PhysicalHosts {
+		byHost[h.PhysicalHost] = h
+	}
+
+	if h := byHost["h-anon-pid"]; len(h.CandidateGPUIDs) != 0 || len(h.BlockedGPUIDs) != 1 || h.BlockedGPUIDs[0] != 0 || h.Cards[0].ProcessOwner != "unknown_pid" {
+		t.Fatalf("unidentified-owner PID must block card and never be candidate, got %+v", h)
+	}
+	if h := byHost["h-unmapped"]; len(h.CandidateGPUIDs) != 0 || len(h.UnknownGPUIDs) != 1 || h.UnknownGPUIDs[0] != 0 {
+		t.Fatalf("unmapped GPU PID must keep cards unknown, got %+v", h)
+	}
+	if h := byHost["h-stale-lease"]; len(h.CandidateGPUIDs) != 0 || len(h.UnknownGPUIDs) != 1 || h.Cards[0].LeaseState != "stale" {
+		t.Fatalf("stale lease sync must yield lease_state=stale and never candidate, got %+v", h)
+	}
+	if h := byHost["h-fail-lease"]; len(h.CandidateGPUIDs) != 0 || len(h.UnknownGPUIDs) != 1 || h.Cards[0].LeaseState != "unknown" {
+		t.Fatalf("failed prior lease sync must yield lease_state=unknown and never candidate, got %+v", h)
 	}
 }

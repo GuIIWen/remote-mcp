@@ -42,20 +42,12 @@ const (
 
 // jobStrictGPUProbeScript wraps gpuProbeScript semantics with fail-closed SMI PID queries
 // so failed --showpids / --query-compute-apps calls NEVER masquerade as "0 GPU processes"
-// during release verification or autonomous reclaim.
+// during pre-start checks, release verification, or autonomous reclaim.
 func jobStrictGPUProbeScript() string {
-	s := gpuProbeScript
-	s = strings.Replace(s,
-		`_spids=$("$_smi" --showpids 2>/dev/null)`,
-		`_spids=$("$_smi" --showpids 2>/dev/null) || { echo "`+jobMarkerGPUPidErr+`"; exit 1; }`,
-		1,
+	return strings.ReplaceAll(gpuProbeScript,
+		`echo "__GPU_PROC_ERR__"`,
+		`echo "`+jobMarkerGPUPidErr+`"; exit 1`,
 	)
-	s = strings.Replace(s,
-		`_apps=$(nvidia-smi --query-compute-apps=pid,gpu_uuid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null)`,
-		`_apps=$(nvidia-smi --query-compute-apps=pid,gpu_uuid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null) || { echo "`+jobMarkerGPUPidErr+`"; exit 1; }`,
-		1,
-	)
-	return s
 }
 
 func remoteStateDirExpr(stateDir string) string {
@@ -442,22 +434,35 @@ if [ ! -d "$_dir" ] || [ ! -r "$_dir" ] || [ ! -x "$_dir" ]; then
   exit 1
 fi
 _found=0
+_corrupt=0
 for _f in "$_dir"/*.json; do
-  [ -f "$_f" ] || continue
+  [ -e "$_f" ] || continue
+  if [ ! -f "$_f" ] || [ ! -r "$_f" ] || [ ! -s "$_f" ]; then
+    echo "%s $_f"
+    _corrupt=1
+    continue
+  fi
   if [ "$_found" -eq 1 ]; then
     echo "%s"
   fi
   _found=1
-  cat "$_f"
+  if ! cat "$_f"; then
+    echo ""
+    echo "%s $_f"
+    _corrupt=1
+    continue
+  fi
   echo ""
 done
-if [ "$_found" -eq 0 ]; then
+if [ "$_found" -eq 0 ] && [ "$_corrupt" -eq 0 ]; then
   echo "%s"
 fi
 `,
 		remoteStateDirExpr(stateDir),
 		jobMarkerEmpty,
+		jobMarkerCorrupt,
 		jobMarkerFileSep,
+		jobMarkerCorrupt,
 		jobMarkerEmpty,
 	)
 }
@@ -504,6 +509,9 @@ try:
         print("CORRUPT"); sys.exit(0)
     if ls == "released":
         print("SKIP"); sys.exit(0)
+    q = doc.get("question", "")
+    if not isinstance(q, str):
+        q = ""
     compact = {
         "job_id": doc.get("job_id", ""),
         "physical_host": doc.get("physical_host", ""),
@@ -512,6 +520,7 @@ try:
         "lease_state": ls,
         "owner": doc.get("owner", ""),
         "expires_at": doc.get("expires_at", ""),
+        "question": q[:200],
     }
     print(json.dumps(compact, separators=(",", ":")))
 except Exception:

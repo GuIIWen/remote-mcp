@@ -204,8 +204,26 @@ func TestSkillsExtensionOverHTTP(t *testing.T) {
 	}
 	binaryURI := children[0].(map[string]any)["uri"].(string)
 	files := readResult(modern("resources/list", nil))["resources"].([]any)
-	if len(files) != 3 {
-		t.Fatalf("dynamic resources/list missed files: %#v", files)
+	wantURIs := map[string]bool{
+		"skill://alpha-skill/SKILL.md":                                         false,
+		"skill://alpha-skill/refs/pixel.png":                                   false,
+		"skill://remote-linux-mcp/SKILL.md":                                    false,
+		"skill://remote-linux-mcp/references/setup-and-config.md":              false,
+		"skill://remote-linux-mcp/references/tools-and-troubleshooting.md":     false,
+	}
+	for _, rawFile := range files {
+		if m, ok := rawFile.(map[string]any); ok {
+			if u, ok := m["uri"].(string); ok {
+				if _, expected := wantURIs[u]; expected {
+					wantURIs[u] = true
+				}
+			}
+		}
+	}
+	for u, found := range wantURIs {
+		if !found || len(files) != len(wantURIs) {
+			t.Fatalf("dynamic resources/list unexpected (missing %q=%v, len=%d): %#v", u, !found, len(files), files)
+		}
 	}
 	content := readResult(modern("resources/read", map[string]any{"uri": binaryURI}))["contents"].([]any)[0].(map[string]any)
 	if content["mimeType"] != "image/png" || content["blob"] != "iVBORw==" {

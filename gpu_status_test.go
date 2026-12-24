@@ -606,6 +606,38 @@ __GPU_DOCKER__
 		}
 	})
 
+	t.Run("hygon and rocm preserve unmapped unknown-VRAM PID while skipping explicit 0 MiB launcher", func(t *testing.T) {
+		now := time.Date(2026, 12, 24, 12, 30, 0, 0, time.UTC)
+		hyOut := `__HY_CSV__
+device,vram Total Memory (MiB),vram Total Used Memory (MiB)
+card0,65520,4
+__GPU_HY_PROCS__
+PID: 10001
+	HCU Index: 
+	VRAM USED(MiB): 0
+
+PID: 10002
+	HCU Index: 
+`
+		st, err := parseGPUProbeOutput(hyOut, 0, "")
+		if err != nil {
+			t.Fatalf("parseGPUProbeOutput failed: %v", err)
+		}
+		st.UpdatedAt = now
+		if len(st.Processes) != 1 || st.Processes[0].PID != 10002 || st.Processes[0].UsedMiB != -1 || len(st.Processes[0].Cards) != 0 {
+			t.Fatalf("expected unknown-VRAM unmapped PID 10002 preserved and 0-MiB launcher 10001 skipped, got %+v", st.Processes)
+		}
+		eval := evaluateHostGPU(st, now, 10*time.Minute, nil, now, true, false)
+		if !eval.HasUnmappedProcess || len(eval.CandidateGPUIDs) != 0 || len(eval.UnknownGPUIDs) != 1 || eval.Cards[0].UnknownReason != "unmapped_process" {
+			t.Fatalf("unmapped unknown-VRAM PID must prevent candidate classification, got %+v", eval)
+		}
+
+		rocmProcs := parseHygonPIDs("PID   PROCESS NAME   GPU(s)   VRAM USED   SDMA USED   CU OCCUPANCY\n20001 python 0 0 0 0\n20002 worker 0 N/A 0 0\n", "")
+		if len(rocmProcs) != 1 || rocmProcs[0].PID != 20002 || rocmProcs[0].UsedMiB != -1 {
+			t.Fatalf("rocm-smi parser must keep unknown-VRAM PID 20002 and drop 0-byte 20001, got %+v", rocmProcs)
+		}
+	})
+
 	t.Run("hygon chmod 700 mount path skips shared model dir", func(t *testing.T) {
 		out := `__HY_CSV__
 device,vram Total Memory (MiB),vram Total Used Memory (MiB)

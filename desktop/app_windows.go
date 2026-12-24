@@ -108,23 +108,29 @@ type application struct {
 	icon               *walk.Icon
 	tray               *walk.NotifyIcon
 	status             *walk.Label
+	overviewBar        *walk.Label
 	url                *walk.LineEdit
 	remoteAuthBox      *walk.CheckBox
 	health             *walk.Label
 	actionDetail       *walk.TextEdit
 	actionResult       *walk.Label
 	panelToggle        *walk.PushButton
+	logToggle          *walk.PushButton
 	recovery           *walk.Label
 	recover            *walk.PushButton
 	logView            *walk.TextEdit
 	nodePanel          *walk.Composite
 	nodeTable          *walk.TableView
+	jobTable           *walk.TableView
+	refreshJobsButton  *walk.PushButton
+	stopJobButton      *walk.PushButton
+	inspectJobButton   *walk.PushButton
 	activity           *walk.TableView
 	testNode           *walk.PushButton
 	testAll            *walk.PushButton
 	inspect            *walk.PushButton
 	reconnect          *walk.PushButton
-	deleteNode         *walk.PushButton
+	deleteNodeAction   *walk.Action
 	refreshGPUButton   *walk.PushButton
 	gpuUsageButton     *walk.PushButton
 	gpuIntervalButton  *walk.PushButton
@@ -163,7 +169,11 @@ type application struct {
 	logCh             chan string
 	logLines          []string
 	nodeRows          rows
+	jobRows           rows
 	activityRows      rows
+	jobsRefreshing    bool
+	renderingJobs     bool
+	selectedJobID     string
 }
 
 type authentication struct {
@@ -260,6 +270,8 @@ func (a *application) create() error {
 			}},
 			Menu{Text: "配置", Items: []MenuItem{
 				Action{Text: "配置编辑…", OnTriggered: a.openConfig},
+				Separator{},
+				Action{AssignTo: &a.deleteNodeAction, Text: "删除选中节点…", OnTriggered: a.deleteSelectedNode},
 			}},
 			Menu{Text: "工具", Items: []MenuItem{
 				Action{AssignTo: &a.check, Text: "检查 MCP 接入", OnTriggered: a.checkMCP},
@@ -293,8 +305,8 @@ func (a *application) create() error {
 				LineEdit{AssignTo: &a.url, ReadOnly: true, CueBanner: "服务启动后显示地址"},
 				CheckBox{
 					AssignTo:    &a.remoteAuthBox,
-					Text:        "远程认证模式",
-					ToolTipText: "开启后跳板机断线不弹本地窗口，改由 AI 通过 authenticate_bastion 提交一次性动态码",
+					Text:        "允许 AI 提交跳板机动态码",
+					ToolTipText: "开启后跳板机断线不弹本地窗口，改由 AI 通过 authenticate_bastion 提交用户实时一次性动态码（仅本次运行生效，永久保存请在配置编辑中修改）",
 					OnCheckedChanged: func() {
 						if !a.syncingRemoteAuth {
 							a.setRemoteAuth(a.remoteAuthBox.Checked())
@@ -302,28 +314,53 @@ func (a *application) create() error {
 					},
 				},
 			}},
+			Label{AssignTo: &a.overviewBar, Text: " ", EllipsisMode: EllipsisEnd},
 			Label{AssignTo: &a.health, Text: " ", EllipsisMode: EllipsisEnd},
 			Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
 				Label{AssignTo: &a.recovery},
-				PushButton{AssignTo: &a.recover, Text: "重新验证", OnClicked: a.recoverBastion},
+				PushButton{AssignTo: &a.recover, Text: "输入验证", OnClicked: a.recoverBastion},
 			}},
 			HSplitter{Children: []Widget{
 				Composite{Layout: VBox{MarginsZero: true}, Children: []Widget{
-					Label{Text: "最近的 AI 操作"},
-					TableView{AssignTo: &a.activity, Model: &a.activityRows,
-						MinSize: Size{Height: 100}, MaxSize: Size{Height: 124},
-						Columns: []TableViewColumn{{Title: "时间", Width: 78}, {Title: "节点", Width: 100},
-							{Title: "操作", Width: 85}, {Title: "结果", Width: 100}},
-						OnCurrentIndexChanged: a.updateActions,
+					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
+						Label{Text: "我的受管任务（实验与租约）"},
+						HSpacer{},
+						PushButton{AssignTo: &a.refreshJobsButton, Text: "刷新任务", OnClicked: a.refreshJobs},
+						PushButton{AssignTo: &a.inspectJobButton, Text: "查看原因", OnClicked: a.inspectSelectedJob},
+						PushButton{AssignTo: &a.stopJobButton, Text: "停止并验卡", OnClicked: a.stopSelectedJob},
+					}},
+					TableView{
+						AssignTo: &a.jobTable, Model: &a.jobRows,
+						MinSize: Size{Height: 110}, LastColumnStretched: true,
+						Columns: []TableViewColumn{
+							{Title: "任务 / 实验", Width: 130},
+							{Title: "物理机", Width: 76},
+							{Title: "卡号", Width: 56},
+							{Title: "状态", Width: 78, StyleCell: a.styleJobState},
+							{Title: "剩余时间", Width: 76},
+							{Title: "归属", Width: 64},
+						},
+						OnCurrentIndexChanged: a.onJobSelectionChanged,
+						OnItemActivated:       a.inspectSelectedJob,
 					},
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
-						PushButton{AssignTo: &a.inspect, Text: "查看节点状态", OnClicked: a.inspectActivity},
+						Label{Text: "最近的 AI 操作"},
 						HSpacer{},
-						PushButton{AssignTo: &a.panelToggle, Text: "收起节点状态", OnClicked: func() {
+						PushButton{AssignTo: &a.inspect, Text: "查看节点", OnClicked: a.inspectActivity},
+						PushButton{AssignTo: &a.logToggle, Text: "展开诊断日志", OnClicked: func() {
+							a.showLogPanel(!a.logView.Visible())
+						}},
+						PushButton{AssignTo: &a.panelToggle, Text: "收起节点", OnClicked: func() {
 							a.showNodePanel(!a.nodePanel.Visible())
 						}},
 					}},
-					TextEdit{AssignTo: &a.logView, ReadOnly: true, VScroll: true, MinSize: Size{Height: 145}},
+					TableView{AssignTo: &a.activity, Model: &a.activityRows,
+						MinSize: Size{Height: 84}, MaxSize: Size{Height: 116},
+						Columns: []TableViewColumn{{Title: "时间", Width: 74}, {Title: "节点", Width: 96},
+							{Title: "操作", Width: 85}, {Title: "结果", Width: 96}},
+						OnCurrentIndexChanged: a.updateActions,
+					},
+					TextEdit{AssignTo: &a.logView, ReadOnly: true, VScroll: true, Visible: false, MinSize: Size{Height: 110}},
 				}},
 				Composite{AssignTo: &a.nodePanel, Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 480}, Children: []Widget{
 					Composite{Layout: HBox{MarginsZero: true}, Children: []Widget{
@@ -351,7 +388,6 @@ func (a *application) create() error {
 						PushButton{AssignTo: &a.testAll, Text: "测试全部", OnClicked: func() { a.operate("测试全部", a.backend.TestAll) }},
 						PushButton{AssignTo: &a.testNode, Text: "测试选中", OnClicked: func() { a.operateNode(false) }},
 						PushButton{AssignTo: &a.reconnect, Text: "重连选中", OnClicked: func() { a.operateNode(true) }},
-						PushButton{AssignTo: &a.deleteNode, Text: "删除选中", OnClicked: a.deleteSelectedNode},
 						PushButton{Text: "配置免密…", OnClicked: a.openSSHKeySetup},
 					}},
 					Label{AssignTo: &a.actionResult, Text: " ", EllipsisMode: EllipsisEnd},
@@ -658,6 +694,51 @@ func (a *application) render(next Status) {
 	if selected != "" && a.selectedNode() != selected {
 		a.selectNode(selected)
 	}
+	if a.overviewBar != nil {
+		setLabelTextNoLayout(a.overviewBar, formatMainOverview(next))
+	}
+	if a.jobTable != nil {
+		wantJobID := a.selectedJobID
+		if wantJobID == "" {
+			if idx := a.jobTable.CurrentIndex(); idx >= 0 && idx < len(a.data.Jobs) {
+				wantJobID = a.data.Jobs[idx].JobID
+			}
+		}
+		now := time.Now()
+		jobTableRows := make([][]string, 0, len(next.Jobs))
+		for _, j := range next.Jobs {
+			title := j.JobID
+			if strings.TrimSpace(j.Question) != "" {
+				title = j.Question + " (" + j.JobID + ")"
+			}
+			jobTableRows = append(jobTableRows, []string{
+				title,
+				j.PhysicalHost,
+				formatJobGPUs(j.GPUIDs),
+				formatJobStateLabel(j),
+				formatJobRemaining(j, now),
+				j.Owner,
+			})
+		}
+		if len(jobTableRows) == 0 {
+			jobTableRows = append(jobTableRows, []string{"暂无受管任务（点「刷新任务」从远端同步）", "", "", "", "", ""})
+		}
+		targetIdx, nextJobID := resolveSelectedJobIndex(next.Jobs, wantJobID)
+		a.selectedJobID = nextJobID
+		prevRenderingJobs := a.renderingJobs
+		a.renderingJobs = true
+		if a.jobRows.set(jobTableRows) {
+			forceTableRepaint(a.jobTable)
+		}
+		if targetIdx >= 0 && targetIdx < len(next.Jobs) {
+			if a.jobTable.CurrentIndex() != targetIdx {
+				_ = a.jobTable.SetCurrentIndex(targetIdx)
+			}
+		} else if a.jobTable.CurrentIndex() != -1 {
+			_ = a.jobTable.SetCurrentIndex(-1)
+		}
+		a.renderingJobs = prevRenderingJobs
+	}
 	activities := make([][]string, 0, len(next.Activity))
 	for _, action := range next.Activity {
 		activities = append(activities, []string{action.At.Format("15:04:05"), action.Alias, action.Action, action.Result})
@@ -741,7 +822,7 @@ func gpuText(node Node) string {
 		return "—"
 	}
 	if node.GPUKnown && node.GPUTotal > 0 {
-		ratio := fmt.Sprintf("%d/%d", node.GPUAvailable, node.GPUTotal)
+		ratio := formatSummaryCardRatio(node)
 		if label := gpuVendorLabel(node.GPUVendor); label != "" {
 			return label + " " + ratio
 		}
@@ -755,7 +836,12 @@ func gpuTextHasZeroAvail(text string) bool {
 	if len(fields) == 0 {
 		return false
 	}
-	return strings.HasPrefix(fields[len(fields)-1], "0/")
+	for _, f := range fields {
+		if strings.HasPrefix(f, "0/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *application) styleGPU(style *walk.CellStyle) {
@@ -764,6 +850,10 @@ func (a *application) styleGPU(style *walk.CellStyle) {
 		return
 	}
 	text := a.nodeRows.items[row][3]
+	if strings.Contains(text, "未知") {
+		style.TextColor = walk.RGB(154, 103, 0)
+		return
+	}
 	if strings.Contains(text, "/") {
 		if gpuTextHasZeroAvail(text) {
 			style.TextColor = walk.RGB(173, 41, 47)
@@ -936,13 +1026,255 @@ func (a *application) setRemoteAuth(enabled bool) {
 	a.refresh()
 }
 
+func formatMainOverview(s Status) string {
+	if s.ConfigIsExample {
+		return "首次使用提示：尚未创建 config.toml — 请点击「配置 → 配置编辑…」连通第一台机器并保存"
+	}
+	var connected, needAuth, runningJobs, pendingJobs int
+	for _, n := range s.Nodes {
+		if n.Access == "denied" {
+			continue
+		}
+		if n.Connection == "connected" || n.Connection == "via-bastion" {
+			connected++
+		} else if n.Detail == "bastion disconnected" || n.Detail == "waiting for password" {
+			needAuth++
+		}
+	}
+	for _, j := range s.Jobs {
+		if j.State == "cleanup_pending" || j.LeaseState == "cleanup_pending" || j.OwnershipMismatch {
+			pendingJobs++
+		} else if j.LeaseState != "released" {
+			runningJobs++
+		}
+	}
+	return fmt.Sprintf("已连接 %d 台   ·   待认证 %d 台   ·   运行任务 %d 个   ·   待清理 %d 个", connected, needAuth, runningJobs, pendingJobs)
+}
+
+func formatJobGPUs(ids []int) string {
+	if len(ids) == 0 {
+		return "—"
+	}
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.Itoa(id)
+	}
+	return strings.Join(parts, ",")
+}
+
+func formatJobStateLabel(j ManagedJob) string {
+	switch {
+	case j.OwnershipMismatch:
+		return "所有权冲突"
+	case j.State == "cleanup_pending" || j.LeaseState == "cleanup_pending":
+		return "等待释放"
+	case j.LeaseState == "released":
+		switch j.State {
+		case "completed":
+			return "已完成"
+		case "failed":
+			return "已失败"
+		default:
+			return "已停止"
+		}
+	case j.State == "starting":
+		return "启动中"
+	case j.State == "stopping":
+		return "停止中"
+	default:
+		return "运行中"
+	}
+}
+
+func formatJobRemaining(j ManagedJob, now time.Time) string {
+	if j.LeaseState == "released" {
+		return "已释放"
+	}
+	if j.ExpiresAt == "" {
+		return "—"
+	}
+	exp, err := time.Parse(time.RFC3339, j.ExpiresAt)
+	if err != nil {
+		return "—"
+	}
+	rem := exp.Sub(now)
+	if rem <= 0 {
+		return "已超时"
+	}
+	if rem < time.Minute {
+		return "<1 分钟"
+	}
+	mins := int(rem / time.Minute)
+	if mins < 60 {
+		return fmt.Sprintf("%d 分钟", mins)
+	}
+	return fmt.Sprintf("%dh%dm", mins/60, mins%60)
+}
+
+func (a *application) styleJobState(style *walk.CellStyle) {
+	row := style.Row()
+	if row < 0 || row >= len(a.jobRows.items) || len(a.jobRows.items[row]) <= 3 {
+		return
+	}
+	switch a.jobRows.items[row][3] {
+	case "运行中", "已完成":
+		style.TextColor = walk.RGB(22, 114, 53)
+	case "等待释放", "所有权冲突", "已失败":
+		style.TextColor = walk.RGB(173, 41, 47)
+	case "启动中", "停止中":
+		style.TextColor = walk.RGB(191, 135, 0)
+	}
+}
+
+func resolveSelectedJobIndex(jobs []ManagedJob, selectedID string) (int, string) {
+	if len(jobs) == 0 {
+		return -1, ""
+	}
+	if selectedID != "" {
+		for i, j := range jobs {
+			if j.JobID == selectedID {
+				return i, j.JobID
+			}
+		}
+	}
+	return -1, ""
+}
+
+func (a *application) onJobSelectionChanged() {
+	if a.renderingJobs {
+		return
+	}
+	if a.jobTable != nil {
+		idx := a.jobTable.CurrentIndex()
+		if idx >= 0 && idx < len(a.data.Jobs) {
+			a.selectedJobID = a.data.Jobs[idx].JobID
+		} else {
+			a.selectedJobID = ""
+		}
+	}
+	a.updateActions()
+}
+
+func (a *application) selectedJob() *ManagedJob {
+	if a.jobTable == nil {
+		return nil
+	}
+	if a.selectedJobID != "" {
+		for _, j := range a.data.Jobs {
+			if j.JobID == a.selectedJobID {
+				copyJob := j
+				return &copyJob
+			}
+		}
+	}
+	idx := a.jobTable.CurrentIndex()
+	if idx < 0 || idx >= len(a.data.Jobs) {
+		return nil
+	}
+	j := a.data.Jobs[idx]
+	return &j
+}
+
+func (a *application) refreshJobs() {
+	if a.jobsRefreshing || a.state() != "running" {
+		return
+	}
+	a.jobsRefreshing = true
+	a.updateActions()
+	go func() {
+		ctx, cancel := context.WithTimeout(a.ctx, 30*time.Second)
+		defer cancel()
+		summary, err := a.backend.RefreshJobs(ctx)
+		a.dispatch(func() {
+			a.jobsRefreshing = false
+			if err != nil {
+				a.log("刷新受管任务失败: " + err.Error())
+			} else {
+				a.log("刷新受管任务: " + summary)
+			}
+			a.refresh()
+		})
+	}()
+}
+
+func (a *application) inspectSelectedJob() {
+	j := a.selectedJob()
+	if j == nil {
+		return
+	}
+	lines := []string{
+		fmt.Sprintf("任务 ID：%s", j.JobID),
+		fmt.Sprintf("物理宿主机：%s   |   卡号：%s   |   归属：%s", j.PhysicalHost, formatJobGPUs(j.GPUIDs), j.Owner),
+		fmt.Sprintf("状态：%s（state=%s, lease=%s）", formatJobStateLabel(*j), j.State, j.LeaseState),
+		fmt.Sprintf("TTL 截止：%s   |   自动回收保障：%t", j.ExpiresAt, j.AutoReclaimSupported),
+	}
+	if strings.TrimSpace(j.Question) != "" {
+		lines = append(lines, "实验问题："+j.Question)
+	}
+	if j.OwnershipMismatch {
+		lines = append(lines, "⚠ 所有权不匹配：容器已被重建或替换，系统已拒绝误杀。")
+	}
+	if strings.TrimSpace(j.CleanupError) != "" {
+		lines = append(lines, "待清理原因："+j.CleanupError)
+	}
+	walk.MsgBox(a.window, "任务详情 — "+j.JobID, strings.Join(lines, "\n"), walk.MsgBoxOK|walk.MsgBoxIconInformation)
+}
+
+func (a *application) stopSelectedJob() {
+	j := a.selectedJob()
+	if j == nil || a.state() != "running" || j.LeaseState == "released" {
+		return
+	}
+	if walk.MsgBox(a.window, "停止受管任务", fmt.Sprintf("停止 %s 上的任务 %s（卡 %s）并校验释卡？", j.PhysicalHost, j.JobID, formatJobGPUs(j.GPUIDs)),
+		walk.MsgBoxYesNo|walk.MsgBoxIconWarning) != walk.DlgCmdYes {
+		return
+	}
+	host, jobID := j.PhysicalHost, j.JobID
+	a.operate("停止任务 "+jobID, func(ctx context.Context) (string, error) {
+		return a.backend.StopJob(ctx, host, jobID)
+	})
+}
+
+func (a *application) showLogPanel(visible bool) {
+	if a.logView == nil {
+		return
+	}
+	a.logView.SetVisible(visible)
+	if a.logToggle != nil {
+		if visible {
+			_ = a.logToggle.SetText("收起诊断日志")
+		} else {
+			_ = a.logToggle.SetText("展开诊断日志")
+		}
+	}
+}
+
+func remoteAuthCheckboxLabel(enabled, override bool) string {
+	switch {
+	case enabled && override:
+		return "允许 AI 提交跳板机动态码（本次运行）"
+	case enabled:
+		return "允许 AI 提交跳板机动态码（已写入配置）"
+	case override:
+		return "允许 AI 提交跳板机动态码（本次已关闭）"
+	default:
+		return "允许 AI 提交跳板机动态码"
+	}
+}
+
 func (a *application) updateActions() {
 	if a.status == nil || a.nodeTable == nil || a.activity == nil {
 		return
 	}
 	a.syncingRemoteAuth = true
-	if a.remoteAuthBox != nil && a.remoteAuthBox.Checked() != a.data.RemoteAuth {
-		a.remoteAuthBox.SetChecked(a.data.RemoteAuth)
+	if a.remoteAuthBox != nil {
+		if a.remoteAuthBox.Checked() != a.data.RemoteAuth {
+			a.remoteAuthBox.SetChecked(a.data.RemoteAuth)
+		}
+		wantLabel := remoteAuthCheckboxLabel(a.data.RemoteAuth, a.data.RemoteAuthOverride)
+		if a.remoteAuthBox.Text() != wantLabel {
+			_ = a.remoteAuthBox.SetText(wantLabel)
+		}
 	}
 	if a.remoteAuthAction != nil && a.remoteAuthAction.Checked() != a.data.RemoteAuth {
 		_ = a.remoteAuthAction.SetChecked(a.data.RemoteAuth)
@@ -981,10 +1313,20 @@ func (a *application) updateActions() {
 		a.testAll.SetEnabled(running && len(a.data.Nodes) > 0 && !a.nodeBusy)
 		a.testNode.SetEnabled(aliasActive)
 		a.reconnect.SetEnabled(aliasActive)
-		if a.deleteNode != nil {
-			a.deleteNode.SetEnabled(nodeSelected)
+		if a.deleteNodeAction != nil {
+			_ = a.deleteNodeAction.SetEnabled(nodeSelected)
 		}
 		a.inspect.SetEnabled(a.activity.CurrentIndex() >= 0)
+	}
+	if a.refreshJobsButton != nil {
+		a.refreshJobsButton.SetEnabled(running && !a.jobsRefreshing)
+	}
+	if a.inspectJobButton != nil {
+		selJob := a.selectedJob()
+		a.inspectJobButton.SetEnabled(selJob != nil)
+		if a.stopJobButton != nil {
+			a.stopJobButton.SetEnabled(running && !a.nodeBusy && selJob != nil && selJob.LeaseState != "released")
+		}
 	}
 	if a.refreshGPUButton != nil {
 		a.refreshGPUButton.SetEnabled(running && len(a.data.Nodes) > 0 && !a.gpuRefreshing)
@@ -1014,9 +1356,14 @@ func (a *application) updateActions() {
 			_ = a.recover.SetText("输入验证")
 			_ = a.recovery.SetText("等待连接认证")
 		} else if down != nil && running {
-			_ = a.recover.SetText("重新验证")
 			names := strings.Join(down.Affected, "、")
-			_ = a.recovery.SetText(fmt.Sprintf("跳板机 %s 未连接。受影响节点: %s", down.Name, names))
+			if a.data.RemoteAuth {
+				_ = a.recover.SetText("本地输入动态码")
+				_ = a.recovery.SetText(fmt.Sprintf("跳板机 %s 待认证（允许 AI 通过 authenticate_bastion 提交动态码；受影响：%s）", down.Name, names))
+			} else {
+				_ = a.recover.SetText("输入验证")
+				_ = a.recovery.SetText(fmt.Sprintf("跳板机 %s 未连接（受影响节点：%s）", down.Name, names))
+			}
 		} else {
 			_ = a.recovery.SetText("")
 		}
@@ -1118,7 +1465,7 @@ func (a *application) updateNodeDetail() {
 		}
 		if n.Access != "denied" && n.Connection != "offline" {
 			if n.GPUKnown && n.GPUTotal > 0 {
-				line := fmt.Sprintf("\r\n%s %d/%d 可用 · 更新 %s", gpuDetailPrefix(n.GPUVendor), n.GPUAvailable, n.GPUTotal, n.GPUUpdatedAt.Format("15:04:05"))
+				line := "\r\n" + formatNodeGPUDetailLine(n)
 				if n.GPUFromHost != "" {
 					line += "（复用 " + n.GPUFromHost + "）"
 				}
@@ -1325,7 +1672,7 @@ func probeMCP(ctx context.Context, url string) (string, error) {
 	if _, found := discovery.Capabilities.Extensions["io.modelcontextprotocol/skills"]; found {
 		skills = "Skills 扩展已启用"
 	}
-	return fmt.Sprintf("MCP 接入正常。%d 个工具。%s。", len(tools.Tools), skills), nil
+	return fmt.Sprintf("本地 MCP 服务正常，已发现 %d 个工具（%s）。", len(tools.Tools), skills), nil
 }
 
 func (a *application) copy(text string) {

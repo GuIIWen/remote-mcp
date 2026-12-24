@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pelletier/go-toml/v2"
 
 	"remote-mcp/go-mvp/desktop"
@@ -100,6 +102,51 @@ func newDesktopBackend(ctx context.Context, configFile, listen string, timeout t
 	return b
 }
 
+func isExampleConfigPath(p string) bool {
+	return strings.EqualFold(filepath.Base(strings.TrimSpace(p)), "config.example.toml")
+}
+
+// resolveWritableConfigTarget ensures no config write entrypoint can ever overwrite config.example.toml.
+// If currentPath targets config.example.toml, writes are redirected to sibling config.toml.
+func resolveWritableConfigTarget(currentPath string) (readPath, writePath string, redirected bool) {
+	if isExampleConfigPath(currentPath) {
+		writePath = filepath.Join(filepath.Dir(currentPath), "config.toml")
+		if _, err := os.Stat(writePath); err == nil {
+			return writePath, writePath, true
+		}
+		return currentPath, writePath, true
+	}
+	writePath = currentPath
+	if _, err := os.Stat(writePath); errors.Is(err, os.ErrNotExist) {
+		examplePath := filepath.Join(filepath.Dir(currentPath), "config.example.toml")
+		if _, exErr := os.Stat(examplePath); exErr == nil {
+			return examplePath, writePath, false
+		}
+	}
+	return currentPath, writePath, false
+}
+
+func (b *desktopBackend) adoptWritableConfig(writePath string) {
+	b.mu.Lock()
+	changed := b.configFile != writePath
+	b.configFile = writePath
+	if changed {
+		b.offlineCatalog = skillsFor(writePath, func() SkillsConfig {
+			cfg, err := loadConfig(writePath)
+			if err != nil {
+				return SkillsConfig{}
+			}
+			return cfg.Skills
+		})
+	}
+	b.mu.Unlock()
+	if changed {
+		if service := b.current(); service != nil {
+			service.tools.configFile = writePath
+		}
+	}
+}
+
 func (b *desktopBackend) Start(prompt desktop.PromptFunc, logf func(string)) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -110,6 +157,9 @@ func (b *desktopBackend) Start(prompt desktop.PromptFunc, logf func(string)) (st
 		default:
 			return "", errors.New("MCP 服务已在运行")
 		}
+	}
+	if _, statErr := os.Stat(b.configFile); errors.Is(statErr, os.ErrNotExist) {
+		return "", fmt.Errorf("尚未创建 %s，请先点击「配置 → 配置编辑…」配置至少一台节点并保存", filepath.Base(b.configFile))
 	}
 	service, err := startService(b.parent, b.configFile, b.listen, b.timeout, b.lazy, PromptFunc(prompt), logf)
 	if err != nil {
@@ -153,14 +203,24 @@ func (b *desktopBackend) CurrentPort() int {
 func (b *desktopBackend) SetPort(port int) (string, error) {
 	b.saveMu.Lock()
 	defer b.saveMu.Unlock()
-	if err := updateConfigPort(b.configFile, port); err != nil {
+	b.mu.Lock()
+	cfgFile := b.configFile
+	b.mu.Unlock()
+	readPath, writePath, redirected := resolveWritableConfigTarget(cfgFile)
+	if err := updateConfigPortFrom(readPath, writePath, port); err != nil {
 		return "", err
+	}
+	if redirected {
+		b.adoptWritableConfig(writePath)
 	}
 	b.mu.Lock()
 	if b.listen != "" {
 		b.listen = fmt.Sprintf("127.0.0.1:%d", port)
 	}
 	b.mu.Unlock()
+	if redirected {
+		return fmt.Sprintf("已将监听端口修改为 %d 并保存到 config.toml（示例模板保持原样，重启应用后生效）", port), nil
+	}
 	return fmt.Sprintf("已将监听端口修改为 %d（重启应用后生效）", port), nil
 }
 
@@ -168,22 +228,36 @@ func (b *desktopBackend) CurrentGPUPollInterval() int {
 	if service := b.current(); service != nil {
 		return int(service.tools.pool.GPUPollInterval() + 0.5)
 	}
-	return resolveConfiguredGPUPollInterval(b.configFile)
+	b.mu.Lock()
+	cfgFile := b.configFile
+	b.mu.Unlock()
+	return resolveConfiguredGPUPollInterval(cfgFile)
 }
 
 func (b *desktopBackend) SetGPUPollInterval(seconds int) (string, error) {
 	b.saveMu.Lock()
 	defer b.saveMu.Unlock()
-	if err := updateConfigGPUPollInterval(b.configFile, seconds); err != nil {
+	b.mu.Lock()
+	cfgFile := b.configFile
+	b.mu.Unlock()
+	readPath, writePath, redirected := resolveWritableConfigTarget(cfgFile)
+	if err := updateConfigGPUPollIntervalFrom(readPath, writePath, seconds); err != nil {
 		return "", err
+	}
+	if redirected {
+		b.adoptWritableConfig(writePath)
 	}
 	if service := b.current(); service != nil {
 		service.tools.pool.SetGPUPollInterval(float64(seconds))
 	}
-	if seconds == 0 {
-		return "已关闭卡状态自动刷新（立即生效）", nil
+	suffix := "（立即生效）"
+	if redirected {
+		suffix = "（已保存到 config.toml，示例模板保持原样，立即生效）"
 	}
-	return fmt.Sprintf("已将卡状态自动刷新间隔设为 %s（立即生效）", formatGPUPollInterval(seconds)), nil
+	if seconds == 0 {
+		return "已关闭卡状态自动刷新" + suffix, nil
+	}
+	return fmt.Sprintf("已将卡状态自动刷新间隔设为 %s%s", formatGPUPollInterval(seconds), suffix), nil
 }
 
 func formatGPUPollInterval(seconds int) string {
@@ -228,6 +302,124 @@ func formatGPUPollSummary(summary GPUPollSummary) string {
 	return strings.Join(parts, " · ")
 }
 
+func syncDesktopHostLeases(ctx context.Context, service *runningService, targetAlias string) {
+	if service == nil {
+		return
+	}
+	cfg := service.tools.pool.Snapshot()
+	mgr := service.tools.jobMgr()
+	var hosts []string
+	if strings.TrimSpace(targetAlias) != "" {
+		if g, ok := resolvePhysicalHostGroup(cfg, targetAlias); ok && g.HasHostAlias {
+			hosts = append(hosts, g.PhysicalHost)
+		}
+	} else {
+		for _, g := range normalizePhysicalHosts(cfg) {
+			if g.HasHostAlias {
+				hosts = append(hosts, g.PhysicalHost)
+			}
+		}
+	}
+	if len(hosts) == 0 {
+		return
+	}
+	sem := make(chan struct{}, fleetRefreshWorkers)
+	var wg sync.WaitGroup
+	for _, h := range hosts {
+		wg.Add(1)
+		go func(host string) {
+			defer wg.Done()
+			if err := take(ctx, sem); err != nil {
+				return
+			}
+			defer func() { <-sem }()
+			syncCtx, cancel := context.WithTimeout(withNoPrompt(ctx), fleetLeaseSyncTimeout)
+			defer cancel()
+			_ = mgr.syncHostLeases(syncCtx, host)
+		}(h)
+	}
+	wg.Wait()
+}
+
+func formatDesktopGPURefreshSummary(service *runningService, summary GPUPollSummary) string {
+	if service == nil {
+		return formatGPUPollSummary(summary)
+	}
+	snapCfg, gpuMap := service.tools.pool.gpuStatusSnapshot()
+	mgr := service.tools.jobMgr()
+	now := mgr.currentTime()
+	staleAfter := fleetStaleThreshold(snapCfg.Daemon.GPUPollInterval)
+
+	type vendorAgg struct {
+		nodes, cand, blocked, unknown, total int
+	}
+	var hygon, nv, other vendorAgg
+	for _, g := range normalizePhysicalHosts(snapCfg) {
+		st := selectGroupGPUStatus(snapCfg, g, gpuMap)
+		if !st.Known || st.Total <= 0 {
+			continue
+		}
+		pk := g.Key.stringKey()
+		leaseMap := mgr.cardLeasesForHost(pk)
+		leaseSyncedAt, hasLeaseSync := mgr.leaseSyncedAt(pk)
+		_, leaseFailed := mgr.leaseSyncFailed(pk)
+		eval := evaluateHostGPU(st, now, staleAfter, leaseMap, leaseSyncedAt, hasLeaseSync, leaseFailed)
+
+		var dst *vendorAgg
+		switch st.Vendor {
+		case gpuVendorHygon:
+			dst = &hygon
+		case gpuVendorNV:
+			dst = &nv
+		default:
+			dst = &other
+		}
+		dst.nodes++
+		dst.total += st.Total
+		if len(eval.Cards) == st.Total {
+			dst.cand += len(eval.CandidateGPUIDs)
+			dst.blocked += len(eval.BlockedGPUIDs)
+			dst.unknown += len(eval.UnknownGPUIDs)
+		} else {
+			dst.unknown += st.Total
+		}
+	}
+
+	formatBucket := func(label string, a vendorAgg) string {
+		if a.unknown > 0 {
+			if a.cand == 0 && a.blocked == 0 {
+				return fmt.Sprintf("%s 未知/%d（%d 节点）", label, a.total, a.nodes)
+			}
+			return fmt.Sprintf("%s 可候选 %d/%d · 未知 %d（%d 节点）", label, a.cand, a.total, a.unknown, a.nodes)
+		}
+		return fmt.Sprintf("%s 可候选 %d/%d（%d 节点）", label, a.cand, a.total, a.nodes)
+	}
+
+	var parts []string
+	if hygon.nodes > 0 {
+		parts = append(parts, formatBucket("DCU", hygon))
+	}
+	if nv.nodes > 0 {
+		parts = append(parts, formatBucket("NV", nv))
+	}
+	if other.nodes > 0 {
+		parts = append(parts, formatBucket("其他", other))
+	}
+	if len(parts) == 0 {
+		parts = append(parts, "有卡节点 0")
+	}
+	if summary.NoCards > 0 {
+		parts = append(parts, fmt.Sprintf("无卡 %d", summary.NoCards))
+	}
+	if summary.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("失败 %d", summary.Failed))
+	}
+	if summary.Skipped > 0 {
+		parts = append(parts, fmt.Sprintf("跳过 %d", summary.Skipped))
+	}
+	return strings.Join(parts, " · ")
+}
+
 func (b *desktopBackend) RefreshGPU(ctx context.Context) (string, error) {
 	service := b.current()
 	if service == nil {
@@ -241,7 +433,8 @@ func (b *desktopBackend) RefreshGPU(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return formatGPUPollSummary(summary), nil
+	syncDesktopHostLeases(ctx, service, "")
+	return formatDesktopGPURefreshSummary(service, summary), nil
 }
 
 func (b *desktopBackend) RefreshNodeGPU(ctx context.Context, alias string) (string, error) {
@@ -257,6 +450,7 @@ func (b *desktopBackend) RefreshNodeGPU(ctx context.Context, alias string) (stri
 	if err != nil {
 		return "", err
 	}
+	syncDesktopHostLeases(ctx, service, target)
 	if st.Total == 0 {
 		return fmt.Sprintf("%s 无加速卡", target), nil
 	}
@@ -267,7 +461,22 @@ func (b *desktopBackend) RefreshNodeGPU(ctx context.Context, alias string) (stri
 	case gpuVendorNV:
 		label = "NV"
 	}
-	return fmt.Sprintf("%s %s %d/%d 可用", target, label, st.Available, st.Total), nil
+	cfg := service.tools.pool.Snapshot()
+	mgr := service.tools.jobMgr()
+	var leaseMap map[int]cardLeaseInfo
+	var leaseSyncedAt time.Time
+	var hasLeaseSync, leaseFailed bool
+	if g, ok := resolvePhysicalHostGroup(cfg, target); ok {
+		pk := g.Key.stringKey()
+		leaseMap = mgr.cardLeasesForHost(pk)
+		leaseSyncedAt, hasLeaseSync = mgr.leaseSyncedAt(pk)
+		_, leaseFailed = mgr.leaseSyncFailed(pk)
+	}
+	eval := evaluateHostGPU(st, mgr.currentTime(), fleetStaleThreshold(cfg.Daemon.GPUPollInterval), leaseMap, leaseSyncedAt, hasLeaseSync, leaseFailed)
+	if len(eval.UnknownGPUIDs) > 0 {
+		return fmt.Sprintf("%s %s 共 %d 卡（可候选 %d / 占用 %d / 未知 %d）", target, label, st.Total, len(eval.CandidateGPUIDs), len(eval.BlockedGPUIDs), len(eval.UnknownGPUIDs)), nil
+	}
+	return fmt.Sprintf("%s %s %d/%d 可候选", target, label, len(eval.CandidateGPUIDs), st.Total), nil
 }
 
 func (b *desktopBackend) InstallClient(target string) (string, error) {
@@ -317,34 +526,77 @@ func (b *desktopBackend) current() *runningService {
 func (b *desktopBackend) Status() desktop.Status {
 	b.mu.Lock()
 	remoteAuth := b.remoteAuth
+	remoteAuthOverride := b.remoteAuthOverride
+	cfgFile := b.configFile
 	b.mu.Unlock()
+	_, statErr := os.Stat(cfgFile)
 	status := desktop.Status{
-		State:          "stopped",
-		RemoteAuth:     remoteAuth,
-		GPUPollSeconds: resolveConfiguredGPUPollInterval(b.configFile),
+		State:              "stopped",
+		RemoteAuth:         remoteAuth,
+		RemoteAuthOverride: remoteAuthOverride,
+		ConfigIsExample:    isExampleConfigPath(cfgFile) || errors.Is(statErr, os.ErrNotExist),
+		GPUPollSeconds:     resolveConfiguredGPUPollInterval(cfgFile),
 	}
 	service := b.current()
 	if service == nil {
+		if cfg, err := loadConfig(cfgFile); err == nil {
+			status.Jobs = toDesktopJobs(loadSummaryJobsForDisplay(cfg))
+		}
 		return status
 	}
 	status.State = "running"
 	status.URL = service.url
 	status.RemoteAuth = service.tools.pool.RemoteAuth()
 	status.GPUPollSeconds = int(service.tools.pool.GPUPollInterval() + 0.5)
+	snapCfg, gpuMap := service.tools.pool.gpuStatusSnapshot()
+	mgr := service.tools.jobMgr()
+	now := mgr.currentTime()
+	staleAfter := fleetStaleThreshold(snapCfg.Daemon.GPUPollInterval)
 	for _, row := range service.tools.pool.Status() {
 		if row.Kind == "bastion" {
 			status.Bastions = append(status.Bastions, desktop.Bastion{
 				Name: row.Alias, Connected: row.State == "connected", ConnectedAt: row.ConnectedAt, Detail: row.Detail,
 			})
 		} else {
-			cards := make([]desktop.GPUCard, len(row.GPU.Cards))
-			for i, c := range row.GPU.Cards {
-				cards[i] = desktop.GPUCard{
-					Index: c.Index, UsedMiB: c.UsedMiB, TotalMiB: c.TotalMiB, UsedPct: c.UsedPct, Free: c.Free,
+			gpuSt := row.GPU
+			var leaseMap map[int]cardLeaseInfo
+			var leaseSyncedAt time.Time
+			var hasLeaseSync, leaseFailed bool
+			if g, ok := resolvePhysicalHostGroup(snapCfg, row.Alias); ok {
+				pk := g.Key.stringKey()
+				leaseMap = mgr.cardLeasesForHost(pk)
+				leaseSyncedAt, hasLeaseSync = mgr.leaseSyncedAt(pk)
+				_, leaseFailed = mgr.leaseSyncFailed(pk)
+				groupSt := selectGroupGPUStatus(snapCfg, g, gpuMap)
+				if groupSt.Known || groupSt.Error != "" || !groupSt.UpdatedAt.IsZero() {
+					fromHost := row.GPU.FromHost
+					gpuSt = groupSt
+					if fromHost != "" {
+						gpuSt.FromHost = fromHost
+					}
 				}
 			}
-			procs := make([]desktop.GPUProcess, len(row.GPU.Processes))
-			for i, pr := range row.GPU.Processes {
+			eval := evaluateHostGPU(gpuSt, now, staleAfter, leaseMap, leaseSyncedAt, hasLeaseSync, leaseFailed)
+			evalByIdx := make(map[int]evaluatedCard, len(eval.Cards))
+			for _, ec := range eval.Cards {
+				evalByIdx[ec.GPUIndex] = ec
+			}
+			cards := make([]desktop.GPUCard, len(gpuSt.Cards))
+			for i, c := range gpuSt.Cards {
+				dc := desktop.GPUCard{
+					Index: c.Index, UsedMiB: c.UsedMiB, TotalMiB: c.TotalMiB, UsedPct: c.UsedPct, Free: c.Free,
+				}
+				if ec, ok := evalByIdx[c.Index]; ok {
+					dc.State = ec.State
+					dc.LeaseState = ec.LeaseState
+					dc.ManagedJobID = ec.ManagedJobID
+					dc.LeaseOwner = ec.LeaseOwner
+					dc.UnknownReason = ec.UnknownReason
+				}
+				cards[i] = dc
+			}
+			procs := make([]desktop.GPUProcess, len(gpuSt.Processes))
+			for i, pr := range gpuSt.Processes {
 				procs[i] = desktop.GPUProcess{
 					PID: pr.PID, Cards: slices.Clone(pr.Cards), UsedMiB: pr.UsedMiB,
 					User: pr.User, OSUser: pr.OSUser, Container: pr.Container,
@@ -354,9 +606,16 @@ func (b *desktopBackend) Status() desktop.Status {
 			status.Nodes = append(status.Nodes, desktop.Node{
 				Alias: row.Alias, Route: row.Via, Bastion: row.Bastion, Connection: row.State,
 				Access: row.Access, Detail: row.Detail, ConnectedAt: row.ConnectedAt, ProbeAt: row.Probe.at, ProbeTook: row.Probe.elapsed,
-				GPUKnown: row.GPU.Known, GPUVendor: row.GPU.Vendor, GPUAvailable: row.GPU.Available, GPUTotal: row.GPU.Total,
-				GPUUpdatedAt: row.GPU.UpdatedAt, GPUError: row.GPU.Error, GPUFromHost: row.GPU.FromHost,
-				GPUCards: cards, GPUProcesses: procs,
+				GPUKnown: gpuSt.Known, GPUVendor: gpuSt.Vendor, GPUAvailable: gpuSt.Available, GPUTotal: gpuSt.Total,
+				GPUUpdatedAt: gpuSt.UpdatedAt, GPUError: gpuSt.Error, GPUFromHost: gpuSt.FromHost,
+				GPUProcessIncomplete: gpuSt.ProcessProbeIncomplete,
+				GPUFreshness:         eval.FreshnessState,
+				GPULeaseState:        eval.LeaseStateSummary,
+				GPUCandidateCount:    len(eval.CandidateGPUIDs),
+				GPUBlockedCount:      len(eval.BlockedGPUIDs),
+				GPUUnknownCount:      len(eval.UnknownGPUIDs),
+				GPUTruthEvaluated:    gpuSt.Known && len(gpuSt.Cards) > 0,
+				GPUCards:             cards, GPUProcesses: procs,
 			})
 		}
 	}
@@ -367,6 +626,11 @@ func (b *desktopBackend) Status() desktop.Status {
 			}
 		}
 	}
+	liveJobs := service.tools.jobMgr().snapshotJobs()
+	if len(liveJobs) == 0 {
+		liveJobs = loadSummaryJobsForDisplay(service.tools.pool.Snapshot())
+	}
+	status.Jobs = toDesktopJobs(liveJobs)
 	for _, row := range service.tools.recentActivity() {
 		detail := ""
 		if row.Status == "结果未知" {
@@ -377,6 +641,95 @@ func (b *desktopBackend) Status() desktop.Status {
 		})
 	}
 	return status
+}
+
+func toDesktopJobs(records []JobRecord) []desktop.ManagedJob {
+	if len(records) == 0 {
+		return nil
+	}
+	out := make([]desktop.ManagedJob, 0, len(records))
+	for _, r := range records {
+		out = append(out, desktop.ManagedJob{
+			JobID:                r.JobID,
+			PhysicalHost:         r.PhysicalHost,
+			GPUIDs:               slices.Clone(r.GPUIDs),
+			Owner:                r.Owner,
+			State:                r.State,
+			LeaseState:           r.LeaseState,
+			ExpiresAt:            r.ExpiresAt,
+			Question:             r.Question,
+			CleanupError:         r.CleanupError,
+			AutoReclaimSupported: r.AutoReclaimSupported,
+			OwnershipMismatch:    r.OwnershipMismatch,
+		})
+	}
+	return out
+}
+
+func (b *desktopBackend) RefreshJobs(ctx context.Context) (string, error) {
+	service := b.current()
+	if service == nil {
+		return "", errors.New("请先启动 MCP 服务")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(service.ctx, cancel)
+	defer stop()
+	res, err := service.tools.jobList(ctx, jobListArgs{IncludeFinished: true})
+	if err != nil {
+		return "", err
+	}
+	var parsed jobListResponse
+	if res != nil && len(res.Content) > 0 {
+		if tc, ok := res.Content[0].(*mcp.TextContent); ok {
+			_ = json.Unmarshal([]byte(tc.Text), &parsed)
+		}
+	}
+	var active, pending int
+	for _, j := range parsed.Jobs {
+		if j.State == "cleanup_pending" || j.LeaseState == "cleanup_pending" || j.OwnershipMismatch {
+			pending++
+		} else if j.LeaseState != "released" {
+			active++
+		}
+	}
+	msg := fmt.Sprintf("运行中 %d · 待清理 %d · 共 %d 条记录", active, pending, len(parsed.Jobs))
+	if len(parsed.Warnings) > 0 {
+		msg += fmt.Sprintf("（%d 个节点跳过/告警）", len(parsed.Warnings))
+	}
+	if parsed.SummaryWritten != nil && !*parsed.SummaryWritten && parsed.SummaryError != "" {
+		msg += "（⚠ 本地摘要写入失败: " + parsed.SummaryError + "）"
+	}
+	return msg, nil
+}
+
+func (b *desktopBackend) StopJob(ctx context.Context, host, jobID string) (string, error) {
+	service := b.current()
+	if service == nil {
+		return "", errors.New("请先启动 MCP 服务")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(service.ctx, cancel)
+	defer stop()
+	res, err := service.tools.jobStop(ctx, jobStopArgs{Host: host, JobID: jobID, Reason: "stopped_from_desktop"})
+	if err != nil {
+		return "", err
+	}
+	var parsed jobToolResponse
+	if res != nil && len(res.Content) > 0 {
+		if tc, ok := res.Content[0].(*mcp.TextContent); ok {
+			_ = json.Unmarshal([]byte(tc.Text), &parsed)
+		}
+	}
+	if res != nil && res.IsError {
+		return "", errors.New(nonEmptyString(parsed.Error, parsed.Job.CleanupError))
+	}
+	msg := fmt.Sprintf("任务 %s 已停服并确认释放（state=%s, lease=%s）", jobID, parsed.Job.State, parsed.Job.LeaseState)
+	if parsed.SummaryWritten != nil && !*parsed.SummaryWritten && parsed.SummaryError != "" {
+		msg += "（⚠ 本地摘要写入失败: " + parsed.SummaryError + "）"
+	}
+	return msg, nil
 }
 
 func (b *desktopBackend) TestNode(ctx context.Context, alias string) (string, error) {
@@ -417,7 +770,11 @@ func (b *desktopBackend) TestDraftConnection(ctx context.Context, rawTOML, secti
 		if _, _, err := testPool.getBastion(ctx, name); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("跳板机连接成功（%.1fs）", time.Since(start).Seconds()), nil
+		khHint := "⚠ 未配置 known_hosts（未校验主机密钥）"
+		if strings.TrimSpace(testCfg.Bastions[name].KnownHosts) != "" {
+			khHint = "主机密钥已通过 known_hosts 校验"
+		}
+		return fmt.Sprintf("跳板机连接成功（%.1fs · %s）", time.Since(start).Seconds(), khHint), nil
 
 	case "host":
 		n, ok := testCfg.Nodes[name]
@@ -467,6 +824,13 @@ func (b *desktopBackend) TestDraftConnection(ctx context.Context, rawTOML, secti
 		if reusedBastion != "" {
 			msg = fmt.Sprintf("连接成功（%s，已复用跳板机 %s）", elapsed, reusedBastion)
 		}
+		if n.Via != "hop" {
+			if strings.TrimSpace(n.KnownHosts) != "" {
+				msg += " · 主机密钥已校验"
+			} else {
+				msg += "\n⚠ 提示：未配置 known_hosts，本次连接未校验远端主机密钥指纹。"
+			}
+		}
 		if !inAllowlist {
 			msg += "\n提示：该节点尚未加入 [hosts].allowed 白名单，如需允许 AI 访问请添加到白名单。"
 		}
@@ -494,7 +858,12 @@ func (b *desktopBackend) DeleteNode(ctx context.Context, alias string) (string, 
 	b.saveMu.Lock()
 	defer b.saveMu.Unlock()
 
-	raw, err := os.ReadFile(b.configFile)
+	b.mu.Lock()
+	cfgFile := b.configFile
+	b.mu.Unlock()
+	readPath, writePath, redirected := resolveWritableConfigTarget(cfgFile)
+
+	raw, err := os.ReadFile(readPath)
 	if err != nil {
 		return "", fmt.Errorf("读取配置失败: %w", err)
 	}
@@ -537,14 +906,21 @@ func (b *desktopBackend) DeleteNode(ctx context.Context, alias string) (string, 
 	if err != nil {
 		return "", fmt.Errorf("序列化配置失败: %w", err)
 	}
-	if _, err := parseConfig(b.configFile, nextBytes); err != nil {
+	if _, err := parseConfig(writePath, nextBytes); err != nil {
 		return "", err
 	}
-	if err := atomicConfigWrite(b.configFile+".bak", raw); err != nil {
-		return "", fmt.Errorf("备份配置失败: %w", err)
+	if existing, statErr := os.ReadFile(writePath); statErr == nil {
+		if err := atomicConfigWrite(writePath+".bak", existing); err != nil {
+			return "", fmt.Errorf("备份配置失败: %w", err)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", fmt.Errorf("读取目标配置失败: %w", statErr)
 	}
-	if err := atomicConfigWrite(b.configFile, nextBytes); err != nil {
+	if err := atomicConfigWrite(writePath, nextBytes); err != nil {
 		return "", fmt.Errorf("写入配置失败: %w", err)
+	}
+	if redirected {
+		b.adoptWritableConfig(writePath)
 	}
 	if service := b.current(); service != nil {
 		if _, err := service.tools.reload(); err != nil {
@@ -560,10 +936,13 @@ func (b *desktopBackend) ReconnectBastion(ctx context.Context, name string) (str
 	if service == nil {
 		return "", errors.New("请先启动 MCP 服务")
 	}
-	msg, err := service.tools.pool.ReconnectBastion(ctx, name)
+	// Explicit operator-initiated local authentication from the desktop UI must prompt locally
+	// even while RemoteAuth is enabled for MCP clients.
+	msg, err := service.tools.pool.ReconnectBastion(withForceLocalAuth(ctx), name)
 	if err == nil && service.tools.pool.GPUPollInterval() > 0 {
 		go func() {
 			_, _ = service.tools.pool.PollGPU(service.ctx)
+			syncDesktopHostLeases(service.ctx, service, "")
 		}()
 	}
 	return msg, err
@@ -630,6 +1009,9 @@ func (b *desktopBackend) LoadConfig() (string, error) {
 }
 
 func atomicConfigWrite(path string, data []byte) error {
+	if isExampleConfigPath(path) || strings.EqualFold(filepath.Base(strings.TrimSpace(path)), "config.example.toml.bak") {
+		return errors.New("禁止直接修改示例模板 config.example.toml")
+	}
 	stage, err := os.CreateTemp(filepath.Dir(path), ".mcp-config-")
 	if err != nil {
 		return err
@@ -648,38 +1030,65 @@ func atomicConfigWrite(path string, data []byte) error {
 func (b *desktopBackend) SaveConfig(text string) (string, error) {
 	b.saveMu.Lock()
 	defer b.saveMu.Unlock()
-	parsed, err := parseConfig(b.configFile, []byte(text))
+	b.mu.Lock()
+	targetPath := b.configFile
+	b.mu.Unlock()
+	redirectedFromExample := false
+	if isExampleConfigPath(targetPath) {
+		targetPath = filepath.Join(filepath.Dir(targetPath), "config.toml")
+		redirectedFromExample = true
+	}
+	parsed, err := parseConfig(targetPath, []byte(text))
 	if err != nil {
 		return "", err
 	}
 	oldPort := 0
-	old, err := os.ReadFile(b.configFile)
+	old, err := os.ReadFile(targetPath)
 	if err == nil {
-		if prev, parseErr := parseConfig(b.configFile, old); parseErr == nil {
+		if prev, parseErr := parseConfig(targetPath, old); parseErr == nil {
 			oldPort = prev.Daemon.Port
 		}
-		if err = atomicConfigWrite(b.configFile+".bak", old); err != nil {
+		if err = atomicConfigWrite(targetPath+".bak", old); err != nil {
 			return "", fmt.Errorf("备份配置失败: %w", err)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	if err = atomicConfigWrite(b.configFile, []byte(text)); err != nil {
+	if err = atomicConfigWrite(targetPath, []byte(text)); err != nil {
 		return "", err
 	}
 	b.mu.Lock()
+	b.configFile = targetPath
 	b.remoteAuth = parsed.Daemon.RemoteAuth
 	b.remoteAuthOverride = false
 	if b.listen != "" && oldPort > 0 && parsed.Daemon.Port != oldPort {
 		b.listen = fmt.Sprintf("127.0.0.1:%d", parsed.Daemon.Port)
 	}
+	if redirectedFromExample {
+		b.offlineCatalog = skillsFor(targetPath, func() SkillsConfig {
+			cfg, err := loadConfig(targetPath)
+			if err != nil {
+				return SkillsConfig{}
+			}
+			return cfg.Skills
+		})
+	}
 	b.mu.Unlock()
 	if service := b.current(); service != nil {
+		if redirectedFromExample {
+			service.tools.configFile = targetPath
+		}
 		message, err := service.tools.reload()
 		if err != nil {
 			return "配置文件已保存", err
 		}
+		if redirectedFromExample {
+			return "已保存到新建的 config.toml（示例模板 config.example.toml 保持原样）\n" + message, nil
+		}
 		return message, nil
+	}
+	if redirectedFromExample {
+		return "已保存到新建的 config.toml（示例模板 config.example.toml 保持原样）", nil
 	}
 	return "配置已保存", nil
 }

@@ -3090,10 +3090,12 @@ func (b *desktopBackend) upsertNodesToConfig(ctx context.Context, req desktop.SS
 		return "", err
 	}
 
-	raw, err := os.ReadFile(b.configFile)
-	if errors.Is(err, os.ErrNotExist) {
-		raw, err = os.ReadFile(filepath.Join(filepath.Dir(b.configFile), "config.example.toml"))
-	}
+	b.mu.Lock()
+	cfgFile := b.configFile
+	b.mu.Unlock()
+	readPath, writePath, redirected := resolveWritableConfigTarget(cfgFile)
+
+	raw, err := os.ReadFile(readPath)
 	if err != nil {
 		return "", fmt.Errorf("读取配置失败: %w", err)
 	}
@@ -3260,19 +3262,24 @@ func (b *desktopBackend) upsertNodesToConfig(ctx context.Context, req desktop.SS
 	if err != nil {
 		return "", fmt.Errorf("序列化配置失败: %w", err)
 	}
-	if _, err := parseConfig(b.configFile, nextBytes); err != nil {
+	if _, err := parseConfig(writePath, nextBytes); err != nil {
 		return "", err
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if _, statErr := os.Stat(b.configFile); statErr == nil {
-		if err := atomicConfigWrite(b.configFile+".bak", raw); err != nil {
+	if existing, statErr := os.ReadFile(writePath); statErr == nil {
+		if err := atomicConfigWrite(writePath+".bak", existing); err != nil {
 			return "", fmt.Errorf("备份配置失败: %w", err)
 		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return "", fmt.Errorf("读取目标配置失败: %w", statErr)
 	}
-	if err := atomicConfigWrite(b.configFile, nextBytes); err != nil {
+	if err := atomicConfigWrite(writePath, nextBytes); err != nil {
 		return "", fmt.Errorf("写入配置失败: %w", err)
+	}
+	if redirected {
+		b.adoptWritableConfig(writePath)
 	}
 	if service := b.current(); service != nil {
 		msg, reloadErr := service.tools.reload()

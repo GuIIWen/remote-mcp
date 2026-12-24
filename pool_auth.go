@@ -24,6 +24,7 @@ var errHostKey = errors.New("SSH host key is not trusted")
 
 type oneTimeOTPKey struct{}
 type noPromptContextKey struct{}
+type forceLocalAuthKey struct{}
 
 func withNoPrompt(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noPromptContextKey{}, true)
@@ -31,6 +32,15 @@ func withNoPrompt(ctx context.Context) context.Context {
 
 func isNoPrompt(ctx context.Context) bool {
 	v, _ := ctx.Value(noPromptContextKey{}).(bool)
+	return v
+}
+
+func withForceLocalAuth(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forceLocalAuthKey{}, true)
+}
+
+func isForceLocalAuth(ctx context.Context) bool {
+	v, _ := ctx.Value(forceLocalAuthKey{}).(bool)
 	return v
 }
 
@@ -201,7 +211,8 @@ func (p *Pool) AuthenticateBastion(ctx context.Context, name, code string) (stri
 
 func (p *Pool) dial(parent context.Context, ep sshEndpoint) (*poolLink, error) {
 	otp, hasOTP := parent.Value(oneTimeOTPKey{}).(*oneTimeOTP)
-	remoteMode := ep.bastion && (hasOTP || p.RemoteAuth())
+	forceLocal := isForceLocalAuth(parent)
+	remoteMode := ep.bastion && !forceLocal && (hasOTP || p.RemoteAuth())
 
 	p.mu.RLock()
 	if !hasOTP && p.cooldown[ep.authKey].After(time.Now()) {

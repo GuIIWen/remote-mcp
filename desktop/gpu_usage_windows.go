@@ -357,9 +357,9 @@ func (w *gpuUsageWindow) build() error {
 						Columns: []TableViewColumn{
 							{Title: "节点", Width: 130},
 							{Title: "类型", Width: 56},
-							{Title: "可用/总数", Width: 86, StyleCell: w.styleSummaryAvail},
+							{Title: "候选/总数", Width: 96, StyleCell: w.styleSummaryAvail},
 							{Title: "更新时间", Width: 76},
-							{Title: "占用用户汇总", Width: 360, StyleCell: w.styleSummaryUsers},
+							{Title: "占用与状态汇总", Width: 350, StyleCell: w.styleSummaryUsers},
 						},
 						OnCurrentIndexChanged: w.onSummarySelectionChanged,
 						OnKeyDown: func(key walk.Key) {
@@ -688,9 +688,10 @@ func (w *gpuUsageWindow) render(status Status) {
 	onlyBusy := w.onlyBusyNodes != nil && w.onlyBusyNodes.Checked()
 	allNodes := gpuSummaryNodes(status.Nodes, false)
 	filtered := gpuSummaryNodes(status.Nodes, onlyBusy)
+	unknownCount := countUnknownGPUNodes(status.Nodes)
 	w.visibleNodes = filtered
 
-	setLabelTextNoLayout(w.overviewLbl, formatGPUOverview(allNodes))
+	setLabelTextNoLayout(w.overviewLbl, formatGPUOverviewWithUnknown(allNodes, unknownCount))
 
 	tableRows := make([][]string, 0, len(filtered))
 	for _, n := range filtered {
@@ -698,10 +699,7 @@ func (w *gpuUsageWindow) render(status Status) {
 		if vendor == "" {
 			vendor = "—"
 		}
-		availText := "—"
-		if n.GPUKnown && n.GPUTotal > 0 {
-			availText = fmt.Sprintf("%d/%d", n.GPUAvailable, n.GPUTotal)
-		}
+		availText := formatSummaryCardRatio(n)
 		updated := "—"
 		if !n.GPUUpdatedAt.IsZero() {
 			updated = n.GPUUpdatedAt.Format("15:04:05")
@@ -716,10 +714,16 @@ func (w *gpuUsageWindow) render(status Status) {
 	}
 	if len(tableRows) == 0 {
 		msg := "暂无有卡节点数据（请等待刷新或点击「刷新全部」）"
-		if onlyBusy && len(allNodes) > 0 {
-			msg = "当前所有有卡节点均空闲"
-		} else if status.State != "running" {
+		if status.State != "running" {
 			msg = "服务未启动"
+		} else if onlyBusy && (len(allNodes) > 0 || unknownCount > 0) {
+			if unknownCount > 0 {
+				msg = fmt.Sprintf("未发现占用，另有 %d 台状态未知", unknownCount)
+			} else {
+				msg = "未发现占用（所有已探测有卡节点均无在跑进程）"
+			}
+		} else if unknownCount > 0 {
+			msg = fmt.Sprintf("暂无已探测的有卡节点（%d 台状态未知）", unknownCount)
 		}
 		tableRows = append(tableRows, []string{msg, "", "", "", ""})
 	}
@@ -810,16 +814,7 @@ func (w *gpuUsageWindow) renderDetail() {
 		}
 	}
 
-	header := fmt.Sprintf("明细：%s", node.Alias)
-	if node.GPUKnown && node.GPUTotal > 0 {
-		header += fmt.Sprintf(" · %s %d/%d 可用", gpuDetailPrefix(node.GPUVendor), node.GPUAvailable, node.GPUTotal)
-	}
-	if !node.GPUUpdatedAt.IsZero() {
-		header += " · 更新 " + node.GPUUpdatedAt.Format("15:04:05")
-	}
-	if node.GPUError != "" && !node.GPUKnown {
-		header += " · 获取失败"
-	}
+	header := formatGPUDetailHeader(node)
 	setLabelTextNoLayout(w.detailHeader, header)
 
 	entries := gpuDetailRows(node, onlyBusy)
@@ -843,13 +838,7 @@ func (w *gpuUsageWindow) renderDetail() {
 		rowsData = append(rowsData, []string{e.CardLabel, e.VRAMText, e.UserText, e.Container, e.Process})
 	}
 	if len(rowsData) == 0 {
-		if node.GPUError != "" && !node.GPUKnown {
-			rowsData = append(rowsData, []string{"—", "—", "获取失败", "—", sanitizeStatusText(node.GPUError)})
-		} else if onlyBusy {
-			rowsData = append(rowsData, []string{"—", "—", "当前无占用卡", "—", "—"})
-		} else {
-			rowsData = append(rowsData, []string{"—", "—", "暂无卡明细", "—", "—"})
-		}
+		rowsData = append(rowsData, emptyGPUDetailPlaceholder(node, onlyBusy))
 	}
 
 	prevRendering := w.rendering
@@ -1002,6 +991,10 @@ func (w *gpuUsageWindow) styleSummaryAvail(style *walk.CellStyle) {
 		return
 	}
 	text := w.summaryRows.items[row][2]
+	if strings.Contains(text, "未知") {
+		style.TextColor = walk.RGB(154, 103, 0)
+		return
+	}
 	if strings.Contains(text, "/") {
 		if gpuTextHasZeroAvail(text) {
 			style.TextColor = walk.RGB(173, 41, 47)
@@ -1024,7 +1017,7 @@ func (w *gpuUsageWindow) styleSummaryUsers(style *walk.CellStyle) {
 		style.TextColor = walk.RGB(22, 114, 53)
 	case strings.HasPrefix(text, "获取失败"):
 		style.TextColor = walk.RGB(173, 41, 47)
-	case strings.Contains(text, "未识别"):
+	case strings.Contains(text, "未识别") || strings.Contains(text, "未知") || strings.Contains(text, "未查") || strings.Contains(text, "过期"):
 		style.TextColor = walk.RGB(154, 103, 0)
 	case text == "" || text == "—" || text == "无卡":
 		style.TextColor = walk.RGB(108, 117, 125)
@@ -1061,6 +1054,199 @@ func resolveGPUFocusAlias(nodes []Node, alias string) string {
 	return alias
 }
 
+func desktopUnknownReasonLabel(reason string) string {
+	switch reason {
+	case "process_probe_incomplete":
+		return "进程探测失败"
+	case "stale_gpu":
+		return "卡数据已过期"
+	case "unmapped_process":
+		return "存在未归属进程"
+	case "lease_unknown":
+		return "租约同步失败"
+	case "lease_stale":
+		return "租约已过期"
+	case "lease_unchecked":
+		return "租约未查"
+	default:
+		return "状态未知"
+	}
+}
+
+func desktopCardUnknownReason(node Node, card GPUCard) string {
+	if card.UnknownReason != "" {
+		return desktopUnknownReasonLabel(card.UnknownReason)
+	}
+	switch {
+	case node.GPUProcessIncomplete:
+		return "进程探测失败"
+	case node.GPUFreshness == "stale":
+		return "卡数据已过期"
+	case card.LeaseState == "unknown" || (card.LeaseState == "" && node.GPULeaseState == "unknown"):
+		return "租约同步失败"
+	case card.LeaseState == "stale" || (card.LeaseState == "" && node.GPULeaseState == "stale"):
+		return "租约已过期"
+	case card.LeaseState == "unchecked" || (card.LeaseState == "" && node.GPULeaseState == "unchecked"):
+		return "租约未查"
+	default:
+		return "状态未知"
+	}
+}
+
+func desktopNodeUnknownReason(node Node) string {
+	switch {
+	case node.GPUProcessIncomplete:
+		return "进程探测失败"
+	case node.GPUFreshness == "stale":
+		return "卡数据已过期"
+	case node.GPULeaseState == "unknown":
+		return "租约同步失败"
+	case node.GPULeaseState == "stale":
+		return "租约已过期"
+	case node.GPULeaseState == "unchecked":
+		return "租约未查"
+	}
+	for _, c := range node.GPUCards {
+		if c.UnknownReason != "" {
+			return desktopUnknownReasonLabel(c.UnknownReason)
+		}
+		if c.LeaseState == "unknown" || c.LeaseState == "stale" || c.LeaseState == "unchecked" {
+			return desktopCardUnknownReason(node, c)
+		}
+	}
+	return "状态未知"
+}
+
+// desktopNodeCardCounts returns unified (candidate, blocked, unknown) card counts for a node.
+// When populated by desktopBackend via evaluateHostGPU, it mirrors MCP fleet_status exactly.
+func desktopNodeCardCounts(n Node) (candidate, blocked, unknown int) {
+	if !n.GPUKnown || n.GPUTotal <= 0 {
+		return 0, 0, 0
+	}
+	if n.GPUTruthEvaluated {
+		if n.GPUCandidateCount+n.GPUBlockedCount+n.GPUUnknownCount == n.GPUTotal {
+			return n.GPUCandidateCount, n.GPUBlockedCount, n.GPUUnknownCount
+		}
+	}
+	if len(n.GPUCards) == n.GPUTotal {
+		cardHasProc := map[int]bool{}
+		hasUnmapped := false
+		for _, p := range n.GPUProcesses {
+			if len(p.Cards) == 0 {
+				hasUnmapped = true
+				continue
+			}
+			for _, idx := range p.Cards {
+				cardHasProc[idx] = true
+			}
+		}
+		for _, c := range n.GPUCards {
+			if c.State == "candidate" {
+				candidate++
+				continue
+			}
+			if c.State == "blocked" {
+				blocked++
+				continue
+			}
+			if c.State == "unknown" {
+				unknown++
+				continue
+			}
+			ls := c.LeaseState
+			if ls == "" {
+				ls = n.GPULeaseState
+			}
+			hasBlockingLease := ls == "active" || ls == "cleanup_pending"
+			hasActive := cardHasProc[c.Index] || !c.Free
+			isUnknown := n.GPUProcessIncomplete || n.GPUFreshness == "stale" || hasUnmapped || ls == "unknown" || ls == "stale" || ls == "unchecked"
+			switch {
+			case hasBlockingLease || hasActive:
+				blocked++
+			case isUnknown:
+				unknown++
+			default:
+				candidate++
+			}
+		}
+		return candidate, blocked, unknown
+	}
+	ls := n.GPULeaseState
+	if n.GPUProcessIncomplete || n.GPUFreshness == "stale" || ls == "unknown" || ls == "stale" || ls == "unchecked" {
+		return 0, 0, n.GPUTotal
+	}
+	avail := n.GPUAvailable
+	if avail < 0 {
+		avail = 0
+	}
+	if avail > n.GPUTotal {
+		avail = n.GPUTotal
+	}
+	return avail, n.GPUTotal - avail, 0
+}
+
+func formatSummaryCardRatio(n Node) string {
+	if !n.GPUKnown || n.GPUTotal <= 0 {
+		return "—"
+	}
+	cand, blk, unk := desktopNodeCardCounts(n)
+	if unk > 0 {
+		if cand == 0 && blk == 0 {
+			return fmt.Sprintf("未知/%d", n.GPUTotal)
+		}
+		return fmt.Sprintf("%d/%d (未知%d)", cand, n.GPUTotal, unk)
+	}
+	return fmt.Sprintf("%d/%d", cand, n.GPUTotal)
+}
+
+func formatGPUDetailHeader(node Node) string {
+	header := fmt.Sprintf("明细：%s", node.Alias)
+	if node.GPUKnown && node.GPUTotal > 0 {
+		cand, blk, unk := desktopNodeCardCounts(node)
+		prefix := gpuDetailPrefix(node.GPUVendor)
+		if unk > 0 {
+			header += fmt.Sprintf(" · %s 共 %d 卡（可候选 %d / 占用 %d / 未知 %d · %s）", prefix, node.GPUTotal, cand, blk, unk, desktopNodeUnknownReason(node))
+		} else {
+			header += fmt.Sprintf(" · %s %d/%d 可候选（占用 %d）", prefix, cand, node.GPUTotal, blk)
+		}
+	}
+	if !node.GPUUpdatedAt.IsZero() {
+		header += " · 更新 " + node.GPUUpdatedAt.Format("15:04:05")
+	}
+	if node.GPUError != "" && !node.GPUKnown {
+		header += " · 获取失败"
+	}
+	return header
+}
+
+func emptyGPUDetailPlaceholder(node Node, onlyBusy bool) []string {
+	if node.GPUError != "" && !node.GPUKnown {
+		return []string{"—", "—", "获取失败", "—", sanitizeStatusText(node.GPUError)}
+	}
+	if onlyBusy {
+		if _, _, unk := desktopNodeCardCounts(node); unk > 0 {
+			return []string{"—", "—", "未发现明确占用", "—", fmt.Sprintf("另有 %d 张卡状态未知（%s）", unk, desktopNodeUnknownReason(node))}
+		}
+		return []string{"—", "—", "当前无占用卡", "—", "—"}
+	}
+	return []string{"—", "—", "暂无卡明细", "—", "—"}
+}
+
+func formatNodeGPUDetailLine(node Node) string {
+	cand, blk, unk := desktopNodeCardCounts(node)
+	prefix := gpuDetailPrefix(node.GPUVendor)
+	var line string
+	if unk > 0 {
+		line = fmt.Sprintf("%s 共 %d 卡（可候选 %d / 占用 %d / 未知 %d · %s）", prefix, node.GPUTotal, cand, blk, unk, desktopNodeUnknownReason(node))
+	} else {
+		line = fmt.Sprintf("%s %d/%d 可候选（占用 %d）", prefix, cand, node.GPUTotal, blk)
+	}
+	if !node.GPUUpdatedAt.IsZero() {
+		line += " · 更新 " + node.GPUUpdatedAt.Format("15:04:05")
+	}
+	return line
+}
+
 func gpuSummaryNodes(nodes []Node, onlyOccupied bool) []Node {
 	present := make(map[string]bool, len(nodes))
 	for _, n := range nodes {
@@ -1082,7 +1268,8 @@ func gpuSummaryNodes(nodes []Node, onlyOccupied bool) []Node {
 			continue
 		}
 		if onlyOccupied {
-			if !hasCards || (n.GPUAvailable >= n.GPUTotal && len(n.GPUProcesses) == 0) {
+			_, blk, _ := desktopNodeCardCounts(n)
+			if !hasCards || (blk == 0 && len(n.GPUProcesses) == 0) {
 				continue
 			}
 		}
@@ -1091,27 +1278,63 @@ func gpuSummaryNodes(nodes []Node, onlyOccupied bool) []Node {
 	return out
 }
 
+func countUnknownGPUNodes(nodes []Node) int {
+	present := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		if n.Access != "denied" {
+			present[n.Alias] = true
+		}
+	}
+	unknown := 0
+	for _, n := range nodes {
+		if n.Access == "denied" {
+			continue
+		}
+		if n.GPUFromHost != "" && present[n.GPUFromHost] {
+			continue
+		}
+		_, _, unk := desktopNodeCardCounts(n)
+		if n.Connection == "offline" || !n.GPUKnown || n.GPUProcessIncomplete || unk > 0 {
+			unknown++
+		}
+	}
+	return unknown
+}
+
 func formatGPUOverview(nodes []Node) string {
-	var totalNodes, busyNodes, totalCards, availCards int
+	return formatGPUOverviewWithUnknown(nodes, countUnknownGPUNodes(nodes))
+}
+
+func formatGPUOverviewWithUnknown(nodes []Node, unknownCount int) string {
+	var totalNodes, busyNodes, totalCards, candCards, usedCards, unknownCards int
 	for _, n := range nodes {
 		if !n.GPUKnown || n.GPUTotal <= 0 {
 			continue
 		}
 		totalNodes++
 		totalCards += n.GPUTotal
-		availCards += n.GPUAvailable
-		if n.GPUAvailable < n.GPUTotal || len(n.GPUProcesses) > 0 {
+		cand, blk, unk := desktopNodeCardCounts(n)
+		candCards += cand
+		usedCards += blk
+		unknownCards += unk
+		if blk > 0 || len(n.GPUProcesses) > 0 {
 			busyNodes++
 		}
 	}
 	if totalNodes == 0 {
+		if unknownCount > 0 {
+			return fmt.Sprintf("暂无已探测的有卡节点 · 未知 %d 节点", unknownCount)
+		}
 		return "暂无已探测的有卡节点"
 	}
-	usedCards := totalCards - availCards
-	if usedCards < 0 {
-		usedCards = 0
+	base := fmt.Sprintf("共 %d 个有卡节点 · 可候选 %d/%d 卡 · 占用 %d 卡（%d 节点在用）", totalNodes, candCards, totalCards, usedCards, busyNodes)
+	if unknownCards > 0 {
+		base += fmt.Sprintf(" · 未知 %d 卡", unknownCards)
 	}
-	return fmt.Sprintf("共 %d 个有卡节点 · 可用 %d/%d 卡 · 占用 %d 卡（%d 节点在用）", totalNodes, availCards, totalCards, usedCards, busyNodes)
+	if unknownCount > 0 {
+		base += fmt.Sprintf(" · 未知 %d 节点", unknownCount)
+	}
+	return base
 }
 
 func gpuProcessDisplayUser(p GPUProcess) string {
@@ -1155,50 +1378,81 @@ func gpuOccupancySummary(node Node) string {
 	if node.GPUTotal == 0 {
 		return "无卡"
 	}
-	if len(node.GPUProcesses) == 0 {
-		if node.GPUAvailable >= node.GPUTotal {
-			return "空闲"
+	_, blk, unk := desktopNodeCardCounts(node)
+	var parts []string
+	if len(node.GPUProcesses) > 0 {
+		type groupStats struct {
+			label string
+			cards map[int]bool
+			procs int
 		}
-		return fmt.Sprintf("占用 %d 卡（未识别进程）", node.GPUTotal-node.GPUAvailable)
+		groups := map[string]*groupStats{}
+		for _, p := range node.GPUProcesses {
+			label := gpuProcessSummaryLabel(p)
+			g := groups[label]
+			if g == nil {
+				g = &groupStats{label: label, cards: map[int]bool{}}
+				groups[label] = g
+			}
+			g.procs++
+			for _, c := range p.Cards {
+				g.cards[c] = true
+			}
+		}
+		list := make([]*groupStats, 0, len(groups))
+		for _, g := range groups {
+			list = append(list, g)
+		}
+		slices.SortFunc(list, func(a, b *groupStats) int {
+			if len(a.cards) != len(b.cards) {
+				return len(b.cards) - len(a.cards)
+			}
+			if a.procs != b.procs {
+				return b.procs - a.procs
+			}
+			return strings.Compare(a.label, b.label)
+		})
+		for _, g := range list {
+			if len(g.cards) > 0 {
+				parts = append(parts, fmt.Sprintf("%s · %d卡", g.label, len(g.cards)))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s · %d进程", g.label, g.procs))
+			}
+		}
 	}
-	type groupStats struct {
-		label string
-		cards map[int]bool
-		procs int
-	}
-	groups := map[string]*groupStats{}
+	// Surface managed leases that occupy cards without visible processes yet.
+	procCards := map[int]bool{}
 	for _, p := range node.GPUProcesses {
-		label := gpuProcessSummaryLabel(p)
-		g := groups[label]
-		if g == nil {
-			g = &groupStats{label: label, cards: map[int]bool{}}
-			groups[label] = g
-		}
-		g.procs++
-		for _, c := range p.Cards {
-			g.cards[c] = true
+		for _, idx := range p.Cards {
+			procCards[idx] = true
 		}
 	}
-	list := make([]*groupStats, 0, len(groups))
-	for _, g := range groups {
-		list = append(list, g)
+	activeLeaseCards, pendingLeaseCards := 0, 0
+	for _, c := range node.GPUCards {
+		if procCards[c.Index] {
+			continue
+		}
+		switch c.LeaseState {
+		case "cleanup_pending":
+			pendingLeaseCards++
+		case "active":
+			activeLeaseCards++
+		}
 	}
-	slices.SortFunc(list, func(a, b *groupStats) int {
-		if len(a.cards) != len(b.cards) {
-			return len(b.cards) - len(a.cards)
-		}
-		if a.procs != b.procs {
-			return b.procs - a.procs
-		}
-		return strings.Compare(a.label, b.label)
-	})
-	parts := make([]string, 0, len(list))
-	for _, g := range list {
-		if len(g.cards) > 0 {
-			parts = append(parts, fmt.Sprintf("%s · %d卡", g.label, len(g.cards)))
-		} else {
-			parts = append(parts, fmt.Sprintf("%s · %d进程", g.label, g.procs))
-		}
+	if pendingLeaseCards > 0 {
+		parts = append(parts, fmt.Sprintf("待清理租约 · %d卡", pendingLeaseCards))
+	}
+	if activeLeaseCards > 0 {
+		parts = append(parts, fmt.Sprintf("受管租约 · %d卡", activeLeaseCards))
+	}
+	if len(parts) == 0 && blk > 0 {
+		parts = append(parts, fmt.Sprintf("占用 %d 卡（未识别进程）", blk))
+	}
+	if unk > 0 {
+		parts = append(parts, fmt.Sprintf("%s（状态未知）", desktopNodeUnknownReason(node)))
+	}
+	if len(parts) == 0 {
+		return "空闲"
 	}
 	return strings.Join(parts, "，")
 }
@@ -1349,6 +1603,10 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 				if len(procs) > 1 && len(p.Cards) == 1 && p.UsedMiB >= 0 {
 					vram = fmt.Sprintf("%s / %s", formatMiBHuman(p.UsedMiB), formatMiBHuman(card.TotalMiB))
 				}
+				detail := formatProcessDetail(cardLabel, p)
+				if card.ManagedJobID != "" && (card.LeaseState == "active" || card.LeaseState == "cleanup_pending") {
+					detail += fmt.Sprintf("\r\n受管租约: %s (%s)", card.ManagedJobID, card.LeaseState)
+				}
 				entries = append(entries, gpuDetailEntry{
 					Key:       fmt.Sprintf("card:%d:pid:%d", card.Index, p.PID),
 					CardLabel: cardLabel,
@@ -1356,10 +1614,37 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 					UserText:  gpuProcessDisplayUser(p),
 					Container: gpuProcessDisplayContainer(p),
 					Process:   shortProcessCommand(p.Command, p.PID),
-					Detail:    formatProcessDetail(cardLabel, p),
+					Detail:    detail,
 					Kind:      "occupied",
 				})
 			}
+			continue
+		}
+		if card.LeaseState == "active" || card.LeaseState == "cleanup_pending" {
+			vram := formatVRAMUsage(card.UsedMiB, card.TotalMiB, card.UsedPct)
+			userLabel := "受管租约"
+			procLabel := "受管任务占用"
+			if card.LeaseState == "cleanup_pending" {
+				userLabel = "待清理租约"
+				procLabel = "等待释放校验"
+			}
+			if card.LeaseOwner != "" {
+				userLabel += " (" + card.LeaseOwner + ")"
+			}
+			ctr := "—"
+			if card.ManagedJobID != "" {
+				ctr = card.ManagedJobID
+			}
+			entries = append(entries, gpuDetailEntry{
+				Key:       fmt.Sprintf("card:%d:lease:%s", card.Index, card.ManagedJobID),
+				CardLabel: cardLabel,
+				VRAMText:  vram,
+				UserText:  userLabel,
+				Container: ctr,
+				Process:   procLabel,
+				Detail:    fmt.Sprintf("%s · %s · 任务 %s · 显存 %s", cardLabel, userLabel, ctr, vram),
+				Kind:      "occupied",
+			})
 			continue
 		}
 		if !card.Free {
@@ -1374,6 +1659,31 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 				Detail:    fmt.Sprintf("%s · 显存 %s · 未检测到对应的占卡进程", cardLabel, vram),
 				Kind:      "unknown",
 			})
+			continue
+		}
+		ls := card.LeaseState
+		if ls == "" {
+			ls = node.GPULeaseState
+		}
+		cardIsUnknown := card.State == "unknown" || node.GPUProcessIncomplete || node.GPUFreshness == "stale" || len(unmapped) > 0 || ls == "unknown" || ls == "stale" || ls == "unchecked"
+		if cardIsUnknown {
+			if !onlyOccupied {
+				vram := formatVRAMUsage(card.UsedMiB, card.TotalMiB, card.UsedPct)
+				reason := desktopCardUnknownReason(node, card)
+				if len(unmapped) > 0 && card.UnknownReason == "" && !node.GPUProcessIncomplete {
+					reason = "存在未归属进程"
+				}
+				entries = append(entries, gpuDetailEntry{
+					Key:       fmt.Sprintf("card:%d:status_unknown", card.Index),
+					CardLabel: cardLabel,
+					VRAMText:  vram,
+					UserText:  "状态未知",
+					Container: "—",
+					Process:   reason,
+					Detail:    fmt.Sprintf("%s · 状态未知（%s） · 显存 %s", cardLabel, reason, vram),
+					Kind:      "unknown",
+				})
+			}
 			continue
 		}
 		if !onlyOccupied {

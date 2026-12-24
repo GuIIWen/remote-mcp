@@ -349,7 +349,7 @@ func (m *mockRemoteHost) handleCommand(wrapped, stdin string) (stdout, stderr st
 		}
 		return jobMarkerNotFound + "\n", "", 0, false
 
-	case strings.Contains(cmd, jobMarkerEmpty) && strings.Contains(cmd, jobMarkerFileSep) && strings.Contains(cmd, jobMarkerCorrupt):
+	case strings.Contains(cmd, "RMCP_ACT_PY"):
 		// Active leases bounded scan (Item 14)
 		m.commandLog = append(m.commandLog, "list_active_leases")
 		if m.corruptReserveFile != "" {
@@ -379,13 +379,16 @@ func (m *mockRemoteHost) handleCommand(wrapped, stdin string) (stdout, stderr st
 
 	case strings.Contains(cmd, jobMarkerEmpty) && strings.Contains(cmd, jobMarkerFileSep):
 		m.commandLog = append(m.commandLog, "list_jobs")
-		if len(m.jobs) == 0 {
+		if len(m.jobs) == 0 && m.corruptReserveFile == "" {
 			return jobMarkerEmpty + "\n", "", 0, false
 		}
 		var parts []string
 		for _, rec := range m.jobs {
 			raw, _ := json.Marshal(rec)
 			parts = append(parts, string(raw))
+		}
+		if m.corruptReserveFile != "" {
+			parts = append(parts, "{broken json")
 		}
 		return strings.Join(parts, "\n"+jobMarkerFileSep+"\n") + "\n", "", 0, false
 
@@ -1208,7 +1211,19 @@ func TestJobAcceptance5_ColleagueWorkloadOnSharedNodeNonInterference(t *testing.
 	svc, _ := newJobTestService(t, mock, nil)
 	ctx := context.Background()
 
-	startRes, err := svc.jobStart(ctx, jobStartArgs{Host: "bw63", Image: "bench:v1", Command: "python bench.py", GPUIDs: []int{0, 1}, Owner: "agy"})
+	// By default (allow_shared_gpu=false), card 0 with 2000 MiB occupied VRAM OR card 2 with active colleague PID
+	// MUST be blocked BEFORE container launch!
+	blockedColleague, err := svc.jobStart(ctx, jobStartArgs{Host: "bw63", Image: "bench:v1", Command: "python bench.py", GPUIDs: []int{2}, Owner: "agy"})
+	if err != nil || !blockedColleague.IsError || !strings.Contains(decodeJobResult(t, blockedColleague).Error, "alice") {
+		t.Fatalf("expected jobStart to block on colleague-occupied card 2, got err=%v res=%+v", err, blockedColleague)
+	}
+	blockedHighVRAM, err := svc.jobStart(ctx, jobStartArgs{Host: "bw63", Image: "bench:v1", Command: "python bench.py", GPUIDs: []int{0}, Owner: "agy"})
+	if err != nil || !blockedHighVRAM.IsError || !strings.Contains(decodeJobResult(t, blockedHighVRAM).Error, "2000/98288") {
+		t.Fatalf("expected jobStart to block by default on high-VRAM card 0, got err=%v res=%+v", err, blockedHighVRAM)
+	}
+
+	// Explicit allow_shared_gpu=true permits sharing card 0 with pre-existing 2000 MiB baseline while still protecting cards 2,3!
+	startRes, err := svc.jobStart(ctx, jobStartArgs{Host: "bw63", Image: "bench:v1", Command: "python bench.py", GPUIDs: []int{0, 1}, Owner: "agy", AllowSharedGPU: true})
 	if err != nil || startRes.IsError {
 		t.Fatalf("jobStart failed: err=%v res=%+v", err, startRes)
 	}
@@ -1253,7 +1268,31 @@ func TestJobAcceptance6_RemoteSafeguardBackendsAndOrder(t *testing.T) {
 			svc, cfgDir := newJobTestService(t, mock, nil)
 			ctx := context.Background()
 
-			res, err := svc.jobStart(ctx, jobStartArgs{Host: "bw63", Image: "bench:v1", Command: "sleep 60", GPUIDs: []int{0}, TTLSeconds: 120})
+			// When safeguard is unsupported (mode=="none"), default require_auto_reclaim=true MUST refuse BEFORE docker_run!
+			if tc.mode == "none" {
+				refusedRes, err := svc.jobStart(ctx, jobStartArgs{Host: "bw63", Image: "bench:v1", Command: "sleep 60", GPUIDs: []int{0}, TTLSeconds: 120})
+				if err != nil || !refusedRes.IsError {
+					t.Fatalf("expected default require_auto_reclaim=true to refuse unsupported host before launch, got err=%v res=%+v", err, refusedRes)
+				}
+				refused := decodeJobResult(t, refusedRes)
+				if !strings.Contains(refused.Error, "require_auto_reclaim=false") || refused.Job.LeaseState != "released" {
+					t.Fatalf("unexpected refusal response: %+v", refused)
+				}
+				mock.mu.Lock()
+				hasRun := slices.Contains(mock.commandLog, "docker_run")
+				mock.commandLog = nil
+				mock.mu.Unlock()
+				if hasRun {
+					t.Fatal("default require_auto_reclaim=true must NOT invoke docker_run when safeguard is unsupported")
+				}
+			}
+
+			allowNoReclaim := false
+			startArgs := jobStartArgs{Host: "bw63", Image: "bench:v1", Command: "sleep 60", GPUIDs: []int{0}, TTLSeconds: 120}
+			if tc.mode == "none" {
+				startArgs.RequireAutoReclaim = &allowNoReclaim
+			}
+			res, err := svc.jobStart(ctx, startArgs)
 			if err != nil || res.IsError {
 				t.Fatalf("jobStart(%s) failed: err=%v res=%+v", tc.mode, err, res)
 			}
@@ -2290,6 +2329,272 @@ func TestRound2RegressionFixes(t *testing.T) {
 		)
 		if vGPU.Passed {
 			t.Fatalf("failed SMI process query must fail verification, got %+v", vGPU)
+		}
+	})
+
+	t.Run("job_status_inspect_only_and_summary_write_failure_reporting", func(t *testing.T) {
+		mock := startMockRemoteHost(t)
+		svc, cfgDir := newJobTestService(t, mock, nil)
+		ctx := context.Background()
+
+		startRes, err := svc.jobStart(ctx, jobStartArgs{Host: "bw63", Image: "bench:v1", Command: "echo ok", GPUIDs: []int{0}, TTLSeconds: 120})
+		if err != nil || startRes.IsError {
+			t.Fatalf("jobStart failed: err=%v res=%+v", err, startRes)
+		}
+		started := decodeJobResult(t, startRes)
+		if started.SummaryWritten == nil || !*started.SummaryWritten || started.SummaryError != "" {
+			t.Fatalf("expected summary_written=true on success, got %+v", started)
+		}
+
+		// Mark container exited on remote, then call job_status(inspect_only=true) -> MUST NOT stop/remove or release lease!
+		mock.mu.Lock()
+		mock.containersByID[started.Job.ContainerID].Running = false
+		mock.containersByID[started.Job.ContainerID].ExitCode = 0
+		mock.mu.Unlock()
+
+		inspRes, err := svc.jobStatus(ctx, jobStatusArgs{Host: "bw63", JobID: started.Job.JobID, InspectOnly: true})
+		if err != nil || inspRes.IsError {
+			t.Fatalf("jobStatus(inspect_only=true) failed: err=%v res=%+v", err, inspRes)
+		}
+		insp := decodeJobResult(t, inspRes)
+		if insp.Job.LeaseState != "active" || insp.Job.ExitCode == nil || *insp.Job.ExitCode != 0 {
+			t.Fatalf("inspect_only=true must report exit_code=0 without mutating active lease, got %+v", insp.Job)
+		}
+
+		// Force writeRunSummary failure by placing a directory at run-summary.md and verify summary_written=false + summary_error!
+		sumPath := filepath.Join(cfgDir, "run-summary.md")
+		_ = os.Remove(sumPath)
+		if err := os.Mkdir(sumPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(sumPath)
+		stopRes, err := svc.jobStop(ctx, jobStopArgs{Host: "bw63", JobID: started.Job.JobID})
+		if err != nil || stopRes.IsError {
+			t.Fatalf("jobStop should still succeed remotely even if local summary write fails: err=%v res=%+v", err, stopRes)
+		}
+		stopped := decodeJobResult(t, stopRes)
+		if stopped.SummaryWritten == nil || *stopped.SummaryWritten || stopped.SummaryError == "" {
+			t.Fatalf("expected summary_written=false and non-empty summary_error when summary path is unwritable, got %+v", stopped)
+		}
+
+		// Duplicate stop of an already-released job and job_tail must ALSO surface summary_written=false!
+		dupStopRes, err := svc.jobStop(ctx, jobStopArgs{Host: "bw63", JobID: started.Job.JobID})
+		if err != nil || dupStopRes.IsError {
+			t.Fatalf("duplicate jobStop failed: err=%v res=%+v", err, dupStopRes)
+		}
+		dupStopped := decodeJobResult(t, dupStopRes)
+		if dupStopped.SummaryWritten == nil || *dupStopped.SummaryWritten || dupStopped.SummaryError == "" {
+			t.Fatalf("duplicate stop must report summary_written=false, got %+v", dupStopped)
+		}
+
+		tailLines := 10
+		tailRes, err := svc.jobTail(ctx, jobTailArgs{Host: "bw63", JobID: started.Job.JobID, Lines: &tailLines})
+		if err != nil || tailRes.IsError {
+			t.Fatalf("jobTail failed: err=%v res=%+v", err, tailRes)
+		}
+		var tailResp jobTailResponse
+		if err := json.Unmarshal([]byte(tailRes.Content[0].(*mcp.TextContent).Text), &tailResp); err != nil {
+			t.Fatalf("decode jobTail failed: %v", err)
+		}
+		if tailResp.SummaryWritten == nil || *tailResp.SummaryWritten || tailResp.SummaryError == "" {
+			t.Fatalf("jobTail must report summary_written=false and summary_error, got %+v", tailResp)
+		}
+	})
+
+	t.Run("per_job_question_preserved_and_corrupt_job_list_invalidates_lease_sync", func(t *testing.T) {
+		mock := startMockRemoteHost(t)
+		svc, _ := newJobTestService(t, mock, nil)
+		ctx := context.Background()
+		cfg := svc.pool.Snapshot()
+		mgr := svc.jobMgr()
+
+		// Two distinct experiments plus one untitled job must each retain their own Question after cold restart.
+		now := mgr.currentTime()
+		mgr.recordJob(JobRecord{
+			JobID: "j-acc", PhysicalHost: "bw63", GPUIDs: []int{0}, Owner: "alice",
+			State: "running", LeaseState: "active", ExpiresAt: now.Add(time.Hour).UTC().Format(time.RFC3339),
+			UpdatedAt: now.UTC().Format(time.RFC3339), Question: "精度回归",
+		})
+		mgr.recordJob(JobRecord{
+			JobID: "j-tput", PhysicalHost: "bw63", GPUIDs: []int{1}, Owner: "bob",
+			State: "running", LeaseState: "active", ExpiresAt: now.Add(time.Hour).UTC().Format(time.RFC3339),
+			UpdatedAt: now.Add(-time.Minute).UTC().Format(time.RFC3339), Question: "吞吐压测",
+		})
+		mgr.recordJob(JobRecord{
+			JobID: "j-plain", PhysicalHost: "bw63", GPUIDs: []int{2}, Owner: "carol",
+			State: "running", LeaseState: "active", ExpiresAt: now.Add(time.Hour).UTC().Format(time.RFC3339),
+			UpdatedAt: now.Add(-2 * time.Minute).UTC().Format(time.RFC3339),
+		})
+		if _, err := mgr.writeRunSummary(cfg, now); err != nil {
+			t.Fatalf("writeRunSummary failed: %v", err)
+		}
+		restored := loadSummaryJobsForDisplay(cfg)
+		byID := map[string]JobRecord{}
+		for _, r := range restored {
+			byID[r.JobID] = r
+		}
+		if byID["j-acc"].Question != "精度回归" || byID["j-tput"].Question != "吞吐压测" || byID["j-plain"].Question != "" {
+			t.Fatalf("cold-restarted jobs must preserve per-job Question without leaking global question, got %+v", byID)
+		}
+
+		// Clean sync sets leaseSyncedAt; subsequent corrupt record in job_list OR syncHostLeases MUST invalidate it!
+		grp, _ := resolvePhysicalHostGroup(cfg, "bw63")
+		physKey := grp.Key.stringKey()
+		if err := mgr.syncHostLeases(ctx, "bw63"); err != nil {
+			t.Fatalf("initial clean syncHostLeases failed: %v", err)
+		}
+		if _, ok := mgr.leaseSyncedAt(physKey); !ok {
+			t.Fatal("expected leaseSyncedAt populated after clean sync")
+		}
+
+		// Inject a corrupt lease file on the remote host.
+		mock.mu.Lock()
+		mock.corruptReserveFile = "corrupt.json"
+		mock.mu.Unlock()
+
+		// job_list must warn and invalidate lease sync (NOT re-certify leaseSyncedAt!).
+		listRes, err := svc.jobList(ctx, jobListArgs{Host: "bw63"})
+		if err != nil {
+			t.Fatalf("jobList returned unexpected error: %v", err)
+		}
+		var listResp jobListResponse
+		if err := json.Unmarshal([]byte(listRes.Content[0].(*mcp.TextContent).Text), &listResp); err != nil {
+			t.Fatalf("decode jobList failed: %v", err)
+		}
+		if len(listResp.Warnings) == 0 {
+			t.Fatalf("expected warning on corrupt job JSON in job_list, got %+v", listResp)
+		}
+		if _, ok := mgr.leaseSyncedAt(physKey); ok {
+			t.Fatal("corrupt job_list must invalidate prior leaseSyncedAt")
+		}
+		if _, failed := mgr.leaseSyncFailed(physKey); !failed {
+			t.Fatal("corrupt job_list must mark leaseSyncFailed=true")
+		}
+
+		// Re-seed clean sync, then fail syncHostLeases -> must also invalidate leaseSyncedAt!
+		mgr.markLeaseSynced(physKey, now)
+		if err := mgr.syncHostLeases(ctx, "bw63"); err == nil {
+			t.Fatal("expected syncHostLeases to fail on corrupt record")
+		}
+		if _, ok := mgr.leaseSyncedAt(physKey); ok {
+			t.Fatal("failed syncHostLeases must clear prior leaseSyncedAt")
+		}
+		if _, failed := mgr.leaseSyncFailed(physKey); !failed {
+			t.Fatal("failed syncHostLeases must record leaseSyncFailed")
+		}
+	})
+
+	t.Run("zero_byte_lease_file_truncated_job_list_and_offline_bastion_invalidate_sync", func(t *testing.T) {
+		// 1. Blank output without __RMCP_EMPTY__ and empty separator chunks MUST fail validation.
+		if _, inv := parseRemoteJobListChecked("\n"); inv == 0 {
+			t.Fatal("blank stdout without __RMCP_EMPTY__ must be treated as invalid")
+		}
+		validRec, _ := json.Marshal(JobRecord{JobID: "j-ok", LeaseState: "active", GPUIDs: []int{0}})
+		if recs, inv := parseRemoteJobListChecked(string(validRec) + "\n" + jobMarkerFileSep + "\n   \n"); len(recs) != 1 || inv != 1 {
+			t.Fatalf("expected 1 valid record + 1 invalid empty chunk, got recs=%d inv=%d", len(recs), inv)
+		}
+		if _, err := parseStrictRemoteJobList("\n"); err == nil {
+			t.Fatal("parseStrictRemoteJobList must fail on blank stdout without __RMCP_EMPTY__")
+		}
+
+		// 2. Real POSIX shell execution of buildListJobsScript with a 0-byte .json file must emit __RMCP_CORRUPT__ (never __RMCP_EMPTY__).
+		if bashPath, posixDirs := findTestBash(); bashPath != "" {
+			stateDir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(stateDir, "empty.json"), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := buildListJobsScript(filepath.ToSlash(stateDir))
+			scriptFile := filepath.Join(t.TempDir(), "list.sh")
+			if err := os.WriteFile(scriptFile, []byte(strings.ReplaceAll(script, "\r\n", "\n")), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(bashPath, filepath.ToSlash(scriptFile))
+			pathParts := append(slices.Clone(posixDirs), "/usr/bin", "/bin")
+			cmd.Env = []string{"PATH=" + strings.Join(pathParts, string(os.PathListSeparator)), "LC_ALL=C"}
+			if runtime.GOOS == "windows" {
+				if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+					cmd.Env = append(cmd.Env, "SystemRoot="+sysRoot)
+				}
+			}
+			outBytes, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("buildListJobsScript real bash failed: %v\nout:\n%s", err, string(outBytes))
+			}
+			outStr := string(outBytes)
+			if strings.Contains(outStr, jobMarkerEmpty) {
+				t.Fatalf("0-byte lease file must NEVER emit __RMCP_EMPTY__, got:\n%s", outStr)
+			}
+			if corrupt := parseCorruptFiles(outStr); len(corrupt) != 1 || !strings.HasSuffix(corrupt[0], "empty.json") {
+				t.Fatalf("0-byte lease file must emit __RMCP_CORRUPT__ empty.json, got corrupt=%v out=%q", corrupt, outStr)
+			}
+		}
+
+		// 3. Truncated (>256 KiB) job_list output must warn, invalidate leaseSyncAt, and keep existing active lease intact.
+		mock := startMockRemoteHost(t)
+		svc, _ := newJobTestService(t, mock, map[string]node{
+			"bw-offline": {Via: "hop", Bastion: "jump", Access: "full"},
+		})
+		ctx := context.Background()
+		cfg := svc.pool.Snapshot()
+		mgr := svc.jobMgr()
+		now := mgr.currentTime()
+		grp, _ := resolvePhysicalHostGroup(cfg, "bw63")
+		physKey := grp.Key.stringKey()
+
+		// Seed an active lease in local cache + clean leaseSyncAt.
+		mgr.recordJob(JobRecord{
+			JobID: "j-cached-active", PhysicalHost: "bw63", PhysicalKey: physKey,
+			GPUIDs: []int{0}, Owner: "alice", State: "running", LeaseState: "active",
+			ExpiresAt: now.Add(time.Hour).UTC().Format(time.RFC3339),
+		})
+		mgr.markLeaseSynced(physKey, now)
+
+		// Put a >260 KiB finished record on the mock remote host so pool.Run truncates stdout at 256 KiB.
+		mock.mu.Lock()
+		mock.jobs["j-huge"] = JobRecord{
+			JobID: "j-huge", PhysicalHost: "bw63", GPUIDs: []int{1}, Owner: "bob",
+			State: "completed", LeaseState: "released", Command: strings.Repeat("x", 270*1024),
+		}
+		mock.mu.Unlock()
+
+		listRes, err := svc.jobList(ctx, jobListArgs{Host: "bw63", IncludeFinished: true})
+		if err != nil {
+			t.Fatalf("jobList returned error: %v", err)
+		}
+		var listResp jobListResponse
+		if err := json.Unmarshal([]byte(listRes.Content[0].(*mcp.TextContent).Text), &listResp); err != nil {
+			t.Fatalf("decode jobList failed: %v", err)
+		}
+		if len(listResp.Warnings) == 0 || !strings.Contains(strings.Join(listResp.Warnings, ";"), "truncated") {
+			t.Fatalf("expected truncation warning from job_list, got %+v", listResp.Warnings)
+		}
+		if _, ok := mgr.leaseSyncedAt(physKey); ok {
+			t.Fatal("truncated job_list must clear prior leaseSyncedAt")
+		}
+		if _, failed := mgr.leaseSyncFailed(physKey); !failed {
+			t.Fatal("truncated job_list must mark leaseSyncFailed")
+		}
+		if leases := mgr.cardLeasesForHost(physKey); leases[0].LeaseState != "active" {
+			t.Fatalf("truncated job_list must NOT release previously known active lease, got %+v", leases)
+		}
+
+		// 4. Full job_list (host="") encountering an offline bastion MUST also invalidate prior leaseSyncAt!
+		grpOff, _ := resolvePhysicalHostGroup(cfg, "bw-offline")
+		offKey := grpOff.Key.stringKey()
+		mgr.markLeaseSynced(offKey, now)
+		allRes, err := svc.jobList(ctx, jobListArgs{})
+		if err != nil {
+			t.Fatalf("full jobList returned error: %v", err)
+		}
+		var allResp jobListResponse
+		if err := json.Unmarshal([]byte(allRes.Content[0].(*mcp.TextContent).Text), &allResp); err != nil {
+			t.Fatalf("decode full jobList failed: %v", err)
+		}
+		if _, ok := mgr.leaseSyncedAt(offKey); ok {
+			t.Fatal("offline bastion in full job_list must invalidate prior leaseSyncedAt")
+		}
+		if _, failed := mgr.leaseSyncFailed(offKey); !failed {
+			t.Fatal("offline bastion in full job_list must mark leaseSyncFailed")
 		}
 	})
 }

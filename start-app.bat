@@ -2,10 +2,18 @@
 setlocal EnableExtensions
 
 set "config="
+set "first_run_args="
 if not "%~1"=="" set "config=%~f1"
 if not defined config set "config=%~dp0config.toml"
-if "%~1"=="" if not exist "%config%" set "config=%~dp0config.example.toml"
-if not exist "%config%" (
+if "%~1"=="" if not exist "%config%" (
+    if not exist "%~dp0config.example.toml" (
+        >&2 echo [Remote MCP] Go MCP configuration not found: "%config%"
+        goto :fail
+    )
+    echo [Remote MCP] First launch: config.toml not found; opening desktop app with config.example.toml as read-only template.
+    set "first_run_args=-autostart=false "
+)
+if not "%~1"=="" if not exist "%config%" (
     >&2 echo [Remote MCP] Go MCP configuration not found: "%config%"
     goto :fail
 )
@@ -92,7 +100,7 @@ if errorlevel 1 (
 )
 
 echo [Remote MCP] Build complete. Launching desktop app...
-start "" "%launch_exe%" -desktop -config "%config%" %listen_args%%extra%
+start "" "%launch_exe%" -desktop -config "%config%" %first_run_args%%listen_args%%extra%
 if errorlevel 1 (
     >&2 echo [Remote MCP] Failed to launch: "%launch_exe%"
     goto :fail

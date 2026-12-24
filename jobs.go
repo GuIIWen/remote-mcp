@@ -45,17 +45,20 @@ type jobStartArgs struct {
 	Workdir           string   `json:"workdir,omitempty" jsonschema:"optional working directory inside the container (-w)"`
 	DockerArgs        []string `json:"docker_args,omitempty" jsonschema:"optional extra docker run arguments (cannot override --name, -d/--detach, --cidfile, or --label remote_mcp.job_id=*)"`
 	Ports             []int    `json:"ports,omitempty" jsonschema:"optional host TCP ports expected to be used by this job (verified released on cleanup)"`
-	GPUMode           string   `json:"gpu_mode,omitempty" jsonschema:"GPU passthrough mode: auto (default), hygon, nvidia, or none"`
-	AutoCleanupOnExit *bool    `json:"auto_cleanup_on_exit,omitempty" jsonschema:"automatically remove container and verify GPU release after normal exit (default true)"`
-	Question          string   `json:"question,omitempty" jsonschema:"experiment question this run answers (recorded in run-summary)"`
-	Baseline          string   `json:"baseline,omitempty" jsonschema:"baseline reference or evidence path (recorded in run-summary)"`
-	StopCondition     string   `json:"stop_condition,omitempty" jsonschema:"explicit stop/completion condition (recorded in run-summary)"`
-	ResultPath        string   `json:"result_path,omitempty" jsonschema:"expected or latest result path (recorded in run-summary)"`
+	GPUMode            string   `json:"gpu_mode,omitempty" jsonschema:"GPU passthrough mode: auto (default), hygon, nvidia, or none"`
+	AutoCleanupOnExit  *bool    `json:"auto_cleanup_on_exit,omitempty" jsonschema:"automatically remove container and verify GPU release after normal exit (default true)"`
+	AllowSharedGPU     bool     `json:"allow_shared_gpu,omitempty" jsonschema:"allow launching on a GPU that already has active processes or high VRAM (default false; blocks unleased occupancy by default)"`
+	RequireAutoReclaim *bool    `json:"require_auto_reclaim,omitempty" jsonschema:"require a verified remote TTL auto-reclaim safeguard before launching (default true; pass false only when manually taking cleanup responsibility)"`
+	Question           string   `json:"question,omitempty" jsonschema:"experiment question this run answers (recorded in run-summary)"`
+	Baseline           string   `json:"baseline,omitempty" jsonschema:"baseline reference or evidence path (recorded in run-summary)"`
+	StopCondition      string   `json:"stop_condition,omitempty" jsonschema:"explicit stop/completion condition (recorded in run-summary)"`
+	ResultPath         string   `json:"result_path,omitempty" jsonschema:"expected or latest result path (recorded in run-summary)"`
 }
 
 type jobStatusArgs struct {
-	Host  string `json:"host" jsonschema:"configured physical host alias"`
-	JobID string `json:"job_id" jsonschema:"managed job ID"`
+	Host        string `json:"host" jsonschema:"configured physical host alias"`
+	JobID       string `json:"job_id" jsonschema:"managed job ID"`
+	InspectOnly bool   `json:"inspect_only,omitempty" jsonschema:"when true, strictly inspect live state without mutating remote JSON or running cleanup/stop"`
 }
 
 type jobTailArgs struct {
@@ -136,11 +139,15 @@ type jobConflictResponse struct {
 	RequestedGPUIDs []int                  `json:"requested_gpu_ids"`
 	ConflictingJobs []jobLeaseConflictItem `json:"conflicting_jobs"`
 	RunSummaryPath  string                 `json:"run_summary_path,omitempty"`
+	SummaryWritten  *bool                  `json:"summary_written,omitempty"`
+	SummaryError    string                 `json:"summary_error,omitempty"`
 }
 
 type jobToolResponse struct {
 	Job            JobRecord `json:"job"`
 	RunSummaryPath string    `json:"run_summary_path,omitempty"`
+	SummaryWritten *bool     `json:"summary_written,omitempty"`
+	SummaryError   string    `json:"summary_error,omitempty"`
 	Error          string    `json:"error,omitempty"`
 }
 
@@ -150,29 +157,112 @@ type jobTailResponse struct {
 	LinesRequested int    `json:"lines_requested"`
 	Output         string `json:"output"`
 	RunSummaryPath string `json:"run_summary_path,omitempty"`
+	SummaryWritten *bool  `json:"summary_written,omitempty"`
+	SummaryError   string `json:"summary_error,omitempty"`
 }
 
 type jobListResponse struct {
 	Jobs           []JobRecord `json:"jobs"`
 	Warnings       []string    `json:"warnings,omitempty"`
 	RunSummaryPath string      `json:"run_summary_path,omitempty"`
+	SummaryWritten *bool       `json:"summary_written,omitempty"`
+	SummaryError   string      `json:"summary_error,omitempty"`
 }
 
 type jobManager struct {
-	pool      *Pool
-	now       func() time.Time
-	mu        sync.RWMutex
-	jobs      map[string]JobRecord // job_id -> JobRecord
-	hostLocks keyedLocker          // physicalKey -> brief Phase1/Phase3 lock
-	jobLocks  keyedLocker          // job_id -> status/stop serialization
-	summaryMu sync.Mutex
+	pool         *Pool
+	now          func() time.Time
+	mu           sync.RWMutex
+	jobs         map[string]JobRecord // job_id -> JobRecord
+	leaseSyncAt  map[string]time.Time // physicalKey -> last confirmed remote lease sync time
+	leaseSyncErr map[string]string    // physicalKey -> last lease sync failure (invalidates leaseSyncAt)
+	hostLocks    keyedLocker          // physicalKey -> brief Phase1/Phase3 lock
+	jobLocks     keyedLocker          // job_id -> status/stop serialization
+	summaryMu    sync.Mutex
 }
 
 func newJobManager(pool *Pool) *jobManager {
 	return &jobManager{
-		pool: pool,
-		jobs: make(map[string]JobRecord),
+		pool:         pool,
+		jobs:         make(map[string]JobRecord),
+		leaseSyncAt:  make(map[string]time.Time),
+		leaseSyncErr: make(map[string]string),
 	}
+}
+
+func (m *jobManager) leaseSyncedAt(physicalKey string) (time.Time, bool) {
+	m.mu.RLock()
+	t, ok := m.leaseSyncAt[physicalKey]
+	m.mu.RUnlock()
+	return t, ok
+}
+
+func (m *jobManager) leaseSyncFailed(physicalKey string) (string, bool) {
+	m.mu.RLock()
+	msg, ok := m.leaseSyncErr[physicalKey]
+	m.mu.RUnlock()
+	return msg, ok
+}
+
+func (m *jobManager) markLeaseSynced(physicalKey string, at time.Time) {
+	if physicalKey == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.leaseSyncErr, physicalKey)
+	m.leaseSyncAt[physicalKey] = at
+	m.mu.Unlock()
+}
+
+func (m *jobManager) markLeaseSyncFailed(physicalKey, reason string) {
+	if physicalKey == "" {
+		return
+	}
+	m.mu.Lock()
+	delete(m.leaseSyncAt, physicalKey)
+	m.leaseSyncErr[physicalKey] = nonEmptyString(reason, "lease sync failed")
+	m.mu.Unlock()
+}
+
+func (m *jobManager) snapshotJobs() []JobRecord {
+	m.mu.RLock()
+	out := make([]JobRecord, 0, len(m.jobs))
+	for _, r := range m.jobs {
+		out = append(out, r)
+	}
+	m.mu.RUnlock()
+	slices.SortFunc(out, func(a, b JobRecord) int {
+		aRank := jobSortRank(a)
+		bRank := jobSortRank(b)
+		if aRank != bRank {
+			return aRank - bRank
+		}
+		if a.UpdatedAt != b.UpdatedAt {
+			return strings.Compare(b.UpdatedAt, a.UpdatedAt)
+		}
+		return strings.Compare(b.JobID, a.JobID)
+	})
+	return out
+}
+
+func jobSortRank(r JobRecord) int {
+	switch {
+	case r.State == "cleanup_pending" || r.LeaseState == "cleanup_pending" || r.OwnershipMismatch:
+		return 0
+	case r.LeaseState != "released":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func (m *jobManager) writeSummaryOutcome(cfg *config, now time.Time) (string, *bool, string) {
+	path, err := m.writeRunSummary(cfg, now)
+	ok := err == nil
+	if err != nil {
+		return path, &ok, err.Error()
+	}
+	return path, &ok, ""
 }
 
 func (m *jobManager) currentTime() time.Time {
@@ -212,7 +302,7 @@ func (m *jobManager) cardLeasesForHost(physicalKey string) map[int]cardLeaseInfo
 		}
 		for _, gpuID := range rec.GPUIDs {
 			if existing, exists := out[gpuID]; !exists || (existing.LeaseState != "cleanup_pending" && ls == "cleanup_pending") {
-				out[gpuID] = cardLeaseInfo{JobID: rec.JobID, LeaseState: ls}
+				out[gpuID] = cardLeaseInfo{JobID: rec.JobID, Owner: rec.Owner, LeaseState: ls}
 			}
 		}
 	}
@@ -221,6 +311,7 @@ func (m *jobManager) cardLeasesForHost(physicalKey string) map[int]cardLeaseInfo
 
 // syncHostLeases fetches ONLY active/blocking remote leases (bounded output) and
 // fails explicitly on offline auth/bastion, SSH error, output truncation, corrupt JSON, or parse error.
+// Any failure invalidates the prior leaseSyncAt timestamp so stale cached queries fail closed to unknown.
 func (m *jobManager) syncHostLeases(ctx context.Context, hostAlias string) error {
 	cfg := m.pool.Snapshot()
 	n, err := cfg.target(hostAlias)
@@ -230,41 +321,45 @@ func (m *jobManager) syncHostLeases(ctx context.Context, hostAlias string) error
 	if n.Container != "" {
 		return fmt.Errorf("container alias %q cannot host physical leases", hostAlias)
 	}
-	if n.Via != "direct" {
-		bName, bErr := cfg.routeBastion(n)
-		if bErr != nil || !m.pool.bastionLive(bName) {
-			return fmt.Errorf("bastion %s not connected", bName)
-		}
-		if n.Via == "bastion" && n.Auth == "password" && n.Password == "" && !m.pool.hasCachedPassword(nodeAuthKey(hostAlias)) {
-			return fmt.Errorf("password not cached for %s", hostAlias)
-		}
-	} else if n.Auth == "password" && n.Password == "" && !m.pool.hasCachedPassword(nodeAuthKey(hostAlias)) {
-		return fmt.Errorf("password not cached for %s", hostAlias)
-	}
 	group, ok := resolvePhysicalHostGroup(cfg, hostAlias)
 	if !ok {
 		return fmt.Errorf("cannot resolve physical host for %s", hostAlias)
 	}
+	physKey := group.Key.stringKey()
+	fail := func(cause error) error {
+		m.markLeaseSyncFailed(physKey, cause.Error())
+		return cause
+	}
+	if n.Via != "direct" {
+		bName, bErr := cfg.routeBastion(n)
+		if bErr != nil || !m.pool.bastionLive(bName) {
+			return fail(fmt.Errorf("bastion %s not connected", bName))
+		}
+		if n.Via == "bastion" && n.Auth == "password" && n.Password == "" && !m.pool.hasCachedPassword(nodeAuthKey(hostAlias)) {
+			return fail(fmt.Errorf("password not cached for %s", hostAlias))
+		}
+	} else if n.Auth == "password" && n.Password == "" && !m.pool.hasCachedPassword(nodeAuthKey(hostAlias)) {
+		return fail(fmt.Errorf("password not cached for %s", hostAlias))
+	}
 	stateDir := resolveConfiguredStateDir(cfg)
 	res, err := m.pool.Run(ctx, hostAlias, buildListActiveLeasesScript(stateDir), "", fleetLeaseSyncTimeout, false)
 	if err != nil {
-		return err
+		return fail(err)
 	}
 	if res.Code != 0 {
-		return fmt.Errorf("active lease scan exited with code %d: %s", res.Code, strings.TrimSpace(res.Stderr))
+		return fail(fmt.Errorf("active lease scan exited with code %d: %s", res.Code, strings.TrimSpace(res.Stderr)))
 	}
 	if res.StdoutTruncated {
-		return errors.New("active lease scan output truncated; lease state incomplete")
+		return fail(errors.New("active lease scan output truncated; lease state incomplete"))
 	}
 	if corrupt := parseCorruptFiles(res.Stdout); len(corrupt) > 0 {
-		return fmt.Errorf("corrupt lease record(s): %s", strings.Join(corrupt, ", "))
+		return fail(fmt.Errorf("corrupt lease record(s): %s", strings.Join(corrupt, ", ")))
 	}
 	records, err := parseStrictRemoteJobList(res.Stdout)
 	if err != nil {
-		return fmt.Errorf("active lease parse failed: %w", err)
+		return fail(fmt.Errorf("active lease parse failed: %w", err))
 	}
 
-	physKey := group.Key.stringKey()
 	activeIDs := make(map[string]bool, len(records))
 	m.mu.Lock()
 	for _, r := range records {
@@ -275,6 +370,7 @@ func (m *jobManager) syncHostLeases(ctx context.Context, hostAlias string) error
 			existing.GPUIDs = slices.Clone(r.GPUIDs)
 			existing.Owner = nonEmptyString(r.Owner, existing.Owner)
 			existing.ExpiresAt = nonEmptyString(r.ExpiresAt, existing.ExpiresAt)
+			existing.Question = nonEmptyString(r.Question, existing.Question)
 			existing.PhysicalKey = physKey
 			existing.PhysicalHost = group.PhysicalHost
 			m.jobs[r.JobID] = existing
@@ -291,6 +387,8 @@ func (m *jobManager) syncHostLeases(ctx context.Context, hostAlias string) error
 			m.jobs[id] = existing
 		}
 	}
+	delete(m.leaseSyncErr, physKey)
+	m.leaseSyncAt[physKey] = m.currentTime()
 	m.mu.Unlock()
 	return nil
 }
@@ -315,7 +413,7 @@ func (s *toolService) registerJobTools(srv *mcp.Server) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "job_start",
-		Description: "Start a managed single-host Docker job with cooperative GPU leasing, remote TTL safeguard, and run-summary tracking",
+		Description: "Start a managed single-host Docker job after acquiring a cooperative GPU lease, verifying live GPU occupancy, and arming a remote TTL safeguard (requires auto-reclaim by default; pass require_auto_reclaim=false only when manually taking cleanup responsibility)",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args jobStartArgs) (*mcp.CallToolResult, any, error) {
 		id := s.beginActivity(args.Host, "job_start")
 		res, err := s.jobStart(ctx, args)
@@ -328,7 +426,7 @@ func (s *toolService) registerJobTools(srv *mcp.Server) {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "job_status",
-		Description: "Inspect a managed job's live container/lease state, recover after SSH disconnect, and run verified cleanup on exit or TTL expiry",
+		Description: "Inspect a managed job's live container/lease state (by default, automatically runs verified cleanup if the container exited or TTL expired; set inspect_only=true for strict read-only inspection without mutating remote state)",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, args jobStatusArgs) (*mcp.CallToolResult, any, error) {
 		id := s.beginActivity(args.Host, "job_status")
 		res, err := s.jobStatus(ctx, args)
@@ -630,35 +728,68 @@ func parseConflictingJobs(stdout string) []JobRecord {
 	return out
 }
 
-func parseRemoteJobList(stdout string) []JobRecord {
-	if strings.Contains(stdout, jobMarkerEmpty) {
-		return nil
+func stripJobCorruptLines(stdout string) (string, bool) {
+	var kept []string
+	sawCorrupt := false
+	for _, line := range strings.Split(stdout, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), jobMarkerCorrupt) {
+			sawCorrupt = true
+			continue
+		}
+		kept = append(kept, line)
 	}
-	chunks := strings.Split(stdout, jobMarkerFileSep)
+	return strings.Join(kept, "\n"), sawCorrupt
+}
+
+func parseRemoteJobListChecked(stdout string) ([]JobRecord, int) {
+	cleaned, sawCorrupt := stripJobCorruptLines(stdout)
+	if strings.Contains(cleaned, jobMarkerEmpty) {
+		return nil, 0
+	}
+	if strings.TrimSpace(cleaned) == "" {
+		if sawCorrupt {
+			return nil, 0
+		}
+		// Blank output without __RMCP_EMPTY__ indicates a 0-byte or unreadable record.
+		return nil, 1
+	}
+	chunks := strings.Split(cleaned, jobMarkerFileSep)
 	var out []JobRecord
+	invalidCount := 0
 	for _, chunk := range chunks {
 		trimmed := strings.TrimSpace(chunk)
 		if trimmed == "" {
+			invalidCount++
 			continue
 		}
 		var rec JobRecord
-		if err := json.Unmarshal([]byte(trimmed), &rec); err == nil && rec.JobID != "" {
-			out = append(out, rec)
+		if err := json.Unmarshal([]byte(trimmed), &rec); err != nil || rec.JobID == "" || rec.LeaseState == "" {
+			invalidCount++
+			continue
 		}
+		out = append(out, rec)
 	}
-	return out
+	return out, invalidCount
+}
+
+func parseRemoteJobList(stdout string) []JobRecord {
+	recs, _ := parseRemoteJobListChecked(stdout)
+	return recs
 }
 
 func parseStrictRemoteJobList(stdout string) ([]JobRecord, error) {
 	if strings.Contains(stdout, jobMarkerEmpty) {
 		return nil, nil
 	}
+	if strings.TrimSpace(stdout) == "" {
+		return nil, errors.New("empty remote lease output without empty marker")
+	}
 	chunks := strings.Split(stdout, jobMarkerFileSep)
 	var out []JobRecord
 	for _, chunk := range chunks {
 		trimmed := strings.TrimSpace(chunk)
 		if trimmed == "" {
-			continue
+			return nil, errors.New("empty lease JSON record")
 		}
 		var rec JobRecord
 		if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
@@ -746,15 +877,30 @@ func (m *jobManager) readRemoteJob(ctx context.Context, host, stateDir, jobID st
 	return parseSingleRemoteJob(res.Stdout)
 }
 
-func (m *jobManager) fetchRemoteJobs(ctx context.Context, host, stateDir string) ([]JobRecord, error) {
+func (m *jobManager) fetchRemoteJobs(ctx context.Context, host, stateDir string) ([]JobRecord, bool, []string, error) {
 	res, err := m.pool.Run(ctx, host, buildListJobsScript(stateDir), "", jobCommandTimeout, false)
 	if err != nil {
-		return nil, err
+		return nil, false, nil, err
 	}
 	if res.Code != 0 {
-		return nil, fmt.Errorf("failed listing remote jobs on %s (exit %d): %s", host, res.Code, strings.TrimSpace(res.Stderr))
+		return nil, false, nil, fmt.Errorf("failed listing remote jobs on %s (exit %d): %s", host, res.Code, strings.TrimSpace(res.Stderr))
 	}
-	return parseRemoteJobList(res.Stdout), nil
+	recs, invalidCount := parseRemoteJobListChecked(res.Stdout)
+	var warns []string
+	complete := true
+	if res.StdoutTruncated {
+		complete = false
+		warns = append(warns, "remote job list output truncated; lease state incomplete")
+	}
+	if corrupt := parseCorruptFiles(res.Stdout); len(corrupt) > 0 {
+		complete = false
+		warns = append(warns, fmt.Sprintf("corrupt lease record(s): %s", strings.Join(corrupt, ", ")))
+	}
+	if invalidCount > 0 {
+		complete = false
+		warns = append(warns, fmt.Sprintf("%d remote job record(s) failed JSON validation; lease state incomplete", invalidCount))
+	}
+	return recs, complete, warns, nil
 }
 
 func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.CallToolResult, error) {
@@ -837,7 +983,7 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 			}
 			mgr.recordJob(c)
 		}
-		summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		unlockHost()
 
 		items := make([]jobLeaseConflictItem, 0, len(conflicts))
@@ -859,6 +1005,8 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 			RequestedGPUIDs: gpuIDs,
 			ConflictingJobs: items,
 			RunSummaryPath:  summaryPath,
+			SummaryWritten:  sumOK,
+			SummaryError:    sumErr,
 		}, true)
 	}
 	if reserveRes.Code != 0 || !strings.Contains(reserveRes.Stdout, jobMarkerReserved) {
@@ -867,7 +1015,7 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 	}
 
 	mgr.recordJob(rec)
-	summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+	summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 	unlockHost()
 
 	s.audit(args.Host, "job_start", fmt.Sprintf("job_id=%s physical_host=%s gpu_ids=%v image=%s ttl=%ds", jobID, group.PhysicalHost, gpuIDs, args.Image, ttl))
@@ -901,22 +1049,32 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 			_, _ = s.pool.Run(reqCtx, args.Host, buildCancelSafeguardScript(rec), "", jobCommandTimeout, true)
 		}
 		mgr.recordJob(rec)
-		summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		return jsonToolResult(jobToolResponse{
 			Job:            rec,
 			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
 			Error:          cause.Error(),
 		}, true)
 	}
 
-	// Phase 2a: Capture pre_start_vram_mib / pre_start_vram_pct per allocated GPU and auto-detect vendor.
-	probeRes, probeErr := s.pool.Run(reqCtx, args.Host, gpuProbeScript, "", gpuProbeTimeout, false)
+	// Phase 2a: Capture pre_start_vram_mib / pre_start_vram_pct, auto-detect vendor, AND
+	// perform final live occupancy check on requested GPU IDs (fail-closed on incomplete process probe).
+	probeRes, probeErr := s.pool.Run(reqCtx, args.Host, jobStrictGPUProbeScript(), "", gpuProbeTimeout, false)
 	resolvedGPUMode := gpuMode
 	if probeErr != nil {
 		if gpuMode != "none" {
 			return abortConfirmedNotStarted(fmt.Errorf("pre-start GPU probe failed: %w", probeErr))
 		}
+	} else if strings.Contains(probeRes.Stdout, jobMarkerGPUPidErr) {
+		if gpuMode != "none" {
+			return abortConfirmedNotStarted(errors.New("pre-start GPU process ownership query failed; refusing launch because card occupancy cannot be confirmed"))
+		}
 	} else if parsed, parseErr := parseGPUProbeOutput(probeRes.Stdout, probeRes.Code, probeRes.Stderr); parseErr == nil && parsed.Known {
+		if parsed.ProcessProbeIncomplete && gpuMode != "none" {
+			return abortConfirmedNotStarted(errors.New("pre-start GPU process probe incomplete; refusing launch because card occupancy cannot be confirmed"))
+		}
 		if len(parsed.Cards) == 0 && gpuMode != "none" {
 			return abortConfirmedNotStarted(fmt.Errorf("pre-start GPU probe returned 0 cards on host %s (use gpu_mode=\"none\" for CPU-only jobs)", group.PhysicalHost))
 		}
@@ -928,6 +1086,32 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 			for _, c := range parsed.Cards {
 				cardByIdx[c.Index] = c
 			}
+			allocSet := make(map[int]bool, len(gpuIDs))
+			for _, gid := range gpuIDs {
+				allocSet[gid] = true
+			}
+			// Final pre-launch occupancy gate: refuse to launch on cards with active unleased processes
+			// (or unexplained high VRAM) unless caller explicitly opted into allow_shared_gpu=true.
+			if gpuMode != "none" && !args.AllowSharedGPU {
+				for _, proc := range parsed.Processes {
+					if len(proc.Cards) == 0 {
+						who := nonEmptyString(proc.User, nonEmptyString(proc.OSUser, "unknown"))
+						return abortConfirmedNotStarted(fmt.Errorf("pre-start occupancy check blocked launch: detected GPU process PID %d [%s] %q without card index mapping (pass allow_shared_gpu=true only if intentional)",
+							proc.PID, who, proc.Command))
+					}
+					for _, pc := range proc.Cards {
+						if allocSet[pc] {
+							who := nonEmptyString(proc.User, nonEmptyString(proc.OSUser, "unknown"))
+							ctr := nonEmptyString(proc.Container, proc.ContainerID)
+							if ctr != "" {
+								who += " (" + ctr + ")"
+							}
+							return abortConfirmedNotStarted(fmt.Errorf("pre-start occupancy check blocked launch: gpu_id %d is actively used by PID %d [%s] %q (pass allow_shared_gpu=true only if intentional)",
+								pc, proc.PID, who, proc.Command))
+						}
+					}
+				}
+			}
 			for _, gid := range gpuIDs {
 				c, ok := cardByIdx[gid]
 				if !ok {
@@ -935,6 +1119,14 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 						return abortConfirmedNotStarted(fmt.Errorf("requested gpu_id %d not found on host %s (found %d cards)", gid, group.PhysicalHost, len(parsed.Cards)))
 					}
 					continue
+				}
+				if gpuMode != "none" && !args.AllowSharedGPU && !c.Free {
+					if c.UsedMiB >= 0 {
+						return abortConfirmedNotStarted(fmt.Errorf("pre-start occupancy check blocked launch: gpu_id %d already uses %d/%d MiB VRAM without a matching lease (pass allow_shared_gpu=true only if intentional)",
+							gid, c.UsedMiB, c.TotalMiB))
+					}
+					return abortConfirmedNotStarted(fmt.Errorf("pre-start occupancy check blocked launch: gpu_id %d already uses %d%% VRAM without a matching lease (pass allow_shared_gpu=true only if intentional)",
+						gid, c.UsedPct))
 				}
 				if c.UsedMiB >= 0 {
 					rec.PreStartVRAMMiB[gid] = c.UsedMiB
@@ -992,8 +1184,12 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 		return abortConfirmedNotStarted(fmt.Errorf("failed arming remote TTL safeguard before container start: %w", armErr))
 	}
 	parseSafeguardOutput(armRes.Stdout, &rec)
+	requireAutoReclaim := args.RequireAutoReclaim == nil || *args.RequireAutoReclaim
 	if !rec.AutoReclaimSupported {
-		rec.Warnings = append(rec.Warnings, "host does not support lingered systemd-run or detached sentinel; auto_reclaim_supported=false (TTL auto-reclaim is NOT active)")
+		if requireAutoReclaim {
+			return abortConfirmedNotStarted(fmt.Errorf("host %s does not support lingered systemd-run or detached sentinel (auto_reclaim_supported=false); refusing unattended launch before starting container—pass require_auto_reclaim=false only if you take explicit manual cleanup responsibility", group.PhysicalHost))
+		}
+		rec.Warnings = append(rec.Warnings, "host does not support lingered systemd-run or detached sentinel; auto_reclaim_supported=false (TTL auto-reclaim is NOT active; caller opted out via require_auto_reclaim=false)")
 	}
 
 	// Persist pre-start VRAM, open ports, and armed safeguard metadata BEFORE docker run,
@@ -1007,16 +1203,20 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 				latest.PhysicalKey = group.Key.stringKey()
 				latest.PhysicalHost = group.PhysicalHost
 				mgr.recordJob(latest)
-				summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
+				summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 				return jsonToolResult(jobToolResponse{
 					Job:            latest,
 					RunSummaryPath: summaryPath,
+					SummaryWritten: sumOK,
+					SummaryError:   sumErr,
 					Error:          fmt.Sprintf("container launch aborted because job %s transitioned to %s/%s before docker run", jobID, latest.State, latest.LeaseState),
 				}, true)
 			}
 			return jsonToolResult(jobToolResponse{
 				Job:            rec,
 				RunSummaryPath: summaryPath,
+				SummaryWritten: sumOK,
+				SummaryError:   sumErr,
 				Error:          fmt.Sprintf("container launch aborted: %v", writeErr),
 			}, true)
 		}
@@ -1036,10 +1236,12 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 			latest.PhysicalKey = group.Key.stringKey()
 			latest.PhysicalHost = group.PhysicalHost
 			mgr.recordJob(latest)
-			summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
+			summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 			return jsonToolResult(jobToolResponse{
 				Job:            latest,
 				RunSummaryPath: summaryPath,
+				SummaryWritten: sumOK,
+				SummaryError:   sumErr,
 				Error:          fmt.Sprintf("container launch aborted because job %s transitioned to %s/%s before docker run", jobID, latest.State, latest.LeaseState),
 			}, true)
 		}
@@ -1064,10 +1266,12 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 			rec.CleanupError = "launch-time docker inspect failed; ownership unverified"
 		}
 		mgr.recordJob(rec)
-		summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		return jsonToolResult(jobToolResponse{
 			Job:            rec,
 			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
 			Error:          nonEmptyString(rec.CleanupError, "launch-time docker inspect failed; lease retained in cleanup_pending"),
 		}, true)
 	}
@@ -1104,8 +1308,14 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 					unlock()
 				}
 				mgr.recordJob(rec)
-				summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
-				return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath, Error: rec.CleanupError}, true)
+				summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
+				return jsonToolResult(jobToolResponse{
+					Job:            rec,
+					RunSummaryPath: summaryPath,
+					SummaryWritten: sumOK,
+					SummaryError:   sumErr,
+					Error:          rec.CleanupError,
+				}, true)
 			}
 			if ins.ByName.Exists {
 				if ins.ByName.LabelJobID != rec.JobID {
@@ -1120,8 +1330,14 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 						unlock()
 					}
 					mgr.recordJob(rec)
-					summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
-					return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath, Error: rec.CleanupError}, true)
+					summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
+					return jsonToolResult(jobToolResponse{
+						Job:            rec,
+						RunSummaryPath: summaryPath,
+						SummaryWritten: sumOK,
+						SummaryError:   sumErr,
+						Error:          rec.CleanupError,
+					}, true)
 				}
 				// Our container WAS created despite timeout/error -> adopt it and either keep active or verify cleanup!
 				rec.ContainerID = ins.ByName.ID
@@ -1137,18 +1353,26 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 						unlock()
 					}
 					mgr.recordJob(rec)
-					summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
+					summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 					return jsonToolResult(jobToolResponse{
 						Job:            rec,
 						RunSummaryPath: summaryPath,
+						SummaryWritten: sumOK,
+						SummaryError:   sumErr,
 						Error:          fmt.Sprintf("%s; container %s is running and lease remains active—use job_status/job_stop to manage it", causeMsg, rec.ContainerID),
 					}, true)
 				}
 				ec := ins.ByName.ExitCode
 				rec.ExitCode = &ec
 				rec = s.verifyAndFinalizeCleanup(reqCtx, args.Host, group, cfg, rec, "failed", true)
-				summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
-				return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath, Error: causeMsg}, true)
+				summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
+				return jsonToolResult(jobToolResponse{
+					Job:            rec,
+					RunSummaryPath: summaryPath,
+					SummaryWritten: sumOK,
+					SummaryError:   sumErr,
+					Error:          causeMsg,
+				}, true)
 			}
 			if !ins.ByNameConfirmedMissing {
 				// Inspection did NOT explicitly confirm container absence -> fail closed into cleanup_pending!
@@ -1162,8 +1386,14 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 					unlock()
 				}
 				mgr.recordJob(rec)
-				summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
-				return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath, Error: rec.CleanupError}, true)
+				summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
+				return jsonToolResult(jobToolResponse{
+					Job:            rec,
+					RunSummaryPath: summaryPath,
+					SummaryWritten: sumOK,
+					SummaryError:   sumErr,
+					Error:          rec.CleanupError,
+				}, true)
 			}
 			// Docker CONFIRMED container absence (no error, explicit ByNameConfirmedMissing) -> safe to release lease!
 			return abortConfirmedNotStarted(errors.New(causeMsg))
@@ -1173,10 +1403,12 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 		rec.Warnings = append(rec.Warnings, fmt.Sprintf("SSH interrupted during container launch (%v); lease kept active—call job_status(host=%q, job_id=%q) to recover without launching a duplicate container", launchErr, args.Host, jobID))
 		rec.UpdatedAt = mgr.currentTime().UTC().Format(time.RFC3339)
 		mgr.recordJob(rec)
-		summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		return jsonToolResult(jobToolResponse{
 			Job:            rec,
 			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
 			Error:          fmt.Sprintf("container launch result unknown (%v); call job_status to recover", launchErr),
 		}, true)
 	}
@@ -1214,10 +1446,12 @@ func (s *toolService) jobStart(ctx context.Context, args jobStartArgs) (*mcp.Cal
 		mgr.recordJob(rec)
 	}
 
-	summaryPath, _ = mgr.writeRunSummary(cfg, mgr.currentTime())
+	summaryPath, sumOK, sumErr = mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 	return jsonToolResult(jobToolResponse{
 		Job:            rec,
 		RunSummaryPath: summaryPath,
+		SummaryWritten: sumOK,
+		SummaryError:   sumErr,
 	}, rec.State == "cleanup_pending")
 }
 
@@ -1786,18 +2020,20 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 
 	if rec.LeaseState == "released" {
 		mgr.recordJob(rec)
-		summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
-		return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath}, false)
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
+		return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath, SummaryWritten: sumOK, SummaryError: sumErr}, false)
 	}
 
 	// Item 10: NEVER overwrite cleanup_pending or ownership_mismatch back to running/active!
 	if rec.State == "cleanup_pending" || rec.LeaseState == "cleanup_pending" || rec.OwnershipMismatch {
 		mgr.recordJob(rec)
-		summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		errMsg := nonEmptyString(rec.CleanupError, "job is in cleanup_pending state; resolve issue or run job_stop to re-verify")
 		return jsonToolResult(jobToolResponse{
 			Job:            rec,
 			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
 			Error:          errMsg,
 		}, true)
 	}
@@ -1805,10 +2041,12 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 	ins, insErr := s.inspectJobContainer(reqCtx, args.Host, rec)
 	if insErr != nil {
 		mgr.recordJob(rec)
-		summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		return jsonToolResult(jobToolResponse{
 			Job:            rec,
 			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
 			Error:          fmt.Sprintf("failed inspecting container: %v", insErr),
 		}, true)
 	}
@@ -1821,7 +2059,7 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 		rec.CleanupError = mismatchErr.Error()
 		rec.OwnershipMismatch = true
 		rec.UpdatedAt = mgr.currentTime().UTC().Format(time.RFC3339)
-		if n.Access == "full" {
+		if !args.InspectOnly && n.Access == "full" {
 			if writeCtx, _, wErr := s.pool.BeginRequest(ctx, args.Host, true); wErr == nil {
 				if unlock, lErr := mgr.hostLocks.lock(writeCtx, group.Key.stringKey()); lErr == nil {
 					_ = mgr.writeRemoteJob(writeCtx, args.Host, rec)
@@ -1830,10 +2068,12 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 			}
 		}
 		mgr.recordJob(rec)
-		summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		return jsonToolResult(jobToolResponse{
 			Job:            rec,
 			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
 			Error:          mismatchErr.Error(),
 		}, true)
 	}
@@ -1842,6 +2082,27 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 	expired := false
 	if exp, parseErr := time.Parse(time.RFC3339, rec.ExpiresAt); parseErr == nil && !now.Before(exp) {
 		expired = true
+	}
+
+	// Strict read-only inspection mode: report live container/expiry/exit state WITHOUT
+	// mutating remote JSON or running stop/cleanup.
+	if args.InspectOnly {
+		if owned != nil {
+			rec.ContainerPID = owned.PID
+			rec.ContainerPIDs = mergePIDs(rec.ContainerPIDs, owned.PID, ins.TopPIDs)
+			if !owned.Running {
+				ec := owned.ExitCode
+				rec.ExitCode = &ec
+				rec.Warnings = append(rec.Warnings, fmt.Sprintf("inspect_only=true: container exited (exit_code=%d); run job_status(inspect_only=false) or job_stop to execute verified cleanup and release lease", ec))
+			} else if expired {
+				rec.Warnings = append(rec.Warnings, "inspect_only=true: TTL expired while container is still running; run job_status(inspect_only=false) or job_stop to stop and verify release")
+			}
+		} else {
+			rec.Warnings = append(rec.Warnings, "inspect_only=true: container is no longer present; run job_status(inspect_only=false) or job_stop to verify GPU release and clear lease")
+		}
+		mgr.recordJob(rec)
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, now)
+		return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath, SummaryWritten: sumOK, SummaryError: sumErr}, false)
 	}
 
 	switch {
@@ -1862,10 +2123,12 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 							latest.PhysicalKey = group.Key.stringKey()
 							latest.PhysicalHost = group.PhysicalHost
 							mgr.recordJob(latest)
-							summaryPath, _ := mgr.writeRunSummary(cfg, now)
+							summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, now)
 							return jsonToolResult(jobToolResponse{
 								Job:            latest,
 								RunSummaryPath: summaryPath,
+								SummaryWritten: sumOK,
+								SummaryError:   sumErr,
 								Error:          latest.CleanupError,
 							}, latest.State == "cleanup_pending" || latest.OwnershipMismatch)
 						}
@@ -1874,8 +2137,8 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 			}
 		}
 		mgr.recordJob(rec)
-		summaryPath, _ := mgr.writeRunSummary(cfg, now)
-		return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath}, false)
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, now)
+		return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath, SummaryWritten: sumOK, SummaryError: sumErr}, false)
 
 	case owned != nil && owned.Running && expired:
 		if n.Access != "full" {
@@ -1887,10 +2150,12 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 		}
 		rec.StopReason = "ttl_expired"
 		rec = s.verifyAndFinalizeCleanup(writeCtx, args.Host, group, cfg, rec, "stopped", true)
-		summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		return jsonToolResult(jobToolResponse{
 			Job:            rec,
 			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
 			Error:          rec.CleanupError,
 		}, rec.State == "cleanup_pending")
 
@@ -1918,10 +2183,12 @@ func (s *toolService) jobStatus(ctx context.Context, args jobStatusArgs) (*mcp.C
 			return nil, wErr
 		}
 		rec = s.verifyAndFinalizeCleanup(writeCtx, args.Host, group, cfg, rec, targetState, removeCtr)
-		summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 		return jsonToolResult(jobToolResponse{
 			Job:            rec,
 			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
 			Error:          rec.CleanupError,
 		}, rec.State == "cleanup_pending")
 	}
@@ -1964,8 +2231,13 @@ func (s *toolService) jobStop(ctx context.Context, args jobStopArgs) (*mcp.CallT
 
 	if rec.LeaseState == "released" {
 		mgr.recordJob(rec)
-		summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
-		return jsonToolResult(jobToolResponse{Job: rec, RunSummaryPath: summaryPath}, false)
+		summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
+		return jsonToolResult(jobToolResponse{
+			Job:            rec,
+			RunSummaryPath: summaryPath,
+			SummaryWritten: sumOK,
+			SummaryError:   sumErr,
+		}, false)
 	}
 
 	// Preserve existing cleanup_pending / ownership_mismatch until verification succeeds;
@@ -1980,11 +2252,13 @@ func (s *toolService) jobStop(ctx context.Context, args jobStopArgs) (*mcp.CallT
 	}
 
 	rec = s.verifyAndFinalizeCleanup(reqCtx, args.Host, group, cfg, rec, "stopped", true)
-	summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+	summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 	isErr := rec.OwnershipMismatch || rec.State == "cleanup_pending" || rec.LeaseState != "released"
 	return jsonToolResult(jobToolResponse{
 		Job:            rec,
 		RunSummaryPath: summaryPath,
+		SummaryWritten: sumOK,
+		SummaryError:   sumErr,
 		Error:          rec.CleanupError,
 	}, isErr)
 }
@@ -2030,13 +2304,15 @@ func (s *toolService) jobTail(ctx context.Context, args jobTailArgs) (*mcp.CallT
 	if !res.StdoutTruncated {
 		output = truncateOutput(output)
 	}
-	summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+	summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 	return jsonToolResult(jobTailResponse{
 		JobID:          rec.JobID,
 		PhysicalHost:   group.PhysicalHost,
 		LinesRequested: lines,
 		Output:         output,
 		RunSummaryPath: summaryPath,
+		SummaryWritten: sumOK,
+		SummaryError:   sumErr,
 	}, false)
 }
 
@@ -2090,21 +2366,25 @@ func (s *toolService) jobList(ctx context.Context, args jobListArgs) (*mcp.CallT
 				n := cfg.Nodes[alias]
 				if n.Via != "direct" {
 					if bName, bErr := cfg.routeBastion(n); bErr != nil || !s.pool.bastionLive(bName) {
+						reason := fmt.Sprintf("bastion %s not connected", bName)
+						mgr.markLeaseSyncFailed(group.Key.stringKey(), reason)
 						mu.Lock()
-						warnings = append(warnings, fmt.Sprintf("%s: bastion %s not connected", group.PhysicalHost, bName))
+						warnings = append(warnings, fmt.Sprintf("%s: %s", group.PhysicalHost, reason))
 						mu.Unlock()
 						return
 					}
 				}
 				listCtx = withNoPrompt(ctx)
 			}
-			recs, err := mgr.fetchRemoteJobs(listCtx, alias, stateDir)
+			recs, complete, fetchWarns, err := mgr.fetchRemoteJobs(listCtx, alias, stateDir)
 			mu.Lock()
 			defer mu.Unlock()
 			if err != nil {
+				mgr.markLeaseSyncFailed(group.Key.stringKey(), err.Error())
 				warnings = append(warnings, fmt.Sprintf("%s: %v", group.PhysicalHost, err))
 				return
 			}
+			activeIDs := make(map[string]bool, len(recs))
 			for _, r := range recs {
 				if r.PhysicalKey == "" {
 					r.PhysicalKey = group.Key.stringKey()
@@ -2112,11 +2392,33 @@ func (s *toolService) jobList(ctx context.Context, args jobListArgs) (*mcp.CallT
 				if r.PhysicalHost == "" {
 					r.PhysicalHost = group.PhysicalHost
 				}
+				if r.LeaseState != "released" {
+					activeIDs[r.JobID] = true
+				}
 				mgr.recordJob(r)
 				if args.IncludeFinished || r.LeaseState != "released" {
 					allJobs = append(allJobs, r)
 				}
 			}
+			if !complete {
+				for _, fw := range fetchWarns {
+					warnings = append(warnings, fmt.Sprintf("%s: %s", group.PhysicalHost, fw))
+				}
+				mgr.markLeaseSyncFailed(group.Key.stringKey(), strings.Join(fetchWarns, "; "))
+				return
+			}
+			// Reconcile stale active cache entries when remote job scan completed cleanly.
+			physKey := group.Key.stringKey()
+			mgr.mu.Lock()
+			for id, existing := range mgr.jobs {
+				if existing.PhysicalKey == physKey && existing.LeaseState != "released" && !activeIDs[id] {
+					existing.LeaseState = "released"
+					mgr.jobs[id] = existing
+				}
+			}
+			delete(mgr.leaseSyncErr, physKey)
+			mgr.leaseSyncAt[physKey] = mgr.currentTime()
+			mgr.mu.Unlock()
 		}(tgt.alias, tgt.group)
 	}
 	wg.Wait()
@@ -2134,10 +2436,12 @@ func (s *toolService) jobList(ctx context.Context, args jobListArgs) (*mcp.CallT
 	if allJobs == nil {
 		allJobs = []JobRecord{}
 	}
-	summaryPath, _ := mgr.writeRunSummary(cfg, mgr.currentTime())
+	summaryPath, sumOK, sumErr := mgr.writeSummaryOutcome(cfg, mgr.currentTime())
 	return jsonToolResult(jobListResponse{
 		Jobs:           allJobs,
 		Warnings:       warnings,
 		RunSummaryPath: summaryPath,
+		SummaryWritten: sumOK,
+		SummaryError:   sumErr,
 	}, false)
 }

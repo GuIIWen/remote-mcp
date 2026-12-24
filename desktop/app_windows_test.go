@@ -256,8 +256,90 @@ func TestGPUOccupancyWindowHelpers(t *testing.T) {
 	if got := resolveGPUFocusAlias(all, "nmz7-ctr"); got != "nmz7" {
 		t.Fatalf("resolveGPUFocusAlias(nmz7-ctr) = %q, want nmz7", got)
 	}
-	if got := formatGPUOverview(summaryAll); !strings.Contains(got, "共 2 个有卡节点") || !strings.Contains(got, "可用 8/16 卡") || !strings.Contains(got, "1 节点在用") {
+	if got := formatGPUOverview(summaryAll); !strings.Contains(got, "共 2 个有卡节点") || !strings.Contains(got, "可候选 8/16 卡") || !strings.Contains(got, "占用 8 卡（1 节点在用）") {
 		t.Fatalf("unexpected formatGPUOverview: %q", got)
+	}
+	offlineNode := Node{Alias: "bw99", Connection: "offline", Access: "full"}
+	incompleteNode := Node{Alias: "bw98", Connection: "connected", Access: "full", GPUKnown: true, GPUVendor: "hygon", GPUAvailable: 8, GPUTotal: 8, GPUProcessIncomplete: true, GPUCards: []GPUCard{{Index: 0, UsedMiB: 4, TotalMiB: 65520, Free: true}}}
+	if got := formatGPUOverview([]Node{freeNode, offlineNode, incompleteNode}); !strings.Contains(got, "未知 2 节点") || !strings.Contains(got, "可候选 8/16 卡") || !strings.Contains(got, "占用 0 卡（0 节点在用）") || !strings.Contains(got, "未知 8 卡") {
+		t.Fatalf("disconnected/process-incomplete nodes must not inflate idle OR occupied count: %q", got)
+	}
+	if got := gpuOccupancySummary(incompleteNode); !strings.Contains(got, "状态未知") {
+		t.Fatalf("gpuOccupancySummary(incompleteNode) = %q, must report 状态未知", got)
+	}
+	if got := gpuText(incompleteNode); got != "DCU 未知/8" {
+		t.Fatalf("gpuText(incompleteNode) = %q, want DCU 未知/8", got)
+	}
+	if got := formatGPUDetailHeader(incompleteNode); strings.Contains(got, "可用") || !strings.Contains(got, "进程探测失败") {
+		t.Fatalf("formatGPUDetailHeader(incompleteNode) must never claim 可用: %q", got)
+	}
+	if got := formatNodeGPUDetailLine(incompleteNode); strings.Contains(got, "可用") || !strings.Contains(got, "进程探测失败") {
+		t.Fatalf("formatNodeGPUDetailLine(incompleteNode) must never claim 可用: %q", got)
+	}
+	incRows := gpuDetailRows(incompleteNode, false)
+	if len(incRows) != 1 || incRows[0].UserText != "状态未知" || incRows[0].Kind != "unknown" {
+		t.Fatalf("incomplete process probe card must NEVER say 空闲, got %+v", incRows)
+	}
+	if ph := emptyGPUDetailPlaceholder(incompleteNode, true); len(ph) < 5 || ph[2] != "未发现明确占用" || !strings.Contains(ph[4], "状态未知") {
+		t.Fatalf("onlyBusy placeholder on unknown node must NOT claim 当前无占用卡, got %+v", ph)
+	}
+
+	// Unidentified-owner PID, managed active lease, and unknown lease state must NEVER say 空闲!
+	gauntletNode := Node{
+		Alias: "bw77", Connection: "connected", Access: "full", GPUKnown: true, GPUVendor: "hygon",
+		GPUAvailable: 4, GPUTotal: 4,
+		GPUCards: []GPUCard{
+			{Index: 0, UsedMiB: 16, TotalMiB: 65520, Free: true, LeaseState: "none"},
+			{Index: 1, UsedMiB: 4, TotalMiB: 65520, Free: true, LeaseState: "active", ManagedJobID: "j-act", LeaseOwner: "alice"},
+			{Index: 2, UsedMiB: 4, TotalMiB: 65520, Free: true, LeaseState: "cleanup_pending", ManagedJobID: "j-pend", LeaseOwner: "bob"},
+			{Index: 3, UsedMiB: 4, TotalMiB: 65520, Free: true, LeaseState: "unknown"},
+		},
+		GPUProcesses: []GPUProcess{{PID: 54321, Cards: []int{0}, UsedMiB: 16}},
+	}
+	cand, blk, unk := desktopNodeCardCounts(gauntletNode)
+	if cand != 0 || blk != 3 || unk != 1 {
+		t.Fatalf("gauntletNode counts = (%d, %d, %d), want (0, 3, 1)", cand, blk, unk)
+	}
+	gRows := gpuDetailRows(gauntletNode, false)
+	if len(gRows) != 4 {
+		t.Fatalf("expected 4 gauntlet detail rows, got %+v", gRows)
+	}
+	for _, r := range gRows {
+		if r.UserText == "空闲" || r.Kind == "free" {
+			t.Fatalf("gauntlet card must NEVER be reported 空闲: %+v", r)
+		}
+	}
+	if !strings.Contains(gRows[1].UserText, "受管租约") || !strings.Contains(gRows[2].UserText, "待清理租约") || gRows[3].UserText != "状态未知" {
+		t.Fatalf("unexpected gauntlet detail labels: %+v", gRows)
+	}
+
+	// Job table selection must follow job_id across reorders!
+	jobsBefore := []ManagedJob{{JobID: "j-run", State: "running"}, {JobID: "j-other", State: "running"}}
+	jobsAfter := []ManagedJob{{JobID: "j-cleanup", State: "cleanup_pending"}, {JobID: "j-other", State: "running"}, {JobID: "j-run", State: "running"}}
+	if idx, id := resolveSelectedJobIndex(jobsBefore, "j-run"); idx != 0 || id != "j-run" {
+		t.Fatalf("initial resolveSelectedJobIndex = (%d, %q), want (0, j-run)", idx, id)
+	}
+	if idx, id := resolveSelectedJobIndex(jobsAfter, "j-run"); idx != 2 || id != "j-run" {
+		t.Fatalf("reordered resolveSelectedJobIndex = (%d, %q), want (2, j-run)", idx, id)
+	}
+	if idx, id := resolveSelectedJobIndex(jobsAfter, "j-gone"); idx != -1 || id != "" {
+		t.Fatalf("removed job resolveSelectedJobIndex = (%d, %q), want (-1, \"\")", idx, id)
+	}
+	if got := remoteAuthCheckboxLabel(true, true); !strings.Contains(got, "本次运行") {
+		t.Fatalf("unexpected runtime override remoteAuth label: %q", got)
+	}
+	if got := remoteAuthCheckboxLabel(true, false); !strings.Contains(got, "已写入配置") {
+		t.Fatalf("unexpected saved remoteAuth label: %q", got)
+	}
+	mainSummary := formatMainOverview(Status{
+		Nodes: []Node{busyNode, {Alias: "down1", Access: "full", Connection: "offline", Detail: "bastion disconnected"}},
+		Jobs: []ManagedJob{
+			{JobID: "j1", State: "running", LeaseState: "active"},
+			{JobID: "j2", State: "cleanup_pending", LeaseState: "cleanup_pending"},
+		},
+	})
+	if !strings.Contains(mainSummary, "已连接 1 台") || !strings.Contains(mainSummary, "待认证 1 台") || !strings.Contains(mainSummary, "运行任务 1 个") || !strings.Contains(mainSummary, "待清理 1 个") {
+		t.Fatalf("unexpected formatMainOverview: %q", mainSummary)
 	}
 
 	if got := gpuOccupancySummary(busyNode); got != "yongshk (yongshk_i3b) · 2卡" {

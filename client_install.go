@@ -1007,10 +1007,17 @@ func updateTOMLSectionKey(raw, sectionHeader, key, formattedValue string, matchH
 }
 
 func updateConfigPort(configFile string, port int) error {
+	return updateConfigPortFrom(configFile, configFile, port)
+}
+
+func updateConfigPortFrom(readPath, writePath string, port int) error {
 	if port < 1 || port > 65535 {
 		return fmt.Errorf("端口必须在 1 到 65535 之间，当前为 %d", port)
 	}
-	raw, err := os.ReadFile(configFile)
+	if isExampleConfigPath(writePath) {
+		return errors.New("禁止直接修改示例模板 config.example.toml，请写入独立的 config.toml")
+	}
+	raw, err := os.ReadFile(readPath)
 	if err != nil {
 		return fmt.Errorf("读取配置文件失败: %w", err)
 	}
@@ -1018,23 +1025,34 @@ func updateConfigPort(configFile string, port int) error {
 	if err := verifyTOMLSectionKey(string(raw), updated, "[daemon]", "port", int64(port)); err != nil {
 		return fmt.Errorf("更新后的配置校验失败: %w", err)
 	}
-	if _, err := parseConfig(configFile, []byte(updated)); err != nil {
+	if _, err := parseConfig(writePath, []byte(updated)); err != nil {
 		return fmt.Errorf("更新后的配置校验失败: %w", err)
 	}
-	if err := atomicConfigWrite(configFile+".bak", raw); err != nil {
-		return fmt.Errorf("备份配置文件失败: %w", err)
+	if existing, statErr := os.ReadFile(writePath); statErr == nil {
+		if err := atomicConfigWrite(writePath+".bak", existing); err != nil {
+			return fmt.Errorf("备份配置文件失败: %w", err)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("读取目标配置文件失败: %w", statErr)
 	}
-	if err := atomicConfigWrite(configFile, []byte(updated)); err != nil {
+	if err := atomicConfigWrite(writePath, []byte(updated)); err != nil {
 		return fmt.Errorf("写入配置文件失败: %w", err)
 	}
 	return nil
 }
 
 func updateConfigGPUPollInterval(configFile string, seconds int) error {
+	return updateConfigGPUPollIntervalFrom(configFile, configFile, seconds)
+}
+
+func updateConfigGPUPollIntervalFrom(readPath, writePath string, seconds int) error {
 	if seconds < 0 || seconds > 86400 {
 		return fmt.Errorf("卡状态刷新间隔必须在 0 到 86400 秒之间，当前为 %d", seconds)
 	}
-	raw, err := os.ReadFile(configFile)
+	if isExampleConfigPath(writePath) {
+		return errors.New("禁止直接修改示例模板 config.example.toml，请写入独立的 config.toml")
+	}
+	raw, err := os.ReadFile(readPath)
 	if err != nil {
 		return fmt.Errorf("读取配置文件失败: %w", err)
 	}
@@ -1042,13 +1060,17 @@ func updateConfigGPUPollInterval(configFile string, seconds int) error {
 	if err := verifyTOMLSectionKey(string(raw), updated, "[daemon]", "gpu_poll_interval", int64(seconds)); err != nil {
 		return fmt.Errorf("更新后的配置校验失败: %w", err)
 	}
-	if _, err := parseConfig(configFile, []byte(updated)); err != nil {
+	if _, err := parseConfig(writePath, []byte(updated)); err != nil {
 		return fmt.Errorf("更新后的配置校验失败: %w", err)
 	}
-	if err := atomicConfigWrite(configFile+".bak", raw); err != nil {
-		return fmt.Errorf("备份配置文件失败: %w", err)
+	if existing, statErr := os.ReadFile(writePath); statErr == nil {
+		if err := atomicConfigWrite(writePath+".bak", existing); err != nil {
+			return fmt.Errorf("备份配置文件失败: %w", err)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("读取目标配置文件失败: %w", statErr)
 	}
-	if err := atomicConfigWrite(configFile, []byte(updated)); err != nil {
+	if err := atomicConfigWrite(writePath, []byte(updated)); err != nil {
 		return fmt.Errorf("写入配置文件失败: %w", err)
 	}
 	return nil

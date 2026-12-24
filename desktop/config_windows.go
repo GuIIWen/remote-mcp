@@ -41,12 +41,15 @@ type configurationEditor struct {
 	hostsAllowedText *walk.TextEdit
 
 	// Skills controls
-	skillsEnabled    *walk.CheckBox
-	skillsBundled    *walk.CheckBox
-	skillsDirsText   *walk.TextEdit
-	skillsTTL        *walk.LineEdit
-	skillsCacheScope *walk.ComboBox
-	skillsPageSize   *walk.LineEdit
+	skillsEnabled       *walk.CheckBox
+	skillsBundled       *walk.CheckBox
+	skillsCoreText      *walk.TextEdit
+	skillsListMode      *walk.ComboBox
+	skillsSourcesHint   *walk.Label
+	skillsDirsText      *walk.TextEdit
+	skillsTTL           *walk.LineEdit
+	skillsCacheScope    *walk.ComboBox
+	skillsPageSize      *walk.LineEdit
 
 	// Bastion controls
 	bastionHost           *walk.LineEdit
@@ -111,6 +114,7 @@ var (
 	authChoices       = []string{"key", "password"}
 	accessChoices     = []string{accessLabelReadOnly, accessLabelFull}
 	cacheScopeChoices = []string{"private", "public"}
+	listModeChoices   = []string{"auto", "core", "all"}
 	hintGray          = walk.RGB(108, 117, 125)
 	hintAmber         = walk.RGB(154, 103, 0)
 	statusOK          = walk.RGB(21, 128, 61)
@@ -305,18 +309,29 @@ func (e *configurationEditor) build() error {
 								},
 								VSpacer{},
 							}},
-							// 3. Skills panel
+							// 3. Skills panel (human-facing tiering & sources first; cache/pagination under advanced)
 							Composite{AssignTo: &e.skillsPanel, Visible: false, Layout: VBox{MarginsZero: true}, Children: []Widget{
 								CheckBox{AssignTo: &e.skillsEnabled, Text: "启用 Skills（通过 MCP 对外提供 Skills）", OnCheckedChanged: e.markDirty},
 								CheckBox{AssignTo: &e.skillsBundled, Text: "显示内置 Skills（如 remote-linux-mcp）", OnCheckedChanged: e.markDirty},
-								Label{Text: "外部 Skills 目录（每行一个目录路径，留空表示仅使用本地与内置 Skills）"},
+								Label{Text: "常用核心 Skills（core，每行一个技能名；首屏直接展示，其余按需经 find_skills 检索）"},
+								TextEdit{
+									AssignTo:      &e.skillsCoreText,
+									VScroll:       true,
+									MinSize:       Size{Height: 72},
+									MaxSize:       Size{Height: 110},
+									OnTextChanged: e.markDirty,
+								},
+								e.comboRow("列表展示模式", "auto=配了 core 时首屏仅列核心技能；core=仅核心；all=全量列出", listModeChoices, &e.skillsListMode, nil),
+								Label{AssignTo: &e.skillsSourcesHint, Text: " ", TextColor: hintGray, EllipsisMode: EllipsisEnd},
+								Label{Text: "兼容外部目录 dirs（每行一个目录路径；精选只读源请在「原始 TOML」配 [[skills.sources]]）"},
 								TextEdit{
 									AssignTo:      &e.skillsDirsText,
 									VScroll:       true,
-									MinSize:       Size{Height: 110},
-									MaxSize:       Size{Height: 160},
+									MinSize:       Size{Height: 68},
+									MaxSize:       Size{Height: 100},
 									OnTextChanged: e.markDirty,
 								},
+								Label{Text: "高级缓存设置", TextColor: hintGray},
 								e.textRow("缓存有效期(毫秒)", "默认 300000", &e.skillsTTL),
 								e.comboRow("缓存范围", "private 或 public，默认 private", cacheScopeChoices, &e.skillsCacheScope, nil),
 								e.textRow("分页大小", "默认 50", &e.skillsPageSize),
@@ -488,6 +503,18 @@ func (e *configurationEditor) showEntry(entry configEntry) {
 		_ = e.sectionTitle.SetText("Skills [skills]")
 		e.skillsEnabled.SetChecked(e.draft.boolField(entry, "enabled", true))
 		e.skillsBundled.SetChecked(e.draft.boolField(entry, "include_bundled", true))
+		_ = e.skillsCoreText.SetText(toCRLF(linesFromStringSlice(data["core"])))
+		listMode := configFieldValue(data["list_mode"])
+		if listMode == "" {
+			listMode = "auto"
+		}
+		selectCombo(e.skillsListMode, listModeChoices, listMode)
+		srcCount := 0
+		if rawSources, ok := data["sources"].([]any); ok {
+			srcCount = len(rawSources)
+		}
+		coreCount := len(parseLinesList(linesFromStringSlice(data["core"])))
+		_ = e.skillsSourcesHint.SetText(fmt.Sprintf("当前分层预览：核心技能 %d 个 · [[skills.sources]] 精选来源 %d 个（保存时自动保留全部 sources 配置）", coreCount, srcCount))
 		_ = e.skillsDirsText.SetText(toCRLF(linesFromStringSlice(data["dirs"])))
 		_ = e.skillsTTL.SetText(configFieldValue(data["ttl_ms"]))
 		scope := configFieldValue(data["cache_scope"])
@@ -877,6 +904,13 @@ func (e *configurationEditor) commitActive() bool {
 	case "skills":
 		data["enabled"] = e.skillsEnabled.Checked()
 		data["include_bundled"] = e.skillsBundled.Checked()
+		e.draft.setStringListField(entry, "core", e.skillsCoreText.Text())
+		listMode := e.currentChoice(e.skillsListMode, listModeChoices, "auto")
+		if listMode == "auto" {
+			delete(data, "list_mode")
+		} else {
+			data["list_mode"] = listMode
+		}
 		e.draft.setStringListField(entry, "dirs", e.skillsDirsText.Text())
 		scope := e.currentChoice(e.skillsCacheScope, cacheScopeChoices, "private")
 		data["cache_scope"] = scope

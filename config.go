@@ -31,13 +31,7 @@ type config struct {
 	Nodes    map[string]node          `toml:"host"`
 	Bastions map[string]bastionConfig `toml:"-"`
 	Skills   SkillsConfig             `toml:"skills"`
-	Jobs     JobsConfig               `toml:"jobs"`
 	patterns []*regexp.Regexp
-}
-
-type JobsConfig struct {
-	RemoteStateDir string `toml:"remote_state_dir"`
-	SummaryPath    string `toml:"summary_path"`
 }
 
 type daemonConfig struct {
@@ -180,13 +174,6 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 	if pathErr != nil {
 		return nil, fmt.Errorf("invalid daemon.audit_log path: %w", pathErr)
 	}
-	if strings.ContainsAny(cfg.Jobs.RemoteStateDir, "\r\n\x00") {
-		return nil, errors.New("invalid jobs.remote_state_dir: must not contain control characters")
-	}
-	cfg.Jobs.SummaryPath, pathErr = credentialPath(dir, cfg.Jobs.SummaryPath)
-	if pathErr != nil {
-		return nil, fmt.Errorf("invalid jobs.summary_path: %w", pathErr)
-	}
 	switch strings.ToLower(strings.TrimSpace(cfg.Skills.ListMode)) {
 	case "", "auto", "core", "all":
 	default:
@@ -195,6 +182,16 @@ func parseConfig(filename string, raw []byte) (*config, error) {
 	for i, src := range cfg.Skills.Sources {
 		if strings.TrimSpace(src.Dir) == "" || strings.ContainsRune(src.Dir, '\x00') {
 			return nil, fmt.Errorf("invalid skills.sources[%d].dir: must be a non-empty directory path", i)
+		}
+		for _, v := range append(append([]string{src.Category, src.Layer}, src.Layers...), src.Categories...) {
+			if strings.ContainsAny(v, "\r\n\x00") {
+				return nil, fmt.Errorf("invalid skills.sources[%d] metadata filter: must not contain control characters", i)
+			}
+		}
+	}
+	for _, v := range append(append([]string{}, cfg.Skills.CoreLayers...), cfg.Skills.CoreCategories...) {
+		if strings.ContainsAny(v, "\r\n\x00") {
+			return nil, errors.New("invalid skills.core_layers/core_categories: must not contain control characters")
 		}
 	}
 	for alias, target := range cfg.Nodes {

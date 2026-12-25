@@ -35,6 +35,11 @@ func skillsCapabilities() *mcp.ServerCapabilities {
 
 type skillWireEntry struct {
 	URI         string          `json:"uri"`
+	Category    string          `json:"category,omitempty"`
+	Layer       string          `json:"layer,omitempty"`
+	Domain      string          `json:"domain,omitempty"`
+	Tier        string          `json:"tier,omitempty"`
+	Version     string          `json:"version,omitempty"`
 	Frontmatter map[string]any  `json:"frontmatter"`
 	Resources   []skillWireFile `json:"resources"`
 }
@@ -46,7 +51,16 @@ type skillWireFile struct {
 }
 
 func skillWire(entry SkillEntry) skillWireEntry {
-	out := skillWireEntry{URI: entry.URI, Frontmatter: entry.Frontmatter, Resources: make([]skillWireFile, len(entry.Resources))}
+	out := skillWireEntry{
+		URI:         entry.URI,
+		Category:    entry.Category,
+		Layer:       entry.Layer,
+		Domain:      entry.Domain,
+		Tier:        entry.Tier,
+		Version:     entry.Version,
+		Frontmatter: entry.Frontmatter,
+		Resources:   make([]skillWireFile, len(entry.Resources)),
+	}
 	for i, file := range entry.Resources {
 		out.Resources[i] = skillWireFile{file.URI, file.Digest, file.Size}
 	}
@@ -60,9 +74,9 @@ func (c *skillsCatalog) Register(srv *mcp.Server, serverName ...string) {
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "find_skills",
-		Description: "Search the full Agent Skills catalog (including on-demand skills not listed in handshake instructions) by keywords and optional domain; returns at most 5 matches with URIs for read_resource",
+		Description: "Search or browse the full Agent Skills catalog (including on-demand skills and category README guides) by keywords and optional domain, category (e.g. deploy, inference, eval), or layer (e.g. infra, methodology, benchmark); returns at most 5 matches plus category overview URIs for read_resource",
 	}, func(_ context.Context, _ *mcp.CallToolRequest, args findSkillsArgs) (*mcp.CallToolResult, any, error) {
-		resp := c.FindSkills(args.Query, args.Domain)
+		resp := c.FindSkillsFiltered(args)
 		raw, err := json.MarshalIndent(resp, "", "  ")
 		if err != nil {
 			return nil, nil, err
@@ -123,11 +137,15 @@ func (c *skillsCatalog) Register(srv *mcp.Server, serverName ...string) {
 				for _, resource := range result.Resources {
 					seen[resource.URI] = true
 				}
-				entries, _, settings := c.ListWithConflicts()
+				entries, categories, _, settings := c.ListFull()
 				coreOnly := settings.tieredCoreOnly()
+				visibleCats := map[string]bool{}
 				for _, entry := range entries {
 					if coreOnly && entry.Tier != "core" {
 						continue
+					}
+					if entry.Category != "" {
+						visibleCats[entry.Category] = true
 					}
 					for _, file := range entry.Resources {
 						if seen[file.URI] {
@@ -140,6 +158,22 @@ func (c *skillsCatalog) Register(srv *mcp.Server, serverName ...string) {
 						}
 						result.Resources = append(result.Resources, &mcp.Resource{URI: file.URI, Name: resName, Description: desc, MIMEType: file.MIMEType})
 					}
+				}
+				for _, cat := range categories {
+					if cat.OverviewURI == "" || seen[cat.OverviewURI] || !visibleCats[cat.Category] {
+						continue
+					}
+					seen[cat.OverviewURI] = true
+					desc := "类目总览 (" + cat.Category + ")"
+					if cat.Summary != "" {
+						desc += ": " + cat.Summary
+					}
+					result.Resources = append(result.Resources, &mcp.Resource{
+						URI:         cat.OverviewURI,
+						Name:        cat.Category + "/README.md",
+						Description: desc,
+						MIMEType:    "text/markdown",
+					})
 				}
 				return result, nil
 			case "prompts/list":
@@ -358,7 +392,7 @@ func (c *skillsCatalog) extensionResult(method string, params skillRPCParams, mo
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	config := c.current()
-	entries := c.scan(config)
+	entries, categories, _ := c.scanFull(config)
 	result := map[string]any{}
 	if modern {
 		ttl, scope := config.cacheInfo()
@@ -392,7 +426,7 @@ func (c *skillsCatalog) extensionResult(method string, params skillRPCParams, mo
 		}
 		return nil, invalidSkillParams("no skill is served at that URI")
 	case "resources/directory/read":
-		children, found := skillDirectory(entries, params.URI)
+		children, found := skillDirectory(entries, categories, params.URI)
 		if !found {
 			return nil, invalidSkillParams("URI is not a skill directory resource")
 		}
@@ -423,7 +457,7 @@ func pageSkillResources(cursor *string, total, size int) (start, end int, err er
 	return start, start + min(size, total-start), nil
 }
 
-func skillDirectory(entries []SkillEntry, uri string) ([]skillDirectoryResource, bool) {
+func skillDirectory(entries []SkillEntry, categories []SkillCategory, uri string) ([]skillDirectoryResource, bool) {
 	parts, valid := skillURIParts(uri)
 	if !valid {
 		return nil, false
@@ -437,14 +471,75 @@ func skillDirectory(entries []SkillEntry, uri string) ([]skillDirectoryResource,
 			closest, longest = entry, len(entry.relative)
 		}
 	}
-	if closest == nil {
+	if closest != nil {
+		relative := strings.TrimPrefix(dir, closest.relative)
+		relative = strings.TrimPrefix(relative, "/")
+		if relative == "" {
+			relative = "."
+		}
+		children, exists := closest.dirs[relative]
+		return children, exists
+	}
+	// Support reading category directories (e.g. skill://inference -> README.md + child skill dirs).
+	dirLower := strings.ToLower(dir)
+	var children []skillDirectoryResource
+	for _, cat := range categories {
+		if strings.ToLower(cat.Category) == dirLower && cat.OverviewURI != "" {
+			desc := "类目总览 (" + cat.Category + ")"
+			if cat.Summary != "" {
+				desc += ": " + cat.Summary
+			}
+			children = append(children, skillDirectoryResource{
+				URI:         cat.OverviewURI,
+				Name:        "README.md",
+				MIMEType:    "text/markdown",
+				Description: desc,
+			})
+			break
+		}
+	}
+	prefix := dir + "/"
+	seenDir := map[string]bool{}
+	for _, entry := range entries {
+		if !strings.HasPrefix(entry.relative, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(entry.relative, prefix)
+		childName := rest
+		if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+			childName = rest[:idx]
+		}
+		childRel := prefix + childName
+		if seenDir[childRel] {
+			continue
+		}
+		seenDir[childRel] = true
+		desc := ""
+		if childRel == entry.relative {
+			if entry.Layer != "" {
+				desc = "[" + entry.Layer + "] " + compactSkillText(entry.Description, 100)
+			} else {
+				desc = compactSkillText(entry.Description, 100)
+			}
+		}
+		children = append(children, skillDirectoryResource{
+			URI:         skillURI(childRel),
+			Name:        childName,
+			MIMEType:    "inode/directory",
+			Description: desc,
+		})
+	}
+	if len(children) == 0 {
 		return nil, false
 	}
-	relative := strings.TrimPrefix(dir, closest.relative)
-	relative = strings.TrimPrefix(relative, "/")
-	if relative == "" {
-		relative = "."
-	}
-	children, exists := closest.dirs[relative]
-	return children, exists
+	slices.SortFunc(children, func(a, b skillDirectoryResource) int {
+		if a.Name == "README.md" && b.Name != "README.md" {
+			return -1
+		}
+		if b.Name == "README.md" && a.Name != "README.md" {
+			return 1
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return children, true
 }

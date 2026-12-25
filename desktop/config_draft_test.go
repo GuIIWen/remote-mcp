@@ -105,20 +105,18 @@ func TestConfigDraftStructuredFormHelpers(t *testing.T) {
 	}
 }
 
-func TestConfigDraftPreservesSkillsCoreSourcesAndJobsRoundTrip(t *testing.T) {
+func TestConfigDraftPreservesSkillsCoreAndSourcesRoundTrip(t *testing.T) {
 	raw := `[daemon]
 port = 8765
 
 [hosts]
 allowed = ["bw63"]
 
-[jobs]
-remote_state_dir = "/var/tmp/rmcp-jobs"
-summary_path = "run-summary.md"
-
 [skills]
 enabled = true
 core = ["experiment-manifest", "regression-evidence", "precision-triage", "sglang-pd-deploy"]
+core_layers = ["infra", "methodology"]
+core_categories = ["deploy"]
 list_mode = "auto"
 
 [[skills.sources]]
@@ -126,6 +124,8 @@ dir = "D:/codes/hygon/SkillHub/skills"
 readonly = true
 domain = "dcu"
 include = ["gemm-tuning", "hcu-aiter-moe-tuning"]
+layers = ["infra", "methodology"]
+categories = ["deploy", "inference"]
 
 [host.bw63]
 via = "direct"
@@ -151,6 +151,12 @@ user = "tester"
 	if gotCore := linesFromStringSlice(skillsTbl["core"]); gotCore != "experiment-manifest\nregression-evidence\nprecision-triage\nsglang-pd-deploy" {
 		t.Fatalf("skills.core lost on round-trip: got %q\nTOML:\n%s", gotCore, out)
 	}
+	if gotLayers := linesFromStringSlice(skillsTbl["core_layers"]); gotLayers != "infra\nmethodology" {
+		t.Fatalf("skills.core_layers lost on round-trip: got %q", gotLayers)
+	}
+	if gotCats := linesFromStringSlice(skillsTbl["core_categories"]); gotCats != "deploy" {
+		t.Fatalf("skills.core_categories lost on round-trip: got %q", gotCats)
+	}
 	if gotMode := configFieldValue(skillsTbl["list_mode"]); gotMode != "auto" {
 		t.Fatalf("skills.list_mode lost on round-trip: got %q", gotMode)
 	}
@@ -165,9 +171,11 @@ user = "tester"
 	if inc := linesFromStringSlice(src0["include"]); inc != "gemm-tuning\nhcu-aiter-moe-tuning" {
 		t.Fatalf("[[skills.sources]][0].include lost: %q", inc)
 	}
-	jobsTbl, ok := reloaded["jobs"].(map[string]any)
-	if !ok || jobsTbl["remote_state_dir"] != "/var/tmp/rmcp-jobs" || jobsTbl["summary_path"] != "run-summary.md" {
-		t.Fatalf("[jobs] section lost on round-trip: %#v", reloaded["jobs"])
+	if layers := linesFromStringSlice(src0["layers"]); layers != "infra\nmethodology" {
+		t.Fatalf("[[skills.sources]][0].layers lost: %q", layers)
+	}
+	if cats := linesFromStringSlice(src0["categories"]); cats != "deploy\ninference" {
+		t.Fatalf("[[skills.sources]][0].categories lost: %q", cats)
 	}
 }
 

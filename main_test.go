@@ -53,11 +53,59 @@ func TestLegacyAndModernMCP(t *testing.T) {
 		slices.Sort(names)
 		if !slices.Equal(names, []string{
 			"authenticate_bastion", "edit_file", "exec", "fleet_status", "glob_files", "grep",
-			"job_list", "job_start", "job_status", "job_stop", "job_tail", "list_hosts",
-			"read_file", "reload_config", "reset_connections", "write_file",
+			"list_hosts", "read_file", "reload_config", "reset_connections", "write_file",
 		}) {
 			t.Fatalf("%s tools = %v", version, names)
 		}
+	}
+
+	// With skills catalog attached (production startService path), server exposes exactly 12 tools.
+	cfgWithSkills := new(config)
+	skillsEnabled := true
+	cfgWithSkills.Skills.Enabled = &skillsEnabled
+	cat := newSkillsCatalog(filepath.Join(t.TempDir(), "skills"), func() SkillsConfig { return cfgWithSkills.Skills })
+	srvWithSkills := httptest.NewUnstartedServer(nil)
+	srvWithSkills.Config.Handler = serviceHandler(&toolService{pool: newPool(cfgWithSkills, nil), timeout: time.Second}, cat, srvWithSkills.Listener.Addr().String())
+	srvWithSkills.Start()
+	defer srvWithSkills.Close()
+	listed12 := rpc(t, srvWithSkills, modernVersion, "tools/list", nil)
+	var names12 []string
+	for _, tool := range listed12.Result.Tools {
+		names12 = append(names12, tool.Name)
+	}
+	slices.Sort(names12)
+	if !slices.Equal(names12, []string{
+		"authenticate_bastion", "edit_file", "exec", "find_skills", "fleet_status", "glob_files", "grep",
+		"list_hosts", "read_file", "reload_config", "reset_connections", "write_file",
+	}) {
+		t.Fatalf("full service tools = %v (count=%d, want 12)", names12, len(names12))
+	}
+}
+
+func TestConfigIgnoresLegacyJobsSection(t *testing.T) {
+	filename := filepath.Join(t.TempDir(), "legacy.toml")
+	raw := `[daemon]
+port = 8765
+
+[hosts]
+allowed = ["lab-1"]
+
+[jobs]
+remote_state_dir = "/var/tmp/rmcp-jobs"
+summary_path = "run-summary.md"
+
+[host.lab-1]
+via = "direct"
+address = "10.0.0.1"
+user = "alice"
+`
+	fixtureFile(t, filename, []byte(raw))
+	cfg, err := loadConfig(filename)
+	if err != nil {
+		t.Fatalf("legacy [jobs] section should be ignored gracefully, got err: %v", err)
+	}
+	if cfg.Daemon.Port != 8765 || !cfg.allowed("lab-1") {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
 	}
 }
 

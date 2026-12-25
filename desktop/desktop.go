@@ -19,9 +19,6 @@ type GPUCard struct {
 	UsedPct       int
 	Free          bool
 	State         string // "", "candidate", "blocked", "unknown"
-	LeaseState    string // "", "none", "unchecked", "stale", "active", "cleanup_pending", "unknown"
-	ManagedJobID  string
-	LeaseOwner    string
 	UnknownReason string
 }
 
@@ -55,7 +52,6 @@ type Node struct {
 	GPUFromHost          string
 	GPUProcessIncomplete bool
 	GPUFreshness         string // "", "known", "stale", "error", "never_polled"
-	GPULeaseState        string // "", "none", "unchecked", "stale", "active", "cleanup_pending", "unknown"
 	GPUCandidateCount    int
 	GPUBlockedCount      int
 	GPUUnknownCount      int
@@ -80,20 +76,6 @@ type Activity struct {
 	Detail string
 }
 
-type ManagedJob struct {
-	JobID                string
-	PhysicalHost         string
-	GPUIDs               []int
-	Owner                string
-	State                string
-	LeaseState           string
-	ExpiresAt            string
-	Question             string
-	CleanupError         string
-	AutoReclaimSupported bool
-	OwnershipMismatch    bool
-}
-
 type Status struct {
 	// State is stopped, starting, running, or stopping.
 	State              string
@@ -104,7 +86,6 @@ type Status struct {
 	GPUPollSeconds     int
 	Nodes              []Node
 	Bastions           []Bastion
-	Jobs               []ManagedJob
 	Activity           []Activity
 }
 
@@ -113,6 +94,12 @@ type Skill struct {
 	Name            string
 	Description     string
 	Origin          string
+	Source          string
+	Domain          string
+	Category        string
+	Layer           string
+	Tier            string
+	Version         string
 	Path            string
 	ReadOnly        bool
 	Editable        bool
@@ -194,8 +181,6 @@ type Backend interface {
 	SetGPUPollInterval(int) (string, error)
 	RefreshGPU(context.Context) (string, error)
 	RefreshNodeGPU(context.Context, string) (string, error)
-	RefreshJobs(context.Context) (string, error)
-	StopJob(ctx context.Context, host, jobID string) (string, error)
 	SetupSSHKeys(ctx context.Context, req SSHKeySetupRequest, confirm HostKeyConfirmFunc, progress func(SSHKeyTargetResult)) (SSHKeySetupSummary, error)
 	InstallClient(target string) (string, error)
 	TestNode(context.Context, string) (string, error)

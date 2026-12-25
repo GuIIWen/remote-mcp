@@ -12,7 +12,7 @@
 
 - **首次运行防误改模板**：若同目录尚无 `config.toml`，`start-app.bat` 会以 `-autostart=false` 打开桌面窗口；桌面「配置编辑」以 `config.example.toml` 作为只读模板载入，保存时自动写入独立的 `config.toml`，**绝不回写覆盖 Git 跟踪的示例文件**。
 - 省略监听地址时使用 `[daemon].port`（默认 `8765`，仅绑定 `127.0.0.1`）。
-- 桌面端顶部直观汇总已连接节点、待认证节点、运行中受管任务与待清理任务；可通过 **工具 → 安装到 Claude Code / Codex / Antigravity / 一键安装到全部客户端** 自动写入客户端 MCP 配置。
+- 桌面端顶部直观汇总已连接节点、待认证节点与各卡可候选/占用情况；可通过 **工具 → 安装到 Claude Code / Codex / Antigravity / 一键安装到全部客户端** 自动写入客户端 MCP 配置。
 
 命令行与独立二进制：
 
@@ -35,13 +35,13 @@ codex mcp add remote-linux --url http://127.0.0.1:8765/mcp
 ## 2. 三种 SSH 路由模式
 
 - **`via = "bastion"`（默认，跳板隧道）**：维护到跳板机的常驻 SSH 连接，再隧道直连目标机，支持 SFTP 原子文件读写与命令执行。
-- **`via = "hop"`（经跳板代跑）**：由跳板机以 `ssh -o BatchMode=yes` 免密登录目标机，可选进入指定 Docker 容器（`container` / `container_user`）。注意：`job_*` 受管任务必须指向宿主机别名而非容器别名。
+- **`via = "hop"`（经跳板代跑）**：由跳板机以 `ssh -o BatchMode=yes` 免密登录目标机，可选进入指定 Docker 容器（`container` / `container_user`）。
 - **`via = "direct"`（本机直连）**：直接连接 `address:port`，支持密钥/证书或密码认证。
 
 ## 3. 路径归属与 `config.toml` 字段说明
 
-- **远端 Linux 路径**：`default_cwd`、`[jobs].remote_state_dir` 及所有远端工具参数路径。
-- **本机 Windows 路径**（建议统一正斜杠 `/`）：`key`、`cert`、`known_hosts`、`audit_log`、`skills.dirs`、`skills.sources[].dir`、`[jobs].summary_path`。
+- **远端 Linux 路径**：`default_cwd` 及所有远端工具参数路径。
+- **本机 Windows 路径**（建议统一正斜杠 `/`）：`key`、`cert`、`known_hosts`、`audit_log`、`skills.dirs`、`skills.sources[].dir`。
 
 | 配置段 / 字段 | 说明 |
 | --- | --- |
@@ -54,8 +54,7 @@ codex mcp add remote-linux --url http://127.0.0.1:8765/mcp
 | `[bastion]` / `[bastion.<名>]` | `host`、`port`（默认 `22`）、`user`、`auth`（`key`/`password`）、`key`、`password`、`known_hosts`、`keepalive_interval`（默认 `15`）、`keepalive_count_max`（默认 `8`） |
 | `[hosts] allowed` | `fnmatch` 节点白名单：留空或省略（`[]`）表示**全部拒绝**，`["*"]` 表示全部放行 |
 | `[host.<别名>]` | `via`、`bastion`（多跳板机必填）、`access`（`full` / `read_only`；桌面端新增默认 `read_only`）、`user`、`address`、`port`、`auth`、`key`、`cert`、`password`、`known_hosts`、`node`、`container`、`container_user`、`default_cwd` |
-| `[skills]` | `enabled`、`include_bundled`、`core`（首屏核心技能列表）、`list_mode`（`auto`/`core`/`all`）、`dirs`（兼容旧目录）、`[[skills.sources]]`（`dir`、`readonly` 默认 `true`、`include` 白名单、`domain` 领域标签）、`ttl_ms`、`cache_scope`、`page_size` |
-| `[jobs]` | `remote_state_dir`（权威远端租约/状态目录，默认 `${XDG_STATE_HOME:-$HOME/.local/state}/remote-mcp-jobs`；多账号共用同物理机时显式指定统一目录）、`summary_path`（本地 `run-summary.md/.json` 路径） |
+| `[skills]` | `enabled`、`include_bundled`、`core`（首屏核心技能列表）、`core_layers`（首屏核心职责层，如 `["infra", "methodology"]`）、`core_categories`（首屏核心类目，如 `["deploy", "inference"]`）、`list_mode`（`auto`/`core`/`all`）、`dirs`（兼容旧目录）、`[[skills.sources]]`（`dir`、`readonly` 默认 `true`、`include` 白名单、`domain` 领域标签、`layers`/`categories` 过滤、`layer`/`category` 默认值；自动读取根目录 `registry.json` 与 `<category>/README.md`）、`ttl_ms`、`cache_scope`、`page_size` |
 
 ### 配置示例
 
@@ -87,16 +86,18 @@ access      = "read_only"
 default_cwd = "/home/<远端用户名>"
 
 [skills]
-core      = ["experiment-manifest", "regression-evidence", "precision-triage", "sglang-pd-deploy"]
-list_mode = "auto"
+core        = ["remote-linux-mcp"]
+core_layers = ["infra", "methodology"]
+list_mode   = "auto"
+
+[[skills.sources]]
+dir      = "<dcu_skill 仓库路径>"
+readonly = true
+domain   = "dcu_skill"
 
 [[skills.sources]]
 dir      = "<外部Skill仓库路径>/skills"
 readonly = true
 domain   = "dcu"
 include  = ["gemm-tuning", "hcu-aiter-moe-tuning", "llm-serving-auto-benchmark"]
-
-[jobs]
-remote_state_dir = "/var/tmp/remote-mcp-jobs"
-summary_path     = "<本地配置目录>/run-summary.md"
 ```

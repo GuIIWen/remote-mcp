@@ -15,8 +15,7 @@ import (
 const (
 	fleetDefaultStaleAfter = 600 * time.Second
 	fleetRefreshWorkers    = 4
-	fleetLeaseSyncTimeout  = 5 * time.Second
-	fleetVRAMAdvisory      = "vram_low_heuristic (MiB: <1024 MiB and <5% VRAM; percent_only fallback: <5% only) is observational only. Use candidate_gpu_ids only when state=known, process_probe_complete=true, and lease_state=none (after refresh=true); job_start performs final lease and live occupancy verification before launch."
+	fleetVRAMAdvisory      = "vram_low_heuristic (MiB: <1024 MiB and <5% VRAM; percent_only fallback: <5% only) is observational only. Use candidate_gpu_ids only when state=known and process_probe_complete=true (after refresh=true), and verify live occupancy before launching workloads."
 )
 
 type fleetStatusArgs struct {
@@ -41,13 +40,11 @@ type fleetHostStatus struct {
 	State                string              `json:"state"` // "known" | "stale" | "error" | "never_polled"
 	ObservedAt           string              `json:"observed_at,omitempty"`
 	AgeSeconds           *int                `json:"age_seconds,omitempty"`
-	LeaseObservedAt      string              `json:"lease_observed_at,omitempty"`
 	Vendor               string              `json:"vendor,omitempty"`
 	Available            int                 `json:"available"`
 	LowVRAMCount         int                 `json:"low_vram_count"`
 	Total                int                 `json:"total"`
 	ProcessProbeComplete bool                `json:"process_probe_complete"`
-	JobStartSupported    bool                `json:"job_start_supported"`
 	CandidateGPUIDs      []int               `json:"candidate_gpu_ids,omitempty"`
 	BlockedGPUIDs        []int               `json:"blocked_gpu_ids,omitempty"`
 	UnknownGPUIDs        []int               `json:"unknown_gpu_ids,omitempty"`
@@ -70,8 +67,6 @@ type fleetCardStatus struct {
 	Candidate        bool   `json:"candidate"`
 	ProcessOwner     string `json:"process_owner,omitempty"`
 	Container        string `json:"container,omitempty"`
-	ManagedJobID     string `json:"managed_job_id,omitempty"`
-	LeaseState       string `json:"lease_state"` // "none" | "unchecked" | "stale" | "active" | "cleanup_pending" | "unknown"
 }
 
 type fleetProcessInfo struct {
@@ -85,19 +80,6 @@ type fleetProcessInfo struct {
 	Command     string `json:"command,omitempty"`
 }
 
-type cardLeaseInfo struct {
-	JobID      string
-	Owner      string
-	LeaseState string // "active" | "cleanup_pending"
-}
-
-type fleetLeaseProvider interface {
-	cardLeasesForHost(physicalKey string) map[int]cardLeaseInfo
-	syncHostLeases(ctx context.Context, hostAlias string) error
-	leaseSyncedAt(physicalKey string) (time.Time, bool)
-	leaseSyncFailed(physicalKey string) (string, bool)
-}
-
 type evaluatedCard struct {
 	GPUIndex         int
 	UsedMiB          int
@@ -108,12 +90,9 @@ type evaluatedCard struct {
 	HasProcess       bool
 	ProcessOwner     string
 	Container        string
-	ManagedJobID     string
-	LeaseOwner       string
-	LeaseState       string // "none" | "unchecked" | "stale" | "active" | "cleanup_pending" | "unknown"
 	State            string // "candidate" | "blocked" | "unknown"
-	BlockReason      string // "lease_cleanup_pending" | "lease_active" | "process" | "high_vram" | ""
-	UnknownReason    string // "process_probe_incomplete" | "stale_gpu" | "unmapped_process" | "lease_unknown" | "lease_stale" | "lease_unchecked" | ""
+	BlockReason      string // "process" | "high_vram" | ""
+	UnknownReason    string // "process_probe_incomplete" | "stale_gpu" | "unmapped_process" | ""
 }
 
 type evaluatedHostGPU struct {
@@ -123,8 +102,6 @@ type evaluatedHostGPU struct {
 	Error                string
 	ProcessProbeComplete bool
 	HasUnmappedProcess   bool
-	LeaseObservedAt      string
-	LeaseStateSummary    string // "none" | "unchecked" | "stale" | "active" | "cleanup_pending" | "unknown"
 	Cards                []evaluatedCard
 	CandidateGPUIDs      []int
 	BlockedGPUIDs        []int
@@ -137,27 +114,9 @@ func evaluateHostGPU(
 	st GPUStatus,
 	now time.Time,
 	staleAfter time.Duration,
-	leaseMap map[int]cardLeaseInfo,
-	leaseSyncedAt time.Time,
-	hasLeaseSync bool,
-	leaseSyncFailed bool,
 ) evaluatedHostGPU {
 	freshnessState, observedAt, ageSec, errText := classifyGPUFreshness(st, now, staleAfter)
 	processProbeComplete := st.Known && !st.ProcessProbeIncomplete
-
-	baseLeaseState := "unchecked"
-	leaseObservedAt := ""
-	switch {
-	case leaseSyncFailed:
-		baseLeaseState = "unknown"
-	case hasLeaseSync && !leaseSyncedAt.IsZero():
-		leaseObservedAt = leaseSyncedAt.UTC().Format(time.RFC3339)
-		if now.Sub(leaseSyncedAt) > staleAfter {
-			baseLeaseState = "stale"
-		} else {
-			baseLeaseState = "none"
-		}
-	}
 
 	cardHasProc := map[int]bool{}
 	cardOwners := map[int][]string{}
@@ -190,31 +149,14 @@ func evaluateHostGPU(
 		Error:                errText,
 		ProcessProbeComplete: processProbeComplete,
 		HasUnmappedProcess:   hasUnmappedProc,
-		LeaseObservedAt:      leaseObservedAt,
-		LeaseStateSummary:    baseLeaseState,
 	}
 
-	hasCleanupPending := false
-	hasActiveLease := false
 	if st.Known && len(st.Cards) > 0 {
 		out.Cards = make([]evaluatedCard, 0, len(st.Cards))
 		for _, c := range st.Cards {
 			vramMeasurement := "mib"
 			if c.UsedMiB < 0 && c.UsedPct >= 0 {
 				vramMeasurement = "percent_only"
-			}
-			leaseState := baseLeaseState
-			managedJobID := ""
-			leaseOwner := ""
-			if info, ok := leaseMap[c.Index]; ok && info.LeaseState != "" {
-				leaseState = info.LeaseState
-				managedJobID = info.JobID
-				leaseOwner = info.Owner
-			}
-			if leaseState == "cleanup_pending" {
-				hasCleanupPending = true
-			} else if leaseState == "active" {
-				hasActiveLease = true
 			}
 
 			ownerStr := strings.Join(cardOwners[c.Index], ", ")
@@ -225,23 +167,17 @@ func evaluateHostGPU(
 			}
 
 			hasActiveOccupancy := hasProc || ownerStr != "" || ctrStr != "" || !c.Free
-			hasBlockingLease := leaseState == "active" || leaseState == "cleanup_pending"
-			isCandidate := freshnessState == "known" && processProbeComplete && !hasUnmappedProc && leaseState == "none" && !hasActiveOccupancy
+			isCandidate := freshnessState == "known" && processProbeComplete && !hasUnmappedProc && !hasActiveOccupancy
 
 			cardState := "unknown"
 			blockReason := ""
 			unknownReason := ""
 			switch {
-			case hasBlockingLease || hasActiveOccupancy:
+			case hasActiveOccupancy:
 				cardState = "blocked"
-				switch {
-				case leaseState == "cleanup_pending":
-					blockReason = "lease_cleanup_pending"
-				case leaseState == "active":
-					blockReason = "lease_active"
-				case hasProc || ownerStr != "" || ctrStr != "":
+				if hasProc || ownerStr != "" || ctrStr != "" {
 					blockReason = "process"
-				default:
+				} else {
 					blockReason = "high_vram"
 				}
 				out.BlockedGPUIDs = append(out.BlockedGPUIDs, c.Index)
@@ -255,14 +191,8 @@ func evaluateHostGPU(
 					unknownReason = "process_probe_incomplete"
 				case freshnessState != "known":
 					unknownReason = "stale_gpu"
-				case hasUnmappedProc:
-					unknownReason = "unmapped_process"
-				case leaseState == "unknown":
-					unknownReason = "lease_unknown"
-				case leaseState == "stale":
-					unknownReason = "lease_stale"
 				default:
-					unknownReason = "lease_unchecked"
+					unknownReason = "unmapped_process"
 				}
 				out.UnknownGPUIDs = append(out.UnknownGPUIDs, c.Index)
 			}
@@ -277,9 +207,6 @@ func evaluateHostGPU(
 				HasProcess:       hasProc,
 				ProcessOwner:     ownerStr,
 				Container:        ctrStr,
-				ManagedJobID:     managedJobID,
-				LeaseOwner:       leaseOwner,
-				LeaseState:       leaseState,
 				State:            cardState,
 				BlockReason:      blockReason,
 				UnknownReason:    unknownReason,
@@ -287,16 +214,6 @@ func evaluateHostGPU(
 		}
 	}
 
-	switch {
-	case hasCleanupPending:
-		out.LeaseStateSummary = "cleanup_pending"
-	case baseLeaseState == "unknown" || baseLeaseState == "stale" || baseLeaseState == "unchecked":
-		out.LeaseStateSummary = baseLeaseState
-	case hasActiveLease:
-		out.LeaseStateSummary = "active"
-	default:
-		out.LeaseStateSummary = "none"
-	}
 	return out
 }
 
@@ -630,7 +547,6 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 		}
 	}
 
-	syncFailedHosts := map[string]bool{}
 	if args.Refresh {
 		if len(requested) == 0 {
 			if _, err := s.pool.PollGPU(ctx); err != nil {
@@ -664,38 +580,6 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 				return "", err
 			}
 		}
-
-		// Opportunistically sync active remote job leases on refreshed physical hosts;
-		// fail closed to lease_state="unknown" + warning when sync fails or truncates (Item 14).
-		if s.leases != nil {
-			sem := make(chan struct{}, fleetRefreshWorkers)
-			var wg sync.WaitGroup
-			var warnMu sync.Mutex
-			for _, g := range selected {
-				if !g.HasHostAlias {
-					continue
-				}
-				target := g.PhysicalHost
-				physKey := g.Key.stringKey()
-				wg.Add(1)
-				go func(target, physKey string) {
-					defer wg.Done()
-					if err := take(ctx, sem); err != nil {
-						return
-					}
-					defer func() { <-sem }()
-					syncCtx, cancel := context.WithTimeout(withNoPrompt(ctx), fleetLeaseSyncTimeout)
-					defer cancel()
-					if err := s.leases.syncHostLeases(syncCtx, target); err != nil && ctx.Err() == nil {
-						warnMu.Lock()
-						syncFailedHosts[physKey] = true
-						warnings = append(warnings, fmt.Sprintf("lease sync %s: %v", target, err))
-						warnMu.Unlock()
-					}
-				}(target, physKey)
-			}
-			wg.Wait()
-		}
 	}
 
 	// Re-snapshot after optional refresh.
@@ -721,30 +605,7 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 		}
 		st := selectGroupGPUStatus(snapCfg, g, gpuMap)
 
-		var leaseMap map[int]cardLeaseInfo
-		var leaseSyncedAt time.Time
-		var hasLeaseSync bool
-		var leaseFailed bool
-		var leaseFailMsg string
-		physKey := g.Key.stringKey()
-		if s.leases != nil {
-			leaseMap = s.leases.cardLeasesForHost(physKey)
-			leaseSyncedAt, hasLeaseSync = s.leases.leaseSyncedAt(physKey)
-			leaseFailMsg, leaseFailed = s.leases.leaseSyncFailed(physKey)
-		}
-		if syncFailedHosts[physKey] {
-			leaseFailed = true
-		}
-
-		eval := evaluateHostGPU(st, now, staleAfter, leaseMap, leaseSyncedAt, hasLeaseSync, leaseFailed)
-
-		// Determine if job_start is supported on this physical host group (allowed full-access non-container alias).
-		jobStartSupported := false
-		if g.HasHostAlias {
-			if n, ok := snapCfg.Nodes[g.PhysicalHost]; ok && n.Container == "" && n.Access != "read_only" {
-				jobStartSupported = true
-			}
-		}
+		eval := evaluateHostGPU(st, now, staleAfter)
 
 		// Detect auth requirement (disconnected bastion or uncached password) so Agents get actionable next steps.
 		authRequired := false
@@ -779,11 +640,6 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 		if eval.HasUnmappedProcess {
 			warnings = append(warnings, fmt.Sprintf("host %s: detected GPU process without card index mapping; cards cannot be confirmed idle", g.PhysicalHost))
 		}
-		if leaseFailed && !syncFailedHosts[physKey] && leaseFailMsg != "" {
-			warnings = append(warnings, fmt.Sprintf("host %s: last lease sync failed (%s); lease state is unknown", g.PhysicalHost, leaseFailMsg))
-		} else if eval.LeaseStateSummary == "stale" {
-			warnings = append(warnings, fmt.Sprintf("host %s: cached lease sync is stale; re-run fleet_status(refresh=true) before launching", g.PhysicalHost))
-		}
 
 		var cards []fleetCardStatus
 		if len(eval.Cards) > 0 {
@@ -808,8 +664,6 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 					Candidate:        c.State == "candidate",
 					ProcessOwner:     c.ProcessOwner,
 					Container:        c.Container,
-					ManagedJobID:     c.ManagedJobID,
-					LeaseState:       c.LeaseState,
 				})
 			}
 		}
@@ -840,13 +694,11 @@ func (s *toolService) fleetStatus(ctx context.Context, args fleetStatusArgs) (st
 			State:                eval.FreshnessState,
 			ObservedAt:           eval.ObservedAt,
 			AgeSeconds:           eval.AgeSeconds,
-			LeaseObservedAt:      eval.LeaseObservedAt,
 			Vendor:               st.Vendor,
 			Available:            st.Available,
 			LowVRAMCount:         st.Available,
 			Total:                st.Total,
 			ProcessProbeComplete: eval.ProcessProbeComplete,
-			JobStartSupported:    jobStartSupported,
 			CandidateGPUIDs:      eval.CandidateGPUIDs,
 			BlockedGPUIDs:        eval.BlockedGPUIDs,
 			UnknownGPUIDs:        eval.UnknownGPUIDs,

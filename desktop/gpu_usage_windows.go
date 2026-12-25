@@ -1017,7 +1017,7 @@ func (w *gpuUsageWindow) styleSummaryUsers(style *walk.CellStyle) {
 		style.TextColor = walk.RGB(22, 114, 53)
 	case strings.HasPrefix(text, "获取失败"):
 		style.TextColor = walk.RGB(173, 41, 47)
-	case strings.Contains(text, "未识别") || strings.Contains(text, "未知") || strings.Contains(text, "未查") || strings.Contains(text, "过期"):
+	case strings.Contains(text, "未识别") || strings.Contains(text, "未知") || strings.Contains(text, "过期"):
 		style.TextColor = walk.RGB(154, 103, 0)
 	case text == "" || text == "—" || text == "无卡":
 		style.TextColor = walk.RGB(108, 117, 125)
@@ -1062,12 +1062,6 @@ func desktopUnknownReasonLabel(reason string) string {
 		return "卡数据已过期"
 	case "unmapped_process":
 		return "存在未归属进程"
-	case "lease_unknown":
-		return "租约同步失败"
-	case "lease_stale":
-		return "租约已过期"
-	case "lease_unchecked":
-		return "租约未查"
 	default:
 		return "状态未知"
 	}
@@ -1082,12 +1076,6 @@ func desktopCardUnknownReason(node Node, card GPUCard) string {
 		return "进程探测失败"
 	case node.GPUFreshness == "stale":
 		return "卡数据已过期"
-	case card.LeaseState == "unknown" || (card.LeaseState == "" && node.GPULeaseState == "unknown"):
-		return "租约同步失败"
-	case card.LeaseState == "stale" || (card.LeaseState == "" && node.GPULeaseState == "stale"):
-		return "租约已过期"
-	case card.LeaseState == "unchecked" || (card.LeaseState == "" && node.GPULeaseState == "unchecked"):
-		return "租约未查"
 	default:
 		return "状态未知"
 	}
@@ -1099,19 +1087,10 @@ func desktopNodeUnknownReason(node Node) string {
 		return "进程探测失败"
 	case node.GPUFreshness == "stale":
 		return "卡数据已过期"
-	case node.GPULeaseState == "unknown":
-		return "租约同步失败"
-	case node.GPULeaseState == "stale":
-		return "租约已过期"
-	case node.GPULeaseState == "unchecked":
-		return "租约未查"
 	}
 	for _, c := range node.GPUCards {
 		if c.UnknownReason != "" {
 			return desktopUnknownReasonLabel(c.UnknownReason)
-		}
-		if c.LeaseState == "unknown" || c.LeaseState == "stale" || c.LeaseState == "unchecked" {
-			return desktopCardUnknownReason(node, c)
 		}
 	}
 	return "状态未知"
@@ -1153,15 +1132,10 @@ func desktopNodeCardCounts(n Node) (candidate, blocked, unknown int) {
 				unknown++
 				continue
 			}
-			ls := c.LeaseState
-			if ls == "" {
-				ls = n.GPULeaseState
-			}
-			hasBlockingLease := ls == "active" || ls == "cleanup_pending"
 			hasActive := cardHasProc[c.Index] || !c.Free
-			isUnknown := n.GPUProcessIncomplete || n.GPUFreshness == "stale" || hasUnmapped || ls == "unknown" || ls == "stale" || ls == "unchecked"
+			isUnknown := n.GPUProcessIncomplete || n.GPUFreshness == "stale" || hasUnmapped
 			switch {
-			case hasBlockingLease || hasActive:
+			case hasActive:
 				blocked++
 			case isUnknown:
 				unknown++
@@ -1171,8 +1145,7 @@ func desktopNodeCardCounts(n Node) (candidate, blocked, unknown int) {
 		}
 		return candidate, blocked, unknown
 	}
-	ls := n.GPULeaseState
-	if n.GPUProcessIncomplete || n.GPUFreshness == "stale" || ls == "unknown" || ls == "stale" || ls == "unchecked" {
+	if n.GPUProcessIncomplete || n.GPUFreshness == "stale" {
 		return 0, 0, n.GPUTotal
 	}
 	avail := n.GPUAvailable
@@ -1420,31 +1393,6 @@ func gpuOccupancySummary(node Node) string {
 			}
 		}
 	}
-	// Surface managed leases that occupy cards without visible processes yet.
-	procCards := map[int]bool{}
-	for _, p := range node.GPUProcesses {
-		for _, idx := range p.Cards {
-			procCards[idx] = true
-		}
-	}
-	activeLeaseCards, pendingLeaseCards := 0, 0
-	for _, c := range node.GPUCards {
-		if procCards[c.Index] {
-			continue
-		}
-		switch c.LeaseState {
-		case "cleanup_pending":
-			pendingLeaseCards++
-		case "active":
-			activeLeaseCards++
-		}
-	}
-	if pendingLeaseCards > 0 {
-		parts = append(parts, fmt.Sprintf("待清理租约 · %d卡", pendingLeaseCards))
-	}
-	if activeLeaseCards > 0 {
-		parts = append(parts, fmt.Sprintf("受管租约 · %d卡", activeLeaseCards))
-	}
 	if len(parts) == 0 && blk > 0 {
 		parts = append(parts, fmt.Sprintf("占用 %d 卡（未识别进程）", blk))
 	}
@@ -1604,9 +1552,6 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 					vram = fmt.Sprintf("%s / %s", formatMiBHuman(p.UsedMiB), formatMiBHuman(card.TotalMiB))
 				}
 				detail := formatProcessDetail(cardLabel, p)
-				if card.ManagedJobID != "" && (card.LeaseState == "active" || card.LeaseState == "cleanup_pending") {
-					detail += fmt.Sprintf("\r\n受管租约: %s (%s)", card.ManagedJobID, card.LeaseState)
-				}
 				entries = append(entries, gpuDetailEntry{
 					Key:       fmt.Sprintf("card:%d:pid:%d", card.Index, p.PID),
 					CardLabel: cardLabel,
@@ -1618,33 +1563,6 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 					Kind:      "occupied",
 				})
 			}
-			continue
-		}
-		if card.LeaseState == "active" || card.LeaseState == "cleanup_pending" {
-			vram := formatVRAMUsage(card.UsedMiB, card.TotalMiB, card.UsedPct)
-			userLabel := "受管租约"
-			procLabel := "受管任务占用"
-			if card.LeaseState == "cleanup_pending" {
-				userLabel = "待清理租约"
-				procLabel = "等待释放校验"
-			}
-			if card.LeaseOwner != "" {
-				userLabel += " (" + card.LeaseOwner + ")"
-			}
-			ctr := "—"
-			if card.ManagedJobID != "" {
-				ctr = card.ManagedJobID
-			}
-			entries = append(entries, gpuDetailEntry{
-				Key:       fmt.Sprintf("card:%d:lease:%s", card.Index, card.ManagedJobID),
-				CardLabel: cardLabel,
-				VRAMText:  vram,
-				UserText:  userLabel,
-				Container: ctr,
-				Process:   procLabel,
-				Detail:    fmt.Sprintf("%s · %s · 任务 %s · 显存 %s", cardLabel, userLabel, ctr, vram),
-				Kind:      "occupied",
-			})
 			continue
 		}
 		if !card.Free {
@@ -1661,11 +1579,7 @@ func gpuDetailRows(node Node, onlyOccupied bool) []gpuDetailEntry {
 			})
 			continue
 		}
-		ls := card.LeaseState
-		if ls == "" {
-			ls = node.GPULeaseState
-		}
-		cardIsUnknown := card.State == "unknown" || node.GPUProcessIncomplete || node.GPUFreshness == "stale" || len(unmapped) > 0 || ls == "unknown" || ls == "stale" || ls == "unchecked"
+		cardIsUnknown := card.State == "unknown" || node.GPUProcessIncomplete || node.GPUFreshness == "stale" || len(unmapped) > 0
 		if cardIsUnknown {
 			if !onlyOccupied {
 				vram := formatVRAMUsage(card.UsedMiB, card.TotalMiB, card.UsedPct)

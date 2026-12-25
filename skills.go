@@ -38,10 +38,14 @@ var skillNamePattern = regexp.MustCompile("^[a-z0-9]+(?:-[a-z0-9]+)*$")
 var bundledSkills embed.FS
 
 type SkillSourceConfig struct {
-	Dir      string   `toml:"dir"`
-	ReadOnly *bool    `toml:"readonly"`
-	Include  []string `toml:"include"`
-	Domain   string   `toml:"domain"`
+	Dir        string   `toml:"dir"`
+	ReadOnly   *bool    `toml:"readonly"`
+	Include    []string `toml:"include"`
+	Domain     string   `toml:"domain"`
+	Category   string   `toml:"category"`
+	Layer      string   `toml:"layer"`
+	Layers     []string `toml:"layers"`
+	Categories []string `toml:"categories"`
 }
 
 func (s SkillSourceConfig) readOnly() bool { return s.ReadOnly == nil || *s.ReadOnly }
@@ -51,6 +55,8 @@ type SkillsConfig struct {
 	IncludeBundled *bool               `toml:"include_bundled"`
 	Dirs           []string            `toml:"dirs"`
 	Core           []string            `toml:"core"`
+	CoreLayers     []string            `toml:"core_layers"`
+	CoreCategories []string            `toml:"core_categories"`
 	Sources        []SkillSourceConfig `toml:"sources"`
 	ListMode       string              `toml:"list_mode"`
 	TTLMS          int                 `toml:"ttl_ms"`
@@ -74,6 +80,22 @@ func (c SkillsConfig) effectiveListMode() string {
 	}
 }
 
+func normalizeLowerSet(values []string) map[string]bool {
+	if len(values) == 0 {
+		return nil
+	}
+	set := make(map[string]bool, len(values))
+	for _, raw := range values {
+		if norm := strings.ToLower(strings.TrimSpace(raw)); norm != "" {
+			set[norm] = true
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
 func (c SkillsConfig) coreSet() map[string]bool {
 	if len(c.Core) == 0 {
 		return nil
@@ -90,11 +112,23 @@ func (c SkillsConfig) coreSet() map[string]bool {
 	return set
 }
 
+func (c SkillsConfig) coreLayerSet() map[string]bool {
+	return normalizeLowerSet(c.CoreLayers)
+}
+
+func (c SkillsConfig) coreCategorySet() map[string]bool {
+	return normalizeLowerSet(c.CoreCategories)
+}
+
+func (c SkillsConfig) hasCoreRules() bool {
+	return len(c.coreSet()) > 0 || len(c.coreLayerSet()) > 0 || len(c.coreCategorySet()) > 0
+}
+
 func (c SkillsConfig) tieredCoreOnly() bool {
 	if c.effectiveListMode() == "all" {
 		return false
 	}
-	return len(c.coreSet()) > 0
+	return c.hasCoreRules()
 }
 
 func (c SkillsConfig) pageSize() int {
@@ -119,12 +153,50 @@ func (c SkillsConfig) cacheInfo() (int, string) {
 type SkillEntry struct {
 	URI, Name, Description, Origin, Dir string
 	Source, Domain, Tier                string
+	Category, Layer, Version            string
+	Repository                          string
 	ReadOnly                            bool
 	Frontmatter                         map[string]any
 	Resources                           []SkillFile
 	relative                            string
 	priority                            int
 	dirs                                map[string][]skillDirectoryResource
+}
+
+type SkillCategory struct {
+	Category    string   `json:"category"`
+	OverviewURI string   `json:"overview_uri,omitempty"`
+	Summary     string   `json:"summary,omitempty"`
+	Layers      []string `json:"layers,omitempty"`
+	Skills      []string `json:"skills"`
+	rootDir     string
+	relPath     string
+	file        *SkillFile
+}
+
+type skillRegistryFile struct {
+	SchemaVersion int                  `json:"schema_version"`
+	Repository    string               `json:"repository"`
+	Skills        []skillRegistryEntry `json:"skills"`
+}
+
+type skillRegistryEntry struct {
+	Name       string `json:"name"`
+	Path       string `json:"path"`
+	Tier       string `json:"tier"`
+	Layer      string `json:"layer"`
+	Category   string `json:"category"`
+	Version    string `json:"version"`
+	Visibility string `json:"visibility"`
+	Owner      string `json:"owner"`
+	Source     string `json:"source"`
+	License    string `json:"license"`
+}
+
+type parsedSkillRegistry struct {
+	repository string
+	byPath     map[string]skillRegistryEntry
+	byName     map[string]skillRegistryEntry
 }
 
 type SkillConflict struct {
@@ -168,14 +240,14 @@ func (c *skillsCatalog) LocalDir() string { return c.localDir }
 func (c *skillsCatalog) List() []SkillEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	entries, _ := c.scanWithConflicts(c.current())
+	entries, _, _ := c.scanFull(c.current())
 	return entries
 }
 
 func (c *skillsCatalog) Conflicts() []SkillConflict {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_, conflicts := c.scanWithConflicts(c.current())
+	_, _, conflicts := c.scanFull(c.current())
 	return conflicts
 }
 
@@ -183,19 +255,70 @@ func (c *skillsCatalog) ListWithConflicts() ([]SkillEntry, []SkillConflict, Skil
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cfg := c.current()
-	entries, conflicts := c.scanWithConflicts(cfg)
+	entries, _, conflicts := c.scanFull(cfg)
 	return entries, conflicts, cfg
+}
+
+func (c *skillsCatalog) ListFull() ([]SkillEntry, []SkillCategory, []SkillConflict, SkillsConfig) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cfg := c.current()
+	entries, categories, conflicts := c.scanFull(cfg)
+	return entries, categories, conflicts, cfg
 }
 
 func (c *skillsCatalog) Read(uri string) (SkillFile, []byte, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	entries, categories, _ := c.scanFull(c.current())
+
 	var selected SkillEntry
 	var file SkillFile
-	for _, entry := range c.scan(c.current()) {
+	for _, entry := range entries {
 		for _, resource := range entry.Resources {
 			if resource.URI == uri && (file.URI == "" || entry.priority < selected.priority) {
 				selected, file = entry, resource
+			}
+		}
+	}
+	if file.URI == "" {
+		// Check category overview README resources (e.g. skill://inference/README.md).
+		for _, cat := range categories {
+			if cat.file != nil && cat.file.URI == uri {
+				if cat.rootDir == "" {
+					return SkillFile{}, nil, errors.New("category resource root is unavailable")
+				}
+				root, err := openSkillsRoot(cat.rootDir)
+				if err != nil {
+					return SkillFile{}, nil, errors.New("skill resource root became unavailable")
+				}
+				defer root.Close()
+				if err := requireRegularSkillPath(root, cat.relPath); err != nil {
+					return SkillFile{}, nil, err
+				}
+				raw, err := readSkillFile(root.FS(), cat.relPath, skillMaxBytes)
+				if err != nil {
+					return SkillFile{}, nil, err
+				}
+				if skillDigest(raw) != cat.file.Digest {
+					return SkillFile{}, nil, errors.New("skill resource changed during reading")
+				}
+				return *cat.file, raw, nil
+			}
+		}
+		// Friendly short-name fallback for nested skills (e.g. skill://<name>/SKILL.md -> skill://<cat>/<name>/SKILL.md).
+		if parts, ok := skillURIParts(uri); ok && len(parts) >= 2 {
+			targetName := parts[0]
+			targetRel := strings.Join(parts[1:], "/")
+			for _, entry := range entries {
+				if entry.Name != targetName || entry.relative == entry.Name {
+					continue
+				}
+				for _, resource := range entry.Resources {
+					if resource.RelativePath == targetRel && (file.URI == "" || entry.priority < selected.priority) {
+						selected, file = entry, resource
+					}
+				}
 			}
 		}
 	}
@@ -372,19 +495,167 @@ func sameIncludeSet(a, b map[string]bool) bool {
 	return true
 }
 
+func loadSkillRegistry(filesystem fs.FS) *parsedSkillRegistry {
+	info, err := fs.Stat(filesystem, "registry.json")
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	raw, err := readSkillFile(filesystem, "registry.json", skillMaxBytes)
+	if err != nil {
+		log.Printf("Skipping unreadable registry.json: %v", err)
+		return nil
+	}
+	var reg skillRegistryFile
+	if err := json.Unmarshal(raw, &reg); err != nil {
+		log.Printf("Skipping invalid registry.json: %v", err)
+		return nil
+	}
+	if reg.SchemaVersion != 0 && reg.SchemaVersion != 1 {
+		log.Printf("Skipping unsupported registry.json schema_version=%d", reg.SchemaVersion)
+		return nil
+	}
+	parsed := &parsedSkillRegistry{
+		repository: strings.TrimSpace(reg.Repository),
+		byPath:     make(map[string]skillRegistryEntry, len(reg.Skills)),
+		byName:     make(map[string]skillRegistryEntry, len(reg.Skills)),
+	}
+	for _, item := range reg.Skills {
+		cleanPath := strings.Trim(path.Clean(strings.ReplaceAll(strings.TrimSpace(item.Path), "\\", "/")), "/")
+		if cleanPath != "" && cleanPath != "." {
+			item.Path = cleanPath
+			parsed.byPath[cleanPath] = item
+		}
+		if name := strings.TrimSpace(item.Name); name != "" {
+			item.Name = name
+			parsed.byName[name] = item
+		}
+	}
+	return parsed
+}
+
+func (r *parsedSkillRegistry) lookup(rel, name string) (skillRegistryEntry, bool) {
+	if r == nil {
+		return skillRegistryEntry{}, false
+	}
+	if item, ok := r.byPath[rel]; ok {
+		return item, true
+	}
+	if item, ok := r.byName[name]; ok {
+		return item, true
+	}
+	return skillRegistryEntry{}, false
+}
+
+func frontmatterString(meta map[string]any, keys ...string) string {
+	if meta == nil {
+		return ""
+	}
+	for _, k := range keys {
+		if v, ok := meta[k].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	if nested, ok := meta["metadata"].(map[string]any); ok {
+		for _, k := range keys {
+			if v, ok := nested[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return ""
+}
+
+func inferSkillCategory(rel string, reg skillRegistryEntry, hasReg bool, meta map[string]any, sourceCategory string) string {
+	if hasReg {
+		if c := strings.ToLower(strings.TrimSpace(reg.Category)); c != "" {
+			return c
+		}
+		if idx := strings.IndexByte(reg.Path, '/'); idx > 0 {
+			return strings.ToLower(strings.TrimSpace(reg.Path[:idx]))
+		}
+	}
+	if idx := strings.IndexByte(rel, '/'); idx > 0 {
+		return strings.ToLower(strings.TrimSpace(rel[:idx]))
+	}
+	if c := strings.ToLower(frontmatterString(meta, "category")); c != "" {
+		return c
+	}
+	return strings.ToLower(strings.TrimSpace(sourceCategory))
+}
+
+func inferSkillLayer(reg skillRegistryEntry, hasReg bool, meta map[string]any, sourceLayer string) string {
+	if hasReg {
+		if l := strings.ToLower(strings.TrimSpace(reg.Tier)); l != "" {
+			return l
+		}
+		if l := strings.ToLower(strings.TrimSpace(reg.Layer)); l != "" {
+			return l
+		}
+	}
+	if l := strings.ToLower(frontmatterString(meta, "layer", "tier")); l != "" {
+		return l
+	}
+	return strings.ToLower(strings.TrimSpace(sourceLayer))
+}
+
+func inferSkillVersion(reg skillRegistryEntry, hasReg bool, meta map[string]any) string {
+	if hasReg && strings.TrimSpace(reg.Version) != "" {
+		return strings.TrimSpace(reg.Version)
+	}
+	return frontmatterString(meta, "version")
+}
+
+func extractMarkdownSummary(raw []byte) string {
+	if !utf8.Valid(raw) {
+		return ""
+	}
+	var heading, para string
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
+		if line == "" || strings.HasPrefix(line, "```") || strings.HasPrefix(line, "|") || strings.HasPrefix(line, "---") {
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			if heading == "" {
+				heading = strings.TrimSpace(strings.TrimLeft(line, "#"))
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ">") {
+			line = strings.TrimSpace(strings.TrimLeft(line, ">"))
+		}
+		if line != "" {
+			para = line
+			break
+		}
+	}
+	chosen := para
+	if chosen == "" {
+		chosen = heading
+	}
+	return compactSkillText(chosen, 120)
+}
+
+func isIgnoredSkillWalkDir(name string) bool {
+	if strings.HasPrefix(name, skillStagePrefix) {
+		return true
+	}
+	switch name {
+	case ".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv":
+		return true
+	}
+	return false
+}
+
 func inferSkillDomain(entry SkillEntry, sourceDomain string) string {
 	if d := strings.TrimSpace(sourceDomain); d != "" {
 		return d
 	}
-	if entry.Frontmatter != nil {
-		if d, ok := entry.Frontmatter["domain"].(string); ok && strings.TrimSpace(d) != "" {
-			return strings.TrimSpace(d)
-		}
-		if meta, ok := entry.Frontmatter["metadata"].(map[string]any); ok {
-			if d, ok := meta["domain"].(string); ok && strings.TrimSpace(d) != "" {
-				return strings.TrimSpace(d)
-			}
-		}
+	if d := frontmatterString(entry.Frontmatter, "domain"); d != "" {
+		return d
+	}
+	if d := strings.TrimSpace(entry.Repository); d != "" {
+		return d
 	}
 	switch {
 	case strings.HasSuffix(entry.Name, "-perspective"):
@@ -414,18 +685,50 @@ func formatSkillConflictWarning(c SkillConflict) string {
 }
 
 func (c *skillsCatalog) scan(settings SkillsConfig) []SkillEntry {
-	entries, _ := c.scanWithConflicts(settings)
+	entries, _, _ := c.scanFull(settings)
 	return entries
 }
 
 func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, []SkillConflict) {
+	entries, _, conflicts := c.scanFull(settings)
+	return entries, conflicts
+}
+
+var (
+	canonicalLayerOrder    = []string{"infra", "methodology", "benchmark"}
+	canonicalCategoryOrder = []string{"deploy", "inference", "eval"}
+)
+
+func canonicalRank(value string, order []string) int {
+	low := strings.ToLower(strings.TrimSpace(value))
+	for i, item := range order {
+		if low == item {
+			return i
+		}
+	}
+	return len(order)
+}
+
+func sortByCanonicalOrder(items []string, order []string) {
+	sort.Slice(items, func(i, j int) bool {
+		ri, rj := canonicalRank(items[i], order), canonicalRank(items[j], order)
+		if ri != rj {
+			return ri < rj
+		}
+		return items[i] < items[j]
+	})
+}
+
+func (c *skillsCatalog) scanFull(settings SkillsConfig) ([]SkillEntry, []SkillCategory, []SkillConflict) {
 	entries := make([]SkillEntry, 0)
 	var conflicts []SkillConflict
 	if !settings.enabled() {
-		return entries, nil
+		return entries, nil, nil
 	}
 	coreSet := settings.coreSet()
-	hasCore := len(coreSet) > 0
+	coreLayerSet := settings.coreLayerSet()
+	coreCatSet := settings.coreCategorySet()
+	hasCore := len(coreSet) > 0 || len(coreLayerSet) > 0 || len(coreCatSet) > 0
 	roDirs := readOnlySourceDirs(settings)
 	pathReadOnly := func(p string) bool {
 		if p == "" {
@@ -455,6 +758,14 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 	seenConflict := map[SkillConflict]bool{}
 	preferredFiles := map[string]SkillFile{}
 
+	type categoryDoc struct {
+		rootDir string
+		relPath string
+		file    SkillFile
+		summary string
+	}
+	catDocs := map[string]categoryDoc{}
+
 	recordConflict := func(active, shadowed SkillEntry) {
 		conflict := SkillConflict{
 			Name:           shadowed.Name,
@@ -470,7 +781,9 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 		}
 	}
 
-	add := func(filesystem fs.FS, rootDir, origin, sourceLabel, domain string, readOnly bool, include map[string]bool) {
+	add := func(filesystem fs.FS, rootDir, origin, sourceLabel, domain, defaultCategory, defaultLayer string, readOnly bool, include, layersFilter, categoriesFilter map[string]bool) {
+		reg := loadSkillRegistry(filesystem)
+		checkedCatReadme := map[string]bool{}
 		err := fs.WalkDir(filesystem, ".", func(rel string, d fs.DirEntry, err error) error {
 			if err != nil {
 				log.Printf("Skipping unreadable skill directory: %v", err)
@@ -479,7 +792,7 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 			if !d.IsDir() || rel == "." {
 				return nil
 			}
-			if strings.HasPrefix(d.Name(), skillStagePrefix) {
+			if isIgnoredSkillWalkDir(d.Name()) {
 				return fs.SkipDir
 			}
 			dataDir := ""
@@ -495,6 +808,19 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 				if len(include) > 0 && !include[entry.Name] && !include[rel] {
 					return fs.SkipDir
 				}
+				regEntry, hasReg := reg.lookup(rel, entry.Name)
+				if reg != nil && reg.repository != "" {
+					entry.Repository = reg.repository
+				}
+				entry.Category = inferSkillCategory(rel, regEntry, hasReg, entry.Frontmatter, defaultCategory)
+				entry.Layer = inferSkillLayer(regEntry, hasReg, entry.Frontmatter, defaultLayer)
+				entry.Version = inferSkillVersion(regEntry, hasReg, entry.Frontmatter)
+				if len(layersFilter) > 0 && !layersFilter[strings.ToLower(entry.Layer)] {
+					return fs.SkipDir
+				}
+				if len(categoriesFilter) > 0 && !categoriesFilter[strings.ToLower(entry.Category)] {
+					return fs.SkipDir
+				}
 				entry.ReadOnly = readOnly || origin == "bundled" || pathReadOnly(dataDir)
 				entry.Domain = inferSkillDomain(entry, domain)
 				if sourceLabel != "" {
@@ -503,7 +829,7 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 					entry.Source = origin
 				}
 				if hasCore {
-					if coreSet[entry.Name] {
+					if coreSet[entry.Name] || coreLayerSet[strings.ToLower(entry.Layer)] || coreCatSet[strings.ToLower(entry.Category)] {
 						entry.Tier = "core"
 					} else {
 						entry.Tier = "on-demand"
@@ -522,12 +848,21 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 					active := &entries[existingIdx]
 					if active.Dir != "" && entry.Dir != "" && sameSkillPath(active.Dir, entry.Dir) {
 						// Exact same directory scanned twice (e.g. localDir overlaps a readonly source):
-						// preserve conservative readonly flag and domain without false conflict.
+						// preserve conservative readonly flag and metadata without false conflict.
 						if entry.ReadOnly {
 							active.ReadOnly = true
 						}
 						if active.Domain == "" && entry.Domain != "" {
 							active.Domain = entry.Domain
+						}
+						if active.Category == "" && entry.Category != "" {
+							active.Category = entry.Category
+						}
+						if active.Layer == "" && entry.Layer != "" {
+							active.Layer = entry.Layer
+						}
+						if active.Version == "" && entry.Version != "" {
+							active.Version = entry.Version
 						}
 					} else {
 						recordConflict(*active, entry)
@@ -551,6 +886,36 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 				entries = append(entries, entry)
 				seenURI[entry.URI] = idx
 				seenName[entry.Name] = idx
+
+				// Discover <category>/README.md when this skill sits inside <category>/<skill>.
+				if rootDir != "" && entry.Category != "" && strings.HasPrefix(strings.ToLower(rel), entry.Category+"/") {
+					catPrefix := rel[:strings.IndexByte(rel, '/')]
+					catKey := entry.Category
+					if !checkedCatReadme[catKey] {
+						checkedCatReadme[catKey] = true
+						if _, exists := catDocs[catKey]; !exists {
+							readmeRel := path.Join(catPrefix, "README.md")
+							if rInfo, rErr := fs.Stat(filesystem, readmeRel); rErr == nil && rInfo.Mode().IsRegular() {
+								if raw, rErr := readSkillFile(filesystem, readmeRel, skillMaxBytes); rErr == nil && utf8.Valid(raw) {
+									readmeURI := skillURI(readmeRel)
+									catDocs[catKey] = categoryDoc{
+										rootDir: rootDir,
+										relPath: readmeRel,
+										file: SkillFile{
+											URI:          readmeURI,
+											RelativePath: readmeRel,
+											Digest:       skillDigest(raw),
+											MIMEType:     "text/markdown",
+											Size:         len(raw),
+										},
+										summary: extractMarkdownSummary(raw),
+									}
+								}
+							}
+						}
+					}
+				}
+
 				// A skill directory is not searched further: SKILL.md files
 				// nested inside it (e.g. examples/<name>/SKILL.md sub-templates)
 				// stay plain skill files rather than becoming extra skills.
@@ -564,11 +929,15 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 	}
 
 	type diskRoot struct {
-		path     string
-		origin   string
-		domain   string
-		readOnly bool
-		include  map[string]bool
+		path       string
+		origin     string
+		domain     string
+		category   string
+		layer      string
+		readOnly   bool
+		include    map[string]bool
+		layers     map[string]bool
+		categories map[string]bool
 	}
 	roots := make([]diskRoot, 0, len(settings.Dirs)+len(settings.Sources)+1)
 	for _, dirname := range settings.Dirs {
@@ -578,7 +947,7 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 		}
 		dup := false
 		for i := range roots {
-			if sameCanonicalSkillRoot(roots[i].path, abs) && len(roots[i].include) == 0 {
+			if sameCanonicalSkillRoot(roots[i].path, abs) && len(roots[i].include) == 0 && len(roots[i].layers) == 0 && len(roots[i].categories) == 0 {
 				dup = true
 				break
 			}
@@ -601,16 +970,29 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 				}
 			}
 		}
+		layersFilter := normalizeLowerSet(src.Layers)
+		catsFilter := normalizeLowerSet(src.Categories)
 		ro := src.readOnly() || dirWithinReadOnly(abs)
 		dom := strings.TrimSpace(src.Domain)
+		catDef := strings.ToLower(strings.TrimSpace(src.Category))
+		layerDef := strings.ToLower(strings.TrimSpace(src.Layer))
 		merged := false
 		for i := range roots {
-			if sameCanonicalSkillRoot(roots[i].path, abs) && sameIncludeSet(roots[i].include, inc) {
+			if sameCanonicalSkillRoot(roots[i].path, abs) &&
+				sameIncludeSet(roots[i].include, inc) &&
+				sameIncludeSet(roots[i].layers, layersFilter) &&
+				sameIncludeSet(roots[i].categories, catsFilter) {
 				if ro {
 					roots[i].readOnly = true
 				}
 				if roots[i].domain == "" && dom != "" {
 					roots[i].domain = dom
+				}
+				if roots[i].category == "" && catDef != "" {
+					roots[i].category = catDef
+				}
+				if roots[i].layer == "" && layerDef != "" {
+					roots[i].layer = layerDef
 				}
 				merged = true
 				break
@@ -618,11 +1000,15 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 		}
 		if !merged {
 			roots = append(roots, diskRoot{
-				path:     abs,
-				origin:   "external",
-				domain:   dom,
-				readOnly: ro,
-				include:  inc,
+				path:       abs,
+				origin:     "external",
+				domain:     dom,
+				category:   catDef,
+				layer:      layerDef,
+				readOnly:   ro,
+				include:    inc,
+				layers:     layersFilter,
+				categories: catsFilter,
 			})
 		}
 	}
@@ -630,7 +1016,7 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 		if abs, ok := resolveSkillDirPath(settings.BaseDir, c.localDir); ok {
 			// Deduplicate canonical roots BEFORE scanning: if [[skills.sources]] or dirs already
 			// configured this directory, do NOT add an unfiltered implicit localDir scan that would
-			// bypass include/readonly/domain policy (Item 17).
+			// bypass include/readonly/domain/layer/category policy (Item 17).
 			alreadyConfigured := false
 			for i := range roots {
 				if sameCanonicalSkillRoot(roots[i].path, abs) {
@@ -661,13 +1047,13 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 			origin = "local"
 			sourceLabel = "local"
 		}
-		add(root.FS(), dir.path, origin, sourceLabel, dir.domain, dir.readOnly, dir.include)
+		add(root.FS(), dir.path, origin, sourceLabel, dir.domain, dir.category, dir.layer, dir.readOnly, dir.include, dir.layers, dir.categories)
 		root.Close()
 	}
 	if settings.includeBundled() {
 		bundled, err := fs.Sub(bundledSkills, "bundled")
 		if err == nil {
-			add(bundled, "", "bundled", "bundled", "remote-mcp", true, nil)
+			add(bundled, "", "bundled", "bundled", "remote-mcp", "", "", true, nil, nil, nil)
 		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].URI < entries[j].URI })
@@ -682,6 +1068,52 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 			return conflicts[i].ShadowedOrigin < conflicts[j].ShadowedOrigin
 		}
 		return conflicts[i].ShadowedDir < conflicts[j].ShadowedDir
+	})
+
+	// Build structured category overview metadata.
+	catMap := map[string]*SkillCategory{}
+	catLayerSets := map[string]map[string]bool{}
+	for _, e := range entries {
+		if e.Category == "" {
+			continue
+		}
+		cat, ok := catMap[e.Category]
+		if !ok {
+			cat = &SkillCategory{Category: e.Category}
+			catMap[e.Category] = cat
+			catLayerSets[e.Category] = map[string]bool{}
+		}
+		cat.Skills = append(cat.Skills, e.Name)
+		if e.Layer != "" {
+			catLayerSets[e.Category][e.Layer] = true
+		}
+	}
+	categories := make([]SkillCategory, 0, len(catMap))
+	for name, cat := range catMap {
+		sort.Strings(cat.Skills)
+		for layer := range catLayerSets[name] {
+			cat.Layers = append(cat.Layers, layer)
+		}
+		sortByCanonicalOrder(cat.Layers, canonicalLayerOrder)
+		if doc, ok := catDocs[name]; ok {
+			// Never collide with a skill's own resource URI.
+			if _, collides := preferredFiles[doc.file.URI]; !collides {
+				fCopy := doc.file
+				cat.OverviewURI = doc.file.URI
+				cat.Summary = doc.summary
+				cat.rootDir = doc.rootDir
+				cat.relPath = doc.relPath
+				cat.file = &fCopy
+			}
+		}
+		categories = append(categories, *cat)
+	}
+	sort.Slice(categories, func(i, j int) bool {
+		ri, rj := canonicalRank(categories[i].Category, canonicalCategoryOrder), canonicalRank(categories[j].Category, canonicalCategoryOrder)
+		if ri != rj {
+			return ri < rj
+		}
+		return categories[i].Category < categories[j].Category
 	})
 
 	// Emit conflict warnings whenever the conflict set changes (startup, reload, or disk change).
@@ -709,7 +1141,7 @@ func (c *skillsCatalog) scanWithConflicts(settings SkillsConfig) ([]SkillEntry, 
 			}
 		}
 	}
-	return entries, conflicts
+	return entries, categories, conflicts
 }
 
 func sameSkillPath(a, b string) bool {
@@ -1199,14 +1631,153 @@ func groupSkillEntries(entries []SkillEntry) groupedSkillCatalog {
 	}
 }
 
-func renderCompactInstructions(serverName string, entries []SkillEntry, descBudget, subDescBudget int) string {
-	grouped := groupSkillEntries(entries)
+func layerDisplayLabel(layer string) string {
+	switch strings.ToLower(strings.TrimSpace(layer)) {
+	case "infra":
+		return "infra · 基础设施与部署"
+	case "methodology":
+		return "methodology · 通用方法论"
+	case "benchmark":
+		return "benchmark · 评测套件"
+	default:
+		return strings.TrimSpace(layer)
+	}
+}
+
+func formatCompactHierarchicalLabel(entry SkillEntry) string {
+	if entry.relative != "" && entry.relative != entry.Name {
+		return entry.relative
+	}
+	if entry.Category != "" && entry.URI == "skill://"+entry.Category+"/"+entry.Name+"/"+skillManifest {
+		return entry.Category + "/" + entry.Name
+	}
+	return formatSkillLabel(entry)
+}
+
+func sortHierarchicalEntries(list []SkillEntry) {
+	sort.Slice(list, func(i, j int) bool {
+		ci, cj := canonicalRank(list[i].Category, canonicalCategoryOrder), canonicalRank(list[j].Category, canonicalCategoryOrder)
+		if ci != cj {
+			return ci < cj
+		}
+		if list[i].Category != list[j].Category {
+			return list[i].Category < list[j].Category
+		}
+		if list[i].Name != list[j].Name {
+			return list[i].Name < list[j].Name
+		}
+		return list[i].URI < list[j].URI
+	})
+}
+
+func formatCategoryOverviewLine(categories []SkillCategory) string {
+	var parts []string
+	for _, cat := range categories {
+		if cat.OverviewURI == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", cat.Category, cat.OverviewURI))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("- [类目总览 README (%d)] %s", len(parts), strings.Join(parts, " | "))
+}
+
+func renderHierarchicalLayerLines(entries []SkillEntry, categories []SkillCategory, subDescBudget int) ([]string, []SkillEntry, bool) {
+	catHasOverview := map[string]bool{}
+	for _, cat := range categories {
+		if cat.OverviewURI != "" {
+			catHasOverview[cat.Category] = true
+		}
+	}
+	layerBuckets := map[string][]SkillEntry{}
+	unlayeredCatBuckets := map[string][]SkillEntry{}
+	var ungrouped []SkillEntry
+	hasNestedPath := false
+	for _, e := range entries {
+		if e.relative != "" && e.relative != e.Name {
+			hasNestedPath = true
+		}
+		if e.Layer != "" {
+			layerBuckets[e.Layer] = append(layerBuckets[e.Layer], e)
+		} else if e.Category != "" {
+			unlayeredCatBuckets[e.Category] = append(unlayeredCatBuckets[e.Category], e)
+		} else {
+			ungrouped = append(ungrouped, e)
+		}
+	}
+
+	// Only promote unlayered categories to a group when they have >= 2 members or a category README.
+	catNames := make([]string, 0, len(unlayeredCatBuckets))
+	for cat, list := range unlayeredCatBuckets {
+		if len(list) >= 2 || catHasOverview[cat] {
+			catNames = append(catNames, cat)
+		} else {
+			ungrouped = append(ungrouped, list...)
+		}
+	}
+	sortByCanonicalOrder(catNames, canonicalCategoryOrder)
+
+	layerNames := make([]string, 0, len(layerBuckets))
+	for layer := range layerBuckets {
+		layerNames = append(layerNames, layer)
+	}
+	sortByCanonicalOrder(layerNames, canonicalLayerOrder)
+
+	var lines []string
+	for _, layer := range layerNames {
+		list := layerBuckets[layer]
+		sortHierarchicalEntries(list)
+		parts := make([]string, 0, len(list))
+		for _, e := range list {
+			label := formatCompactHierarchicalLabel(e)
+			tpl := formatSkillTemplates(e)
+			if sub := compactSkillText(e.Description, subDescBudget); sub != "" {
+				parts = append(parts, fmt.Sprintf("%s(%s)%s", label, sub, tpl))
+			} else {
+				parts = append(parts, label+tpl)
+			}
+		}
+		lines = append(lines, fmt.Sprintf("- [%s (%d)] %s", layerDisplayLabel(layer), len(list), strings.Join(parts, "；")))
+	}
+	for _, cat := range catNames {
+		list := unlayeredCatBuckets[cat]
+		sortHierarchicalEntries(list)
+		parts := make([]string, 0, len(list))
+		for _, e := range list {
+			label := formatCompactHierarchicalLabel(e)
+			tpl := formatSkillTemplates(e)
+			if sub := compactSkillText(e.Description, subDescBudget); sub != "" {
+				parts = append(parts, fmt.Sprintf("%s(%s)%s", label, sub, tpl))
+			} else {
+				parts = append(parts, label+tpl)
+			}
+		}
+		lines = append(lines, fmt.Sprintf("- [类目 %s (%d)] %s", cat, len(list), strings.Join(parts, "；")))
+	}
+
+	if overview := formatCategoryOverviewLine(categories); overview != "" {
+		lines = append(lines, overview)
+	}
+	sort.Slice(ungrouped, func(i, j int) bool { return ungrouped[i].URI < ungrouped[j].URI })
+	return lines, ungrouped, hasNestedPath
+}
+
+func renderCompactInstructions(serverName string, entries []SkillEntry, categories []SkillCategory, descBudget, subDescBudget int) string {
+	hierLines, flatEntries, hasNestedPath := renderHierarchicalLayerLines(entries, categories, subDescBudget)
+	grouped := groupSkillEntries(flatEntries)
+	uriHint := "默认 URI: skill://<name>/SKILL.md"
+	if hasNestedPath {
+		uriHint = "默认 URI: skill://<name>/SKILL.md，分层技能用 skill://<path>/SKILL.md"
+	}
 	lines := []string{
 		fmt.Sprintf(
-			"以下 %d 个 Agent Skills 通过 %s MCP 提供（默认 URI: skill://<name>/SKILL.md）。任务匹配某个 skill 或分组时，用 ReadMcpResourceTool(server=%q, uri=\"skill://<name>/SKILL.md\") 读取，或用 /mcp__%s__<name> 调用：",
-			len(entries), serverName, serverName, serverName,
+			"以下 %d 个 Agent Skills 通过 %s MCP 提供（%s）。任务匹配某个 skill 或分组时，用 ReadMcpResourceTool(server=%q, uri=\"skill://<name>/SKILL.md\") 读取，或用 /mcp__%s__<name> 调用：",
+			len(entries), serverName, uriHint, serverName, serverName,
 		),
 	}
+	lines = append(lines, hierLines...)
 
 	for _, e := range grouped.standalone {
 		label := formatSkillLabel(e)
@@ -1302,12 +1873,22 @@ func formatInstructionsConflictLine(conflicts []SkillConflict) string {
 	return fmt.Sprintf("- [⚠ 同名 Skill 冲突 (%d)] %s", len(conflicts), strings.Join(parts, "; "))
 }
 
-func renderTieredInstructions(serverName string, coreEntries, allEntries []SkillEntry, conflicts []SkillConflict, maxRunes int) string {
+func renderTieredInstructions(serverName string, coreEntries, allEntries []SkillEntry, categories []SkillCategory, conflicts []SkillConflict, maxRunes int) string {
 	onDemandCount := len(allEntries) - len(coreEntries)
 	domainSet := map[string]bool{}
+	layerSet := map[string]bool{}
+	catSet := map[string]bool{}
 	for _, e := range allEntries {
-		if e.Tier != "core" && e.Domain != "" {
-			domainSet[e.Domain] = true
+		if e.Tier != "core" {
+			if e.Domain != "" {
+				domainSet[e.Domain] = true
+			}
+			if e.Layer != "" {
+				layerSet[e.Layer] = true
+			}
+			if e.Category != "" {
+				catSet[e.Category] = true
+			}
 		}
 	}
 	domains := make([]string, 0, len(domainSet))
@@ -1315,28 +1896,54 @@ func renderTieredInstructions(serverName string, coreEntries, allEntries []Skill
 		domains = append(domains, d)
 	}
 	sort.Strings(domains)
+	onDemandLayers := make([]string, 0, len(layerSet))
+	for l := range layerSet {
+		onDemandLayers = append(onDemandLayers, l)
+	}
+	sortByCanonicalOrder(onDemandLayers, canonicalLayerOrder)
+	onDemandCats := make([]string, 0, len(catSet))
+	for cat := range catSet {
+		onDemandCats = append(onDemandCats, cat)
+	}
+	sortByCanonicalOrder(onDemandCats, canonicalCategoryOrder)
 
 	onDemandLine := ""
 	if onDemandCount > 0 {
-		domainHint := ""
+		var hintParts []string
+		if len(onDemandLayers) > 0 {
+			hintParts = append(hintParts, "分层: "+strings.Join(onDemandLayers, ", "))
+		}
+		if len(onDemandCats) > 0 {
+			hintParts = append(hintParts, "类目: "+strings.Join(onDemandCats, ", "))
+		}
 		if len(domains) > 0 {
-			domainHint = fmt.Sprintf("（含领域: %s）", strings.Join(domains, ", "))
+			hintParts = append(hintParts, "领域: "+strings.Join(domains, ", "))
+		}
+		metaHint := ""
+		if len(hintParts) > 0 {
+			metaHint = fmt.Sprintf("（含%s）", strings.Join(hintParts, "；"))
 		}
 		onDemandLine = fmt.Sprintf(
-			"- [按需 Skills (%d)] 其余 %d 个技能%s未在首屏展开；需要时请先调用 find_skills(query, domain?) 检索，再用 ReadMcpResourceTool / read_resource 读取完整内容。",
-			onDemandCount, onDemandCount, domainHint,
+			"- [按需 Skills (%d)] 其余 %d 个技能%s未在首屏展开；需要时请先调用 find_skills(query?, domain?, category?, layer?) 检索，再用 ReadMcpResourceTool / read_resource 读取完整内容。",
+			onDemandCount, onDemandCount, metaHint,
 		)
 	}
 	conflictLine := formatInstructionsConflictLine(conflicts)
 
-	renderWithBudget := func(descBudget int) string {
+	renderWithBudget := func(descBudget, subDescBudget int) string {
+		hierLines, flatCore, hasNestedPath := renderHierarchicalLayerLines(coreEntries, categories, subDescBudget)
+		uriHint := "默认 URI: skill://<name>/SKILL.md"
+		if hasNestedPath {
+			uriHint = "默认 URI: skill://<name>/SKILL.md，分层技能用 skill://<path>/SKILL.md"
+		}
 		lines := []string{
 			fmt.Sprintf(
-				"以下 %d 个核心 Agent Skills（总目录 %d 个）通过 %s MCP 提供（默认 URI: skill://<name>/SKILL.md）。读取用 ReadMcpResourceTool(server=%q, uri=\"skill://<name>/SKILL.md\") 或 /mcp__%s__<name>：",
-				len(coreEntries), len(allEntries), serverName, serverName, serverName,
+				"以下 %d 个核心 Agent Skills（总目录 %d 个）通过 %s MCP 提供（%s）。读取用 ReadMcpResourceTool(server=%q, uri=\"skill://<name>/SKILL.md\") 或 /mcp__%s__<name>：",
+				len(coreEntries), len(allEntries), serverName, uriHint, serverName, serverName,
 			),
 		}
-		for _, e := range coreEntries {
+		lines = append(lines, hierLines...)
+		for _, e := range flatCore {
 			label := formatSkillLabel(e)
 			desc := compactSkillText(e.Description, descBudget)
 			tpl := formatSkillTemplates(e)
@@ -1357,7 +1964,7 @@ func renderTieredInstructions(serverName string, coreEntries, allEntries []Skill
 
 	var rendered string
 	for _, tier := range instructionsTiers {
-		rendered = renderWithBudget(tier[0])
+		rendered = renderWithBudget(tier[0], tier[1])
 		if utf8.RuneCountInString(rendered) <= maxRunes {
 			return rendered
 		}
@@ -1368,7 +1975,7 @@ func renderTieredInstructions(serverName string, coreEntries, allEntries []Skill
 // Instructions builds the live, compact skill-directory server instructions
 // sent on initialize and server/discover handshakes.
 func (c *skillsCatalog) Instructions(serverName string) string {
-	entries, conflicts, settings := c.ListWithConflicts()
+	entries, categories, conflicts, settings := c.ListFull()
 	if len(entries) == 0 {
 		return ""
 	}
@@ -1382,9 +1989,9 @@ func (c *skillsCatalog) Instructions(serverName string) string {
 				coreEntries = append(coreEntries, e)
 			}
 		}
-		return renderTieredInstructions(serverName, coreEntries, entries, conflicts, instructionsMaxRunes)
+		return renderTieredInstructions(serverName, coreEntries, entries, categories, conflicts, instructionsMaxRunes)
 	}
-	base := formatCompactInstructions(serverName, entries, instructionsMaxRunes)
+	base := formatCompactInstructionsWithCategories(serverName, entries, categories, instructionsMaxRunes)
 	if conflictLine := formatInstructionsConflictLine(conflicts); conflictLine != "" {
 		combined := base + "\n" + conflictLine
 		if utf8.RuneCountInString(combined) <= instructionsMaxRunes {
@@ -1396,9 +2003,13 @@ func (c *skillsCatalog) Instructions(serverName string) string {
 }
 
 func formatCompactInstructions(serverName string, entries []SkillEntry, maxRunes int) string {
+	return formatCompactInstructionsWithCategories(serverName, entries, nil, maxRunes)
+}
+
+func formatCompactInstructionsWithCategories(serverName string, entries []SkillEntry, categories []SkillCategory, maxRunes int) string {
 	var rendered string
 	for _, tier := range instructionsTiers {
-		rendered = renderCompactInstructions(serverName, entries, tier[0], tier[1])
+		rendered = renderCompactInstructions(serverName, entries, categories, tier[0], tier[1])
 		if utf8.RuneCountInString(rendered) <= maxRunes {
 			return rendered
 		}
@@ -1409,24 +2020,33 @@ func formatCompactInstructions(serverName string, entries []SkillEntry, maxRunes
 const maxFindSkillsMatches = 5
 
 type findSkillsArgs struct {
-	Query  string `json:"query" jsonschema:"search keywords (English or Chinese) matched against skill name, description, domain, and metadata"`
-	Domain string `json:"domain,omitempty" jsonschema:"optional domain filter (e.g. dcu, perspective, pua, remote-mcp)"`
+	Query    string `json:"query,omitempty" jsonschema:"search keywords (English or Chinese) matched against skill name, description, category, layer, domain, and metadata; omit or leave empty to browse by category, layer, or domain"`
+	Domain   string `json:"domain,omitempty" jsonschema:"optional domain/repository filter (e.g. dcu, dcu_skill, perspective, pua, remote-mcp)"`
+	Category string `json:"category,omitempty" jsonschema:"optional category folder filter (e.g. deploy, inference, eval)"`
+	Layer    string `json:"layer,omitempty" jsonschema:"optional semantic responsibility layer filter (e.g. infra, methodology, benchmark)"`
 }
 
 type findSkillMatch struct {
-	Name     string `json:"name"`
-	Summary  string `json:"summary"`
-	Source   string `json:"source"`
-	Origin   string `json:"origin"`
-	Domain   string `json:"domain,omitempty"`
-	ReadOnly bool   `json:"readonly"`
-	Tier     string `json:"tier"`
-	URI      string `json:"uri"`
+	Name        string `json:"name"`
+	Summary     string `json:"summary"`
+	Source      string `json:"source"`
+	Origin      string `json:"origin"`
+	Domain      string `json:"domain,omitempty"`
+	Category    string `json:"category,omitempty"`
+	Layer       string `json:"layer,omitempty"`
+	Version     string `json:"version,omitempty"`
+	OverviewURI string `json:"overview_uri,omitempty"`
+	ReadOnly    bool   `json:"readonly"`
+	Tier        string `json:"tier"`
+	URI         string `json:"uri"`
 }
 
 type findSkillsResponse struct {
 	Query        string           `json:"query"`
 	Domain       string           `json:"domain,omitempty"`
+	Category     string           `json:"category,omitempty"`
+	Layer        string           `json:"layer,omitempty"`
+	Categories   []SkillCategory  `json:"categories,omitempty"`
 	Matches      []findSkillMatch `json:"matches"`
 	TotalMatches int              `json:"total_matches"`
 	TotalCatalog int              `json:"total_catalog"`
@@ -1498,6 +2118,15 @@ func skillTagsText(entry SkillEntry) string {
 	if entry.Domain != "" {
 		parts = append(parts, entry.Domain)
 	}
+	if entry.Category != "" {
+		parts = append(parts, entry.Category)
+	}
+	if entry.Layer != "" {
+		parts = append(parts, entry.Layer)
+	}
+	if entry.Repository != "" {
+		parts = append(parts, entry.Repository)
+	}
 	if entry.Frontmatter != nil {
 		collect := func(v any) {
 			switch val := v.(type) {
@@ -1516,21 +2145,42 @@ func skillTagsText(entry SkillEntry) string {
 		collect(entry.Frontmatter["tags"])
 		collect(entry.Frontmatter["keywords"])
 		collect(entry.Frontmatter["domain"])
+		collect(entry.Frontmatter["category"])
+		collect(entry.Frontmatter["layer"])
+		collect(entry.Frontmatter["tier"])
 		if meta, ok := entry.Frontmatter["metadata"].(map[string]any); ok {
 			collect(meta["tags"])
 			collect(meta["keywords"])
 			collect(meta["domain"])
+			collect(meta["category"])
+			collect(meta["layer"])
+			collect(meta["tier"])
 		}
 	}
 	return strings.ToLower(strings.Join(parts, " "))
 }
 
 func (c *skillsCatalog) FindSkills(query, domain string) findSkillsResponse {
-	entries, conflicts, _ := c.ListWithConflicts()
-	qTrim := strings.TrimSpace(query)
+	return c.FindSkillsFiltered(findSkillsArgs{Query: query, Domain: domain})
+}
+
+func (c *skillsCatalog) FindSkillsFiltered(args findSkillsArgs) findSkillsResponse {
+	entries, categories, conflicts, _ := c.ListFull()
+	catOverview := make(map[string]string, len(categories))
+	for _, cat := range categories {
+		if cat.OverviewURI != "" {
+			catOverview[cat.Category] = cat.OverviewURI
+		}
+	}
+
+	qTrim := strings.TrimSpace(args.Query)
 	qLower := strings.ToLower(qTrim)
-	dTrim := strings.TrimSpace(domain)
+	dTrim := strings.TrimSpace(args.Domain)
 	dLower := strings.ToLower(dTrim)
+	cTrim := strings.TrimSpace(args.Category)
+	cLower := strings.ToLower(cTrim)
+	lTrim := strings.TrimSpace(args.Layer)
+	lLower := strings.ToLower(lTrim)
 	tokens := tokenizeSkillSearch(qTrim)
 
 	type scored struct {
@@ -1540,10 +2190,22 @@ func (c *skillsCatalog) FindSkills(query, domain string) findSkillsResponse {
 	var hits []scored
 	for _, entry := range entries {
 		domainLower := strings.ToLower(entry.Domain)
+		catLower := strings.ToLower(entry.Category)
+		layerLower := strings.ToLower(entry.Layer)
 		tagsLower := skillTagsText(entry)
 		sourceLower := strings.ToLower(entry.Source)
 		if dLower != "" {
 			if domainLower != dLower && !strings.Contains(domainLower, dLower) && !strings.Contains(tagsLower, dLower) && !strings.Contains(sourceLower, dLower) {
+				continue
+			}
+		}
+		if cLower != "" {
+			if catLower != cLower && !strings.Contains(catLower, cLower) {
+				continue
+			}
+		}
+		if lLower != "" {
+			if layerLower != lLower {
 				continue
 			}
 		}
@@ -1570,6 +2232,12 @@ func (c *skillsCatalog) FindSkills(query, domain string) findSkillsResponse {
 		}
 		if strings.Contains(descLower, qLower) {
 			score += 35
+		}
+		if catLower != "" && catLower == qLower {
+			score += 30
+		}
+		if layerLower != "" && layerLower == qLower {
+			score += 30
 		}
 		if domainLower != "" && strings.Contains(domainLower, qLower) {
 			score += 25
@@ -1622,6 +2290,14 @@ func (c *skillsCatalog) FindSkills(query, domain string) findSkillsResponse {
 		if (hits[i].entry.Tier == "core") != (hits[j].entry.Tier == "core") {
 			return hits[i].entry.Tier == "core"
 		}
+		li, lj := canonicalRank(hits[i].entry.Layer, canonicalLayerOrder), canonicalRank(hits[j].entry.Layer, canonicalLayerOrder)
+		if li != lj {
+			return li < lj
+		}
+		ci, cj := canonicalRank(hits[i].entry.Category, canonicalCategoryOrder), canonicalRank(hits[j].entry.Category, canonicalCategoryOrder)
+		if ci != cj {
+			return ci < cj
+		}
 		if hits[i].entry.Name != hits[j].entry.Name {
 			return hits[i].entry.Name < hits[j].entry.Name
 		}
@@ -1633,23 +2309,55 @@ func (c *skillsCatalog) FindSkills(query, domain string) findSkillsResponse {
 	matches := make([]findSkillMatch, 0, limit)
 	for _, h := range hits[:limit] {
 		matches = append(matches, findSkillMatch{
-			Name:     h.entry.Name,
-			Summary:  compactSkillText(h.entry.Description, 160),
-			Source:   h.entry.Source,
-			Origin:   h.entry.Origin,
-			Domain:   h.entry.Domain,
-			ReadOnly: h.entry.ReadOnly,
-			Tier:     h.entry.Tier,
-			URI:      h.entry.URI,
+			Name:        h.entry.Name,
+			Summary:     compactSkillText(h.entry.Description, 160),
+			Source:      h.entry.Source,
+			Origin:      h.entry.Origin,
+			Domain:      h.entry.Domain,
+			Category:    h.entry.Category,
+			Layer:       h.entry.Layer,
+			Version:     h.entry.Version,
+			OverviewURI: catOverview[h.entry.Category],
+			ReadOnly:    h.entry.ReadOnly,
+			Tier:        h.entry.Tier,
+			URI:         h.entry.URI,
 		})
+	}
+
+	var respCategories []SkillCategory
+	for _, cat := range categories {
+		if cLower != "" && strings.ToLower(cat.Category) != cLower && !strings.Contains(strings.ToLower(cat.Category), cLower) {
+			continue
+		}
+		if lLower != "" {
+			hasLayer := false
+			for _, l := range cat.Layers {
+				if strings.ToLower(l) == lLower {
+					hasLayer = true
+					break
+				}
+			}
+			if !hasLayer {
+				continue
+			}
+		}
+		respCategories = append(respCategories, cat)
+	}
+
+	hint := "Call resources/read (ReadMcpResourceTool) with the returned uri to read the full SKILL.md body."
+	if len(respCategories) > 0 {
+		hint = "Call resources/read (ReadMcpResourceTool) with a skill's uri to read SKILL.md, or with a category's overview_uri (e.g. skill://inference/README.md) to read the category guide."
 	}
 	return findSkillsResponse{
 		Query:        qTrim,
 		Domain:       dTrim,
+		Category:     cTrim,
+		Layer:        lTrim,
+		Categories:   respCategories,
 		Matches:      matches,
 		TotalMatches: totalMatches,
 		TotalCatalog: len(entries),
 		Conflicts:    conflicts,
-		Hint:         "Call resources/read (ReadMcpResourceTool) with the returned uri to read the full SKILL.md body.",
+		Hint:         hint,
 	}
 }

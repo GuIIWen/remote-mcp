@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/pelletier/go-toml/v2"
 
 	"remote-mcp/go-mvp/desktop"
@@ -302,52 +300,15 @@ func formatGPUPollSummary(summary GPUPollSummary) string {
 	return strings.Join(parts, " · ")
 }
 
-func syncDesktopHostLeases(ctx context.Context, service *runningService, targetAlias string) {
-	if service == nil {
-		return
-	}
-	cfg := service.tools.pool.Snapshot()
-	mgr := service.tools.jobMgr()
-	var hosts []string
-	if strings.TrimSpace(targetAlias) != "" {
-		if g, ok := resolvePhysicalHostGroup(cfg, targetAlias); ok && g.HasHostAlias {
-			hosts = append(hosts, g.PhysicalHost)
-		}
-	} else {
-		for _, g := range normalizePhysicalHosts(cfg) {
-			if g.HasHostAlias {
-				hosts = append(hosts, g.PhysicalHost)
-			}
-		}
-	}
-	if len(hosts) == 0 {
-		return
-	}
-	sem := make(chan struct{}, fleetRefreshWorkers)
-	var wg sync.WaitGroup
-	for _, h := range hosts {
-		wg.Add(1)
-		go func(host string) {
-			defer wg.Done()
-			if err := take(ctx, sem); err != nil {
-				return
-			}
-			defer func() { <-sem }()
-			syncCtx, cancel := context.WithTimeout(withNoPrompt(ctx), fleetLeaseSyncTimeout)
-			defer cancel()
-			_ = mgr.syncHostLeases(syncCtx, host)
-		}(h)
-	}
-	wg.Wait()
-}
-
 func formatDesktopGPURefreshSummary(service *runningService, summary GPUPollSummary) string {
 	if service == nil {
 		return formatGPUPollSummary(summary)
 	}
 	snapCfg, gpuMap := service.tools.pool.gpuStatusSnapshot()
-	mgr := service.tools.jobMgr()
-	now := mgr.currentTime()
+	now := time.Now()
+	if service.tools.now != nil {
+		now = service.tools.now()
+	}
 	staleAfter := fleetStaleThreshold(snapCfg.Daemon.GPUPollInterval)
 
 	type vendorAgg struct {
@@ -359,11 +320,7 @@ func formatDesktopGPURefreshSummary(service *runningService, summary GPUPollSumm
 		if !st.Known || st.Total <= 0 {
 			continue
 		}
-		pk := g.Key.stringKey()
-		leaseMap := mgr.cardLeasesForHost(pk)
-		leaseSyncedAt, hasLeaseSync := mgr.leaseSyncedAt(pk)
-		_, leaseFailed := mgr.leaseSyncFailed(pk)
-		eval := evaluateHostGPU(st, now, staleAfter, leaseMap, leaseSyncedAt, hasLeaseSync, leaseFailed)
+		eval := evaluateHostGPU(st, now, staleAfter)
 
 		var dst *vendorAgg
 		switch st.Vendor {
@@ -433,7 +390,6 @@ func (b *desktopBackend) RefreshGPU(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	syncDesktopHostLeases(ctx, service, "")
 	return formatDesktopGPURefreshSummary(service, summary), nil
 }
 
@@ -450,7 +406,6 @@ func (b *desktopBackend) RefreshNodeGPU(ctx context.Context, alias string) (stri
 	if err != nil {
 		return "", err
 	}
-	syncDesktopHostLeases(ctx, service, target)
 	if st.Total == 0 {
 		return fmt.Sprintf("%s 无加速卡", target), nil
 	}
@@ -462,17 +417,11 @@ func (b *desktopBackend) RefreshNodeGPU(ctx context.Context, alias string) (stri
 		label = "NV"
 	}
 	cfg := service.tools.pool.Snapshot()
-	mgr := service.tools.jobMgr()
-	var leaseMap map[int]cardLeaseInfo
-	var leaseSyncedAt time.Time
-	var hasLeaseSync, leaseFailed bool
-	if g, ok := resolvePhysicalHostGroup(cfg, target); ok {
-		pk := g.Key.stringKey()
-		leaseMap = mgr.cardLeasesForHost(pk)
-		leaseSyncedAt, hasLeaseSync = mgr.leaseSyncedAt(pk)
-		_, leaseFailed = mgr.leaseSyncFailed(pk)
+	now := time.Now()
+	if service.tools.now != nil {
+		now = service.tools.now()
 	}
-	eval := evaluateHostGPU(st, mgr.currentTime(), fleetStaleThreshold(cfg.Daemon.GPUPollInterval), leaseMap, leaseSyncedAt, hasLeaseSync, leaseFailed)
+	eval := evaluateHostGPU(st, now, fleetStaleThreshold(cfg.Daemon.GPUPollInterval))
 	if len(eval.UnknownGPUIDs) > 0 {
 		return fmt.Sprintf("%s %s 共 %d 卡（可候选 %d / 占用 %d / 未知 %d）", target, label, st.Total, len(eval.CandidateGPUIDs), len(eval.BlockedGPUIDs), len(eval.UnknownGPUIDs)), nil
 	}
@@ -539,9 +488,6 @@ func (b *desktopBackend) Status() desktop.Status {
 	}
 	service := b.current()
 	if service == nil {
-		if cfg, err := loadConfig(cfgFile); err == nil {
-			status.Jobs = toDesktopJobs(loadSummaryJobsForDisplay(cfg))
-		}
 		return status
 	}
 	status.State = "running"
@@ -549,8 +495,10 @@ func (b *desktopBackend) Status() desktop.Status {
 	status.RemoteAuth = service.tools.pool.RemoteAuth()
 	status.GPUPollSeconds = int(service.tools.pool.GPUPollInterval() + 0.5)
 	snapCfg, gpuMap := service.tools.pool.gpuStatusSnapshot()
-	mgr := service.tools.jobMgr()
-	now := mgr.currentTime()
+	now := time.Now()
+	if service.tools.now != nil {
+		now = service.tools.now()
+	}
 	staleAfter := fleetStaleThreshold(snapCfg.Daemon.GPUPollInterval)
 	for _, row := range service.tools.pool.Status() {
 		if row.Kind == "bastion" {
@@ -559,14 +507,7 @@ func (b *desktopBackend) Status() desktop.Status {
 			})
 		} else {
 			gpuSt := row.GPU
-			var leaseMap map[int]cardLeaseInfo
-			var leaseSyncedAt time.Time
-			var hasLeaseSync, leaseFailed bool
 			if g, ok := resolvePhysicalHostGroup(snapCfg, row.Alias); ok {
-				pk := g.Key.stringKey()
-				leaseMap = mgr.cardLeasesForHost(pk)
-				leaseSyncedAt, hasLeaseSync = mgr.leaseSyncedAt(pk)
-				_, leaseFailed = mgr.leaseSyncFailed(pk)
 				groupSt := selectGroupGPUStatus(snapCfg, g, gpuMap)
 				if groupSt.Known || groupSt.Error != "" || !groupSt.UpdatedAt.IsZero() {
 					fromHost := row.GPU.FromHost
@@ -576,7 +517,7 @@ func (b *desktopBackend) Status() desktop.Status {
 					}
 				}
 			}
-			eval := evaluateHostGPU(gpuSt, now, staleAfter, leaseMap, leaseSyncedAt, hasLeaseSync, leaseFailed)
+			eval := evaluateHostGPU(gpuSt, now, staleAfter)
 			evalByIdx := make(map[int]evaluatedCard, len(eval.Cards))
 			for _, ec := range eval.Cards {
 				evalByIdx[ec.GPUIndex] = ec
@@ -588,9 +529,6 @@ func (b *desktopBackend) Status() desktop.Status {
 				}
 				if ec, ok := evalByIdx[c.Index]; ok {
 					dc.State = ec.State
-					dc.LeaseState = ec.LeaseState
-					dc.ManagedJobID = ec.ManagedJobID
-					dc.LeaseOwner = ec.LeaseOwner
 					dc.UnknownReason = ec.UnknownReason
 				}
 				cards[i] = dc
@@ -610,7 +548,6 @@ func (b *desktopBackend) Status() desktop.Status {
 				GPUUpdatedAt: gpuSt.UpdatedAt, GPUError: gpuSt.Error, GPUFromHost: gpuSt.FromHost,
 				GPUProcessIncomplete: gpuSt.ProcessProbeIncomplete,
 				GPUFreshness:         eval.FreshnessState,
-				GPULeaseState:        eval.LeaseStateSummary,
 				GPUCandidateCount:    len(eval.CandidateGPUIDs),
 				GPUBlockedCount:      len(eval.BlockedGPUIDs),
 				GPUUnknownCount:      len(eval.UnknownGPUIDs),
@@ -626,11 +563,6 @@ func (b *desktopBackend) Status() desktop.Status {
 			}
 		}
 	}
-	liveJobs := service.tools.jobMgr().snapshotJobs()
-	if len(liveJobs) == 0 {
-		liveJobs = loadSummaryJobsForDisplay(service.tools.pool.Snapshot())
-	}
-	status.Jobs = toDesktopJobs(liveJobs)
 	for _, row := range service.tools.recentActivity() {
 		detail := ""
 		if row.Status == "结果未知" {
@@ -641,95 +573,6 @@ func (b *desktopBackend) Status() desktop.Status {
 		})
 	}
 	return status
-}
-
-func toDesktopJobs(records []JobRecord) []desktop.ManagedJob {
-	if len(records) == 0 {
-		return nil
-	}
-	out := make([]desktop.ManagedJob, 0, len(records))
-	for _, r := range records {
-		out = append(out, desktop.ManagedJob{
-			JobID:                r.JobID,
-			PhysicalHost:         r.PhysicalHost,
-			GPUIDs:               slices.Clone(r.GPUIDs),
-			Owner:                r.Owner,
-			State:                r.State,
-			LeaseState:           r.LeaseState,
-			ExpiresAt:            r.ExpiresAt,
-			Question:             r.Question,
-			CleanupError:         r.CleanupError,
-			AutoReclaimSupported: r.AutoReclaimSupported,
-			OwnershipMismatch:    r.OwnershipMismatch,
-		})
-	}
-	return out
-}
-
-func (b *desktopBackend) RefreshJobs(ctx context.Context) (string, error) {
-	service := b.current()
-	if service == nil {
-		return "", errors.New("请先启动 MCP 服务")
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(service.ctx, cancel)
-	defer stop()
-	res, err := service.tools.jobList(ctx, jobListArgs{IncludeFinished: true})
-	if err != nil {
-		return "", err
-	}
-	var parsed jobListResponse
-	if res != nil && len(res.Content) > 0 {
-		if tc, ok := res.Content[0].(*mcp.TextContent); ok {
-			_ = json.Unmarshal([]byte(tc.Text), &parsed)
-		}
-	}
-	var active, pending int
-	for _, j := range parsed.Jobs {
-		if j.State == "cleanup_pending" || j.LeaseState == "cleanup_pending" || j.OwnershipMismatch {
-			pending++
-		} else if j.LeaseState != "released" {
-			active++
-		}
-	}
-	msg := fmt.Sprintf("运行中 %d · 待清理 %d · 共 %d 条记录", active, pending, len(parsed.Jobs))
-	if len(parsed.Warnings) > 0 {
-		msg += fmt.Sprintf("（%d 个节点跳过/告警）", len(parsed.Warnings))
-	}
-	if parsed.SummaryWritten != nil && !*parsed.SummaryWritten && parsed.SummaryError != "" {
-		msg += "（⚠ 本地摘要写入失败: " + parsed.SummaryError + "）"
-	}
-	return msg, nil
-}
-
-func (b *desktopBackend) StopJob(ctx context.Context, host, jobID string) (string, error) {
-	service := b.current()
-	if service == nil {
-		return "", errors.New("请先启动 MCP 服务")
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	stop := context.AfterFunc(service.ctx, cancel)
-	defer stop()
-	res, err := service.tools.jobStop(ctx, jobStopArgs{Host: host, JobID: jobID, Reason: "stopped_from_desktop"})
-	if err != nil {
-		return "", err
-	}
-	var parsed jobToolResponse
-	if res != nil && len(res.Content) > 0 {
-		if tc, ok := res.Content[0].(*mcp.TextContent); ok {
-			_ = json.Unmarshal([]byte(tc.Text), &parsed)
-		}
-	}
-	if res != nil && res.IsError {
-		return "", errors.New(nonEmptyString(parsed.Error, parsed.Job.CleanupError))
-	}
-	msg := fmt.Sprintf("任务 %s 已停服并确认释放（state=%s, lease=%s）", jobID, parsed.Job.State, parsed.Job.LeaseState)
-	if parsed.SummaryWritten != nil && !*parsed.SummaryWritten && parsed.SummaryError != "" {
-		msg += "（⚠ 本地摘要写入失败: " + parsed.SummaryError + "）"
-	}
-	return msg, nil
 }
 
 func (b *desktopBackend) TestNode(ctx context.Context, alias string) (string, error) {
@@ -942,7 +785,6 @@ func (b *desktopBackend) ReconnectBastion(ctx context.Context, name string) (str
 	if err == nil && service.tools.pool.GPUPollInterval() > 0 {
 		go func() {
 			_, _ = service.tools.pool.PollGPU(service.ctx)
-			syncDesktopHostLeases(service.ctx, service, "")
 		}()
 	}
 	return msg, err
@@ -1120,6 +962,12 @@ func (b *desktopBackend) ListSkills() ([]desktop.Skill, error) {
 			Name:            entry.Name,
 			Description:     entry.Description,
 			Origin:          string(entry.Origin),
+			Source:          entry.Source,
+			Domain:          entry.Domain,
+			Category:        entry.Category,
+			Layer:           entry.Layer,
+			Tier:            entry.Tier,
+			Version:         entry.Version,
 			Path:            entry.Dir,
 			ReadOnly:        entry.ReadOnly,
 			Editable:        string(entry.Origin) == "local" && !entry.ReadOnly,

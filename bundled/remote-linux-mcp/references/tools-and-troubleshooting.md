@@ -1,22 +1,17 @@
 # MCP 工具参数与分类排障参考
 
-相对路径均以目标节点 `default_cwd` 为基准，支持 `~` 与 `~/...`。命令与文件检索类输出按 30,000 字符截断；`fleet_status`、`job_*` 与 `find_skills` 返回结构化 JSON。
+相对路径均以目标节点 `default_cwd` 为基准，支持 `~` 与 `~/...`。命令与文件检索类输出按 30,000 字符截断；`fleet_status` 与 `find_skills` 返回结构化 JSON。
 
-## 1. 17 个 MCP 工具速查
+## 1. 12 个 MCP 工具速查
 
 | 分类 | 工具 | 权限要求 | 关键参数与行为 |
 | --- | --- | --- | --- |
 | 节点与认证 | `list_hosts` | 无 | 列出跳板机状态、白名单、所有节点路由、权限与连接状态 |
 | 节点与认证 | `authenticate_bastion` | 无（需开启远程认证） | `code, bastion=""`；用用户实时一次性动态码拨号认证指定跳板机 |
-| 节点与认证 | `reload_config` | 无 | 热更新 `[host.*]`、`[hosts]`、`[skills]`、`[jobs]` 与 `[daemon] remote_auth`/`gpu_poll_interval`，显式报告同名 Skill 冲突 |
+| 节点与认证 | `reload_config` | 无 | 热更新 `[host.*]`、`[hosts]`、`[skills]` 与 `[daemon] remote_auth`/`gpu_poll_interval`，显式报告同名 Skill 冲突 |
 | 节点与认证 | `reset_connections` | 无 | 关闭全部缓存 SSH 连接并清除拒绝/冷却状态 |
-| 资源查卡 | `fleet_status` | 无（只读） | `hosts?, refresh=false, include_processes=false`；按物理宿主机归一化输出 `state`（`known`/`stale`/`error`/`never_polled`）、`candidate_gpu_ids`/`blocked_gpu_ids`/`unknown_gpu_ids`、`process_probe_complete`、`lease_state`（`none`/`unchecked`/`stale`/`active`/`cleanup_pending`/`unknown`）与 `auth_required`/`next_action` |
-| 受管任务 | `job_start` | `full`（物理机） | `host, image, command, gpu_ids, ttl_seconds=3600, name?, owner?, workdir?, docker_args?, ports?, gpu_mode="auto", auto_cleanup_on_exit=true, allow_shared_gpu=false, require_auto_reclaim=true, question?, baseline?, stop_condition?, result_path?`；先占租约、复核实时卡占用、挂远端 TTL 兜底再启容器与独立 exit watcher，返回 `summary_written` 反映交接摘要落盘结果 |
-| 受管任务 | `job_status` | 物理机（清理需 `full`） | `host, job_id, inspect_only=false`；默认在退出或 TTL 超时时自动执行定向释卡验收，设 `inspect_only=true` 为严格只读查看；不会覆盖 `cleanup_pending` |
-| 受管任务 | `job_tail` | 物理机（只读/读写） | `host, job_id, lines=100`（1–1000）；查看任务容器或落盘日志尾部 |
-| 受管任务 | `job_stop` | `full`（物理机） | `host, job_id, reason?`；核验非空 `container_id + StartedAt` 后停服，执行定向释卡三重断言，验毕落盘 `released` 后再取消远端兜底 |
-| 受管任务 | `job_list` | 物理机（只读/读写） | `host?, include_finished=false`；列出单机或全部允许物理机上的在跑/待清理或全部历史任务 |
-| Skills 检索 | `find_skills` | 无（只读） | `query, domain?`；中英文关键词与领域检索（最多返回 5 条摘要与 URI，正文走 `read_resource`），附同名冲突告警 |
+| 资源查卡 | `fleet_status` | 无（只读） | `hosts?, refresh=false, include_processes=false`；按物理宿主机归一化输出 `state`（`known`/`stale`/`error`/`never_polled`）、`candidate_gpu_ids`/`blocked_gpu_ids`/`unknown_gpu_ids`、`process_probe_complete`、每卡显存/进程与容器归属以及 `auth_required`/`next_action` |
+| Skills 检索 | `find_skills` | 无（只读） | `query?, domain?, category?, layer?`；中英文关键词与领域/类目/职责层多维检索（最多返回 5 条摘要、层级元信息与 URI，并附类目 `README.md` 的 `overview_uri`，正文走 `read_resource`），附同名冲突告警 |
 | 文件与命令 | `read_file` | `read_only` / `full` | `host, path, offset=1, limit=2000`；带行号读取，超过 1 MiB 自动远端 `awk` 读取 |
 | 文件与命令 | `grep` | `read_only` / `full` | `host, pattern, path=".", glob="", context=0`；优先 `rg`，无则回退 `grep -rnE` |
 | 文件与命令 | `glob_files` | `read_only` / `full` | `host, pattern, base="."`；支持 `**`，最多返回 200 条 |
@@ -38,11 +33,8 @@
 - **`host is read-only`**：节点 `access = "read_only"` 仅开放只读工具，需改为 `full` 并调用 `reload_config`。
 - **`not in the allowed list`**：将节点别名或匹配模式加入 `[hosts] allowed` 后调用 `reload_config`（注意留空 `[]` 表示全部拒绝）。
 
-### 任务、查卡与释卡
-- **`fleet_status` 出现 `never_polled`、`unchecked`、`stale`、`unknown` 或 `unknown_gpu_ids`**：`-lazy` 首次查询为 `never_polled`，未刷新或同步已过期时租约为 `unchecked`/`stale`，传 `refresh=true` 即可重新同步；`unknown` 或 `process_probe_complete=false` 说明远端目录不可读、JSON 损坏、输出截断或 SMI 进程查询失败，必须先按 `warnings` 排查后再占卡。
-- **`job_start` 拒绝启动**：常见原因包括 (1) 指向了容器别名而非物理机别名；(2) 同物理机重叠卡已被其他任务租用；(3) 启动前实时占用复核发现目标卡已有在跑进程或高显存（除非明确传 `allow_shared_gpu=true`）；(4) 远端无法建立自动回收兜底（默认 `require_auto_reclaim=true`，仅人工接管时传 `false`）。
-- **`cleanup_pending` 或 `ownership_mismatch`**：`ownership_mismatch` 表示同名容器已被替换或 `StartedAt` 不一致，系统已拒绝误杀；`cleanup_pending` 表示停服、自有 PID/端口、SMI 进程或显存回落断言未通过，请按 `cleanup_error` 核查远端后再调用 `job_stop` 复验。
-- **`summary_written=false`**：远端任务状态不受影响，但本地 `run-summary` 写入失败，按 `summary_error` 检查本地目录权限或路径配置。
+### 查卡与 GPU 占用监控
+- **`fleet_status` 出现 `never_polled`、`stale` 或 `unknown_gpu_ids`**：`-lazy` 首次查询为 `never_polled`，轮询间隔超过阈值则为 `stale`，传 `refresh=true` 即可重新探测；`process_probe_complete=false` 或存在未归属卡号的 GPU 进程时，相应卡会 fail-closed 归入 `unknown_gpu_ids`，请先按 `warnings` 排查后再决定是否用卡。
 
 ### Skills 分层与只读保护
 - **同名 Skill 冲突**：按 `reload_config` / `find_skills` 中的冲突告警调整 `[[skills.sources]]` 的 `include` 白名单或移除重复本地目录。

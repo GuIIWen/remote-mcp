@@ -413,7 +413,7 @@ func TestDesktopBackendStatusUsesUnifiedCardTruth(t *testing.T) {
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.toml")
-	raw := "[daemon]\nport = 8765\ngpu_poll_interval = 300\n\n[hosts]\nallowed = [\"*\"]\n\n[host.n-inc]\nvia = \"direct\"\naddress = \"10.0.2.1\"\nuser = \"u\"\n\n[host.n-lease]\nvia = \"direct\"\naddress = \"10.0.2.2\"\nuser = \"u\"\n\n[host.n-lease-alt]\nvia = \"direct\"\naddress = \"10.0.2.2\"\nuser = \"u\"\n"
+	raw := "[daemon]\nport = 8765\ngpu_poll_interval = 300\n\n[hosts]\nallowed = [\"*\"]\n\n[host.n-inc]\nvia = \"direct\"\naddress = \"10.0.2.1\"\nuser = \"u\"\n\n[host.n-busy]\nvia = \"direct\"\naddress = \"10.0.2.2\"\nuser = \"u\"\n\n[host.n-busy-alt]\nvia = \"direct\"\naddress = \"10.0.2.2\"\nuser = \"u\"\n"
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -432,27 +432,19 @@ func TestDesktopBackendStatusUsesUnifiedCardTruth(t *testing.T) {
 			{Index: 1, UsedMiB: 4, TotalMiB: 65520, UsedPct: -1, Free: true},
 		},
 	}
-	pool.gpuStatus["n-lease"] = GPUStatus{
+	pool.gpuStatus["n-busy"] = GPUStatus{
 		Known: true, Vendor: gpuVendorHygon, Available: 2, Total: 2, UpdatedAt: now.Add(-10 * time.Second),
 		Cards: []GPUCard{
-			{Index: 0, UsedMiB: 4, TotalMiB: 65520, UsedPct: -1, Free: true},
+			{Index: 0, UsedMiB: 16, TotalMiB: 65520, UsedPct: -1, Free: true},
 			{Index: 1, UsedMiB: 4, TotalMiB: 65520, UsedPct: -1, Free: true},
+		},
+		Processes: []GPUProcess{
+			{PID: 54321, Cards: []int{0}, UsedMiB: 16}, // low-VRAM process still blocks card 0
 		},
 	}
 	pool.mu.Unlock()
 
 	svc := &toolService{pool: pool, configFile: cfgPath, now: func() time.Time { return now }, timeout: 5 * time.Second}
-	mgr := svc.jobMgr()
-	grpInc, _ := resolvePhysicalHostGroup(cfg, "n-inc")
-	grpLease, _ := resolvePhysicalHostGroup(cfg, "n-lease")
-	mgr.markLeaseSynced(grpInc.Key.stringKey(), now)
-	mgr.markLeaseSynced(grpLease.Key.stringKey(), now)
-	mgr.recordJob(JobRecord{
-		JobID: "job-desktop-1", PhysicalHost: "n-lease", PhysicalKey: grpLease.Key.stringKey(),
-		GPUIDs: []int{0}, Owner: "alice", State: "running", LeaseState: "active",
-		ExpiresAt: now.Add(time.Hour).UTC().Format(time.RFC3339),
-	})
-
 	backend := newDesktopBackend(context.Background(), cfgPath, "", 5*time.Second, true, false)
 	backend.service = &runningService{tools: svc, done: make(chan struct{})}
 	st := backend.Status()
@@ -469,41 +461,46 @@ func TestDesktopBackendStatusUsesUnifiedCardTruth(t *testing.T) {
 		t.Fatalf("unexpected process-incomplete desktop card state: %+v", inc.GPUCards)
 	}
 
-	leased := byAlias["n-lease"]
-	if !leased.GPUTruthEvaluated || leased.GPUCandidateCount != 1 || leased.GPUBlockedCount != 1 || leased.GPUUnknownCount != 0 {
-		t.Fatalf("desktop Status() on leased node must report 1 candidate / 1 blocked, got %+v", leased)
+	busy := byAlias["n-busy"]
+	if !busy.GPUTruthEvaluated || busy.GPUCandidateCount != 1 || busy.GPUBlockedCount != 1 || busy.GPUUnknownCount != 0 {
+		t.Fatalf("desktop Status() on busy node must report 1 candidate / 1 blocked, got %+v", busy)
 	}
-	if leased.GPUCards[0].State != "blocked" || leased.GPUCards[0].LeaseState != "active" || leased.GPUCards[0].ManagedJobID != "job-desktop-1" || leased.GPUCards[0].LeaseOwner != "alice" {
-		t.Fatalf("desktop card 0 missing managed lease truth: %+v", leased.GPUCards[0])
+	if busy.GPUCards[0].State != "blocked" {
+		t.Fatalf("desktop card 0 with active low-VRAM PID must be blocked: %+v", busy.GPUCards[0])
 	}
-	if leased.GPUCards[1].State != "candidate" || leased.GPUCards[1].LeaseState != "none" {
-		t.Fatalf("desktop card 1 should be candidate with lease_state=none: %+v", leased.GPUCards[1])
+	if busy.GPUCards[1].State != "candidate" {
+		t.Fatalf("desktop card 1 should be candidate: %+v", busy.GPUCards[1])
 	}
 
 	// Second alias on the same physical host must receive the EXACT same physical-host GPU snapshot & truth!
-	leasedAlt := byAlias["n-lease-alt"]
-	if !leasedAlt.GPUKnown || leasedAlt.GPUCandidateCount != 1 || leasedAlt.GPUBlockedCount != 1 || leasedAlt.GPUUnknownCount != 0 {
-		t.Fatalf("same-physical-host alias n-lease-alt must mirror n-lease truth, got %+v", leasedAlt)
+	busyAlt := byAlias["n-busy-alt"]
+	if !busyAlt.GPUKnown || busyAlt.GPUCandidateCount != 1 || busyAlt.GPUBlockedCount != 1 || busyAlt.GPUUnknownCount != 0 {
+		t.Fatalf("same-physical-host alias n-busy-alt must mirror n-busy truth, got %+v", busyAlt)
 	}
 
-	// Unified full refresh receipt must NEVER claim raw low-VRAM 4/4 when 2 cards are process-incomplete and 1 is leased!
+	// Unified full refresh receipt must NEVER claim raw low-VRAM 4/4 when 2 cards are process-incomplete and 1 has an active process!
 	receipt := formatDesktopGPURefreshSummary(backend.service, GPUPollSummary{WithCards: 2, HygonNodes: 2, HygonAvail: 4, HygonTotal: 4})
 	if !strings.Contains(receipt, "可候选 1/4") || !strings.Contains(receipt, "未知 2") || strings.Contains(receipt, "4/4") {
 		t.Fatalf("full refresh receipt must reflect unified candidate/unknown counts, got %q", receipt)
 	}
 
-	// Simulate subsequent failed lease sync -> card 1 MUST flip to unknown immediately!
-	mgr.markLeaseSyncFailed(grpLease.Key.stringKey(), "corrupt bad.json")
+	// Simulate an unmapped GPU process -> card 1 MUST flip to unknown while card 0 stays blocked!
+	pool.mu.Lock()
+	cur := pool.gpuStatus["n-busy"]
+	cur.Processes = append(cur.Processes, GPUProcess{PID: 77777, Cards: nil, UsedMiB: -1})
+	pool.gpuStatus["n-busy"] = cur
+	pool.mu.Unlock()
+
 	st2 := backend.Status()
 	for _, n := range st2.Nodes {
-		if n.Alias == "n-lease" {
-			if n.GPUCandidateCount != 0 || n.GPUBlockedCount != 1 || n.GPUUnknownCount != 1 || n.GPUCards[1].LeaseState != "unknown" || n.GPUCards[1].State != "unknown" {
-				t.Fatalf("after failed lease sync, unleased card must flip to unknown while active lease stays blocked: %+v", n)
+		if n.Alias == "n-busy" {
+			if n.GPUCandidateCount != 0 || n.GPUBlockedCount != 1 || n.GPUUnknownCount != 1 || n.GPUCards[1].State != "unknown" || n.GPUCards[1].UnknownReason != "unmapped_process" {
+				t.Fatalf("with unmapped GPU PID, idle-looking card must flip to unknown while occupied card stays blocked: %+v", n)
 			}
 		}
 	}
 	receipt2 := formatDesktopGPURefreshSummary(backend.service, GPUPollSummary{WithCards: 2, HygonNodes: 2, HygonAvail: 4, HygonTotal: 4})
 	if !strings.Contains(receipt2, "可候选 0/4") || !strings.Contains(receipt2, "未知 3") {
-		t.Fatalf("full refresh receipt after lease failure must report 0/4 candidate and 3 unknown, got %q", receipt2)
+		t.Fatalf("full refresh receipt with unmapped PID must report 0/4 candidate and 3 unknown, got %q", receipt2)
 	}
 }

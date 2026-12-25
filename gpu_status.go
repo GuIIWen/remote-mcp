@@ -1667,17 +1667,9 @@ func (p *Pool) PollNodeGPU(ctx context.Context, alias string) (GPUStatus, string
 
 // MaintainGPU runs periodic background GPU status polling. Interval updates
 // via SetGPUPollInterval or config reload take effect immediately.
-// Optional afterPoll callbacks run after each completed poll (e.g., to keep remote
-// job lease state fresh alongside periodic GPU snapshots).
-func (p *Pool) MaintainGPU(ctx context.Context, afterWarmUp <-chan struct{}, afterPoll ...func(context.Context)) {
+func (p *Pool) MaintainGPU(ctx context.Context, afterWarmUp <-chan struct{}) {
 	runPoll := func() {
-		if _, err := p.PollGPU(ctx); err == nil {
-			for _, fn := range afterPoll {
-				if fn != nil {
-					fn(ctx)
-				}
-			}
-		}
+		_, _ = p.PollGPU(ctx)
 	}
 	if afterWarmUp != nil {
 		select {

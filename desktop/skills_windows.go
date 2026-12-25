@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unsafe"
 
@@ -36,6 +37,7 @@ const defaultSkillBody = `# 使用场景
 type skillEditor struct {
 	app            *application
 	dialog         *walk.Dialog
+	filterBox      *walk.ComboBox
 	table          *walk.TableView
 	titleLbl       *walk.Label
 	metaLbl        *walk.Label
@@ -48,9 +50,198 @@ type skillEditor struct {
 	open           *walk.PushButton
 	copyURI        *walk.PushButton
 	model          rows
+	allEntries     []Skill
 	entries        []Skill
+	filterOptions  []skillFilterOption
+	activeFilter   string
 	current        Skill
 	loading, dirty bool
+}
+
+type skillFilterOption struct {
+	key   string
+	label string
+}
+
+func skillHierarchyBadge(layer, category string) string {
+	l := strings.TrimSpace(layer)
+	c := strings.TrimSpace(category)
+	switch {
+	case l != "" && c != "":
+		return l + "/" + c
+	case l != "":
+		return l
+	case c != "":
+		return c
+	default:
+		return "—"
+	}
+}
+
+func skillLayerRank(layer string) int {
+	switch strings.ToLower(strings.TrimSpace(layer)) {
+	case "infra":
+		return 0
+	case "methodology":
+		return 1
+	case "benchmark":
+		return 2
+	case "":
+		return 4
+	default:
+		return 3
+	}
+}
+
+func skillCategoryRank(category string) int {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "deploy":
+		return 0
+	case "inference":
+		return 1
+	case "eval":
+		return 2
+	case "":
+		return 4
+	default:
+		return 3
+	}
+}
+
+func sortDesktopSkills(items []Skill) []Skill {
+	out := append([]Skill(nil), items...)
+	sort.Slice(out, func(i, j int) bool {
+		li, lj := skillLayerRank(out[i].Layer), skillLayerRank(out[j].Layer)
+		if li != lj {
+			return li < lj
+		}
+		if out[i].Layer != out[j].Layer {
+			return out[i].Layer < out[j].Layer
+		}
+		ci, cj := skillCategoryRank(out[i].Category), skillCategoryRank(out[j].Category)
+		if ci != cj {
+			return ci < cj
+		}
+		if out[i].Category != out[j].Category {
+			return out[i].Category < out[j].Category
+		}
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func buildSkillFilterOptions(items []Skill) []skillFilterOption {
+	opts := []skillFilterOption{{key: "all", label: fmt.Sprintf("全部 (%d)", len(items))}}
+	layerCounts := map[string]int{}
+	catCounts := map[string]int{}
+	unclassified := 0
+	for _, item := range items {
+		l := strings.ToLower(strings.TrimSpace(item.Layer))
+		c := strings.ToLower(strings.TrimSpace(item.Category))
+		if l != "" {
+			layerCounts[l]++
+		}
+		if c != "" {
+			catCounts[c]++
+		}
+		if l == "" && c == "" {
+			unclassified++
+		}
+	}
+	layers := make([]string, 0, len(layerCounts))
+	for l := range layerCounts {
+		layers = append(layers, l)
+	}
+	sort.Slice(layers, func(i, j int) bool {
+		ri, rj := skillLayerRank(layers[i]), skillLayerRank(layers[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return layers[i] < layers[j]
+	})
+	for _, l := range layers {
+		opts = append(opts, skillFilterOption{
+			key:   "layer:" + l,
+			label: fmt.Sprintf("职责层: %s (%d)", l, layerCounts[l]),
+		})
+	}
+	cats := make([]string, 0, len(catCounts))
+	for c := range catCounts {
+		cats = append(cats, c)
+	}
+	sort.Slice(cats, func(i, j int) bool {
+		ri, rj := skillCategoryRank(cats[i]), skillCategoryRank(cats[j])
+		if ri != rj {
+			return ri < rj
+		}
+		return cats[i] < cats[j]
+	})
+	for _, c := range cats {
+		opts = append(opts, skillFilterOption{
+			key:   "category:" + c,
+			label: fmt.Sprintf("类目: %s (%d)", c, catCounts[c]),
+		})
+	}
+	if unclassified > 0 && (len(layers) > 0 || len(cats) > 0) {
+		opts = append(opts, skillFilterOption{
+			key:   "unclassified",
+			label: fmt.Sprintf("未分层/通用 (%d)", unclassified),
+		})
+	}
+	return opts
+}
+
+func filterDesktopSkills(items []Skill, filterKey string) []Skill {
+	if filterKey == "" || filterKey == "all" {
+		return items
+	}
+	out := make([]Skill, 0, len(items))
+	switch {
+	case strings.HasPrefix(filterKey, "layer:"):
+		want := strings.TrimPrefix(filterKey, "layer:")
+		for _, item := range items {
+			if strings.EqualFold(strings.TrimSpace(item.Layer), want) {
+				out = append(out, item)
+			}
+		}
+	case strings.HasPrefix(filterKey, "category:"):
+		want := strings.TrimPrefix(filterKey, "category:")
+		for _, item := range items {
+			if strings.EqualFold(strings.TrimSpace(item.Category), want) {
+				out = append(out, item)
+			}
+		}
+	case filterKey == "unclassified":
+		for _, item := range items {
+			if strings.TrimSpace(item.Layer) == "" && strings.TrimSpace(item.Category) == "" {
+				out = append(out, item)
+			}
+		}
+	default:
+		return items
+	}
+	return out
+}
+
+func formatSkillMetaLine(item Skill) string {
+	totalFiles := 1 + len(item.SupportingFiles)
+	parts := []string{
+		"来源：" + skillOriginLabel(item.Origin, item.ReadOnly),
+	}
+	if item.Layer != "" || item.Category != "" {
+		parts = append(parts, "层级："+skillHierarchyBadge(item.Layer, item.Category))
+	}
+	if item.Version != "" {
+		parts = append(parts, "版本："+item.Version)
+	}
+	if item.Domain != "" {
+		parts = append(parts, "领域："+item.Domain)
+	}
+	parts = append(parts, "URI："+item.ID, fmt.Sprintf("共 %d 个文件", totalFiles))
+	return strings.Join(parts, "   |   ")
 }
 
 func skillOriginLabel(origin string, readOnly bool) string {
@@ -103,13 +294,14 @@ func formatSupportingFiles(files []string) string {
 const (
 	skillDialogDefaultWidth  = 960
 	skillDialogDefaultHeight = 640
-	skillNameMinColWidth     = 150
-	skillOriginColWidth      = 56
+	skillNameMinColWidth     = 130
+	skillHierarchyColWidth   = 112
+	skillOriginColWidth      = 54
 	skillTableColPadding     = 24
 )
 
 func skillNameColumnWidth(tableWidth96DPI int) int {
-	w := tableWidth96DPI - skillOriginColWidth - skillTableColPadding
+	w := tableWidth96DPI - skillHierarchyColWidth - skillOriginColWidth - skillTableColPadding
 	if w < skillNameMinColWidth {
 		return skillNameMinColWidth
 	}
@@ -159,7 +351,7 @@ func (e *skillEditor) positionInitialBounds() {
 }
 
 func (e *skillEditor) resizeColumns() {
-	if e.table == nil || e.table.IsDisposed() || e.table.Columns().Len() < 2 {
+	if e.table == nil || e.table.IsDisposed() || e.table.Columns().Len() < 3 {
 		return
 	}
 	width96 := e.table.IntTo96DPI(e.table.ClientBoundsPixels().Width)
@@ -201,11 +393,17 @@ func (e *skillEditor) build() error {
 		MinSize: Size{Width: 760, Height: 480}, Layout: VBox{},
 		Children: []Widget{
 			HSplitter{Children: []Widget{
-				Composite{Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 235}, StretchFactor: 2, Children: []Widget{
+				Composite{Layout: VBox{MarginsZero: true}, MinSize: Size{Width: 300}, StretchFactor: 2, Children: []Widget{
 					Label{Text: "已发布的 Skills", Font: Font{PointSize: 9, Bold: true}, EllipsisMode: EllipsisEnd},
+					ComboBox{
+						AssignTo:              &e.filterBox,
+						Model:                 []string{"全部"},
+						CurrentIndex:          0,
+						OnCurrentIndexChanged: e.onFilterChanged,
+					},
 					TableView{
 						AssignTo: &e.table, Model: &e.model,
-						Columns:               []TableViewColumn{{Title: "名称", Width: 170}, {Title: "来源", Width: skillOriginColWidth}},
+						Columns:               []TableViewColumn{{Title: "名称", Width: 136}, {Title: "层/类目", Width: skillHierarchyColWidth}, {Title: "来源", Width: skillOriginColWidth}},
 						OnSizeChanged:         e.resizeColumns,
 						OnCurrentIndexChanged: e.selectRow,
 					},
@@ -284,17 +482,73 @@ func (e *skillEditor) reload(want string) {
 	}
 	e.loading = true
 	defer func() { e.loading = false }()
-	e.entries = entries
-	list := make([][]string, 0, len(entries))
+	e.allEntries = sortDesktopSkills(entries)
+	e.filterOptions = buildSkillFilterOptions(e.allEntries)
+	if e.activeFilter == "" {
+		e.activeFilter = "all"
+	}
+	filterIdx := 0
+	labels := make([]string, len(e.filterOptions))
+	for i, opt := range e.filterOptions {
+		labels[i] = opt.label
+		if opt.key == e.activeFilter {
+			filterIdx = i
+		}
+	}
+	e.activeFilter = e.filterOptions[filterIdx].key
+	if e.filterBox != nil {
+		_ = e.filterBox.SetModel(labels)
+		_ = e.filterBox.SetCurrentIndex(filterIdx)
+	}
+	e.applyFilterLocked(want)
+}
+
+func (e *skillEditor) onFilterChanged() {
+	if e.loading || e.filterBox == nil {
+		return
+	}
+	idx := e.filterBox.CurrentIndex()
+	if idx < 0 || idx >= len(e.filterOptions) {
+		return
+	}
+	nextKey := e.filterOptions[idx].key
+	if nextKey == e.activeFilter {
+		return
+	}
+	if !e.discard() {
+		e.loading = true
+		for i, opt := range e.filterOptions {
+			if opt.key == e.activeFilter {
+				_ = e.filterBox.SetCurrentIndex(i)
+				break
+			}
+		}
+		e.loading = false
+		return
+	}
+	want := e.current.ID
+	if want == "" {
+		want = e.current.Name
+	}
+	e.loading = true
+	defer func() { e.loading = false }()
+	e.activeFilter = nextKey
+	e.applyFilterLocked(want)
+}
+
+func (e *skillEditor) applyFilterLocked(want string) {
+	filtered := filterDesktopSkills(e.allEntries, e.activeFilter)
+	e.entries = filtered
+	list := make([][]string, 0, len(filtered))
 	pick := -1
-	for i, item := range entries {
-		list = append(list, []string{item.Name, skillOriginBadge(item.Origin, item.ReadOnly)})
+	for i, item := range filtered {
+		list = append(list, []string{item.Name, skillHierarchyBadge(item.Layer, item.Category), skillOriginBadge(item.Origin, item.ReadOnly)})
 		if want != "" && (item.ID == want || item.Name == want) {
 			pick = i
 		}
 	}
 	e.model.set(list)
-	if pick < 0 && len(entries) > 0 {
+	if pick < 0 && len(filtered) > 0 {
 		pick = 0
 	}
 	_ = e.table.SetCurrentIndex(pick)
@@ -344,10 +598,8 @@ func (e *skillEditor) showRow(index int) {
 		return
 	}
 	e.current = e.entries[index]
-	totalFiles := 1 + len(e.current.SupportingFiles)
 	_ = e.titleLbl.SetText("Skill：" + e.current.Name)
-	_ = e.metaLbl.SetText(fmt.Sprintf("来源：%s   |   URI：%s   |   共 %d 个文件",
-		skillOriginLabel(e.current.Origin, e.current.ReadOnly), e.current.ID, totalFiles))
+	_ = e.metaLbl.SetText(formatSkillMetaLine(e.current))
 	_ = e.name.SetText(e.current.Name)
 	_ = e.filesLbl.SetText(formatSupportingFiles(e.current.SupportingFiles))
 	e.open.SetEnabled(e.current.Path != "")

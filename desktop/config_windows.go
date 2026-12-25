@@ -41,15 +41,17 @@ type configurationEditor struct {
 	hostsAllowedText *walk.TextEdit
 
 	// Skills controls
-	skillsEnabled       *walk.CheckBox
-	skillsBundled       *walk.CheckBox
-	skillsCoreText      *walk.TextEdit
-	skillsListMode      *walk.ComboBox
-	skillsSourcesHint   *walk.Label
-	skillsDirsText      *walk.TextEdit
-	skillsTTL           *walk.LineEdit
-	skillsCacheScope    *walk.ComboBox
-	skillsPageSize      *walk.LineEdit
+	skillsEnabled        *walk.CheckBox
+	skillsBundled        *walk.CheckBox
+	skillsCoreText       *walk.TextEdit
+	skillsCoreLayers     *walk.LineEdit
+	skillsCoreCategories *walk.LineEdit
+	skillsListMode       *walk.ComboBox
+	skillsSourcesHint    *walk.Label
+	skillsDirsText       *walk.TextEdit
+	skillsTTL            *walk.LineEdit
+	skillsCacheScope     *walk.ComboBox
+	skillsPageSize       *walk.LineEdit
 
 	// Bastion controls
 	bastionHost           *walk.LineEdit
@@ -321,7 +323,9 @@ func (e *configurationEditor) build() error {
 									MaxSize:       Size{Height: 110},
 									OnTextChanged: e.markDirty,
 								},
-								e.comboRow("列表展示模式", "auto=配了 core 时首屏仅列核心技能；core=仅核心；all=全量列出", listModeChoices, &e.skillsListMode, nil),
+								e.textRow("核心职责层", "逗号分隔，如 infra, methodology（命中即展开首屏）", &e.skillsCoreLayers),
+								e.textRow("核心类目", "逗号分隔，如 deploy, inference（命中即展开首屏）", &e.skillsCoreCategories),
+								e.comboRow("列表展示模式", "auto=配了核心规则时首屏仅列核心；core=仅核心；all=全量列出", listModeChoices, &e.skillsListMode, nil),
 								Label{AssignTo: &e.skillsSourcesHint, Text: " ", TextColor: hintGray, EllipsisMode: EllipsisEnd},
 								Label{Text: "兼容外部目录 dirs（每行一个目录路径；精选只读源请在「原始 TOML」配 [[skills.sources]]）"},
 								TextEdit{
@@ -504,6 +508,8 @@ func (e *configurationEditor) showEntry(entry configEntry) {
 		e.skillsEnabled.SetChecked(e.draft.boolField(entry, "enabled", true))
 		e.skillsBundled.SetChecked(e.draft.boolField(entry, "include_bundled", true))
 		_ = e.skillsCoreText.SetText(toCRLF(linesFromStringSlice(data["core"])))
+		_ = e.skillsCoreLayers.SetText(strings.Join(parseLinesList(linesFromStringSlice(data["core_layers"])), ", "))
+		_ = e.skillsCoreCategories.SetText(strings.Join(parseLinesList(linesFromStringSlice(data["core_categories"])), ", "))
 		listMode := configFieldValue(data["list_mode"])
 		if listMode == "" {
 			listMode = "auto"
@@ -514,7 +520,9 @@ func (e *configurationEditor) showEntry(entry configEntry) {
 			srcCount = len(rawSources)
 		}
 		coreCount := len(parseLinesList(linesFromStringSlice(data["core"])))
-		_ = e.skillsSourcesHint.SetText(fmt.Sprintf("当前分层预览：核心技能 %d 个 · [[skills.sources]] 精选来源 %d 个（保存时自动保留全部 sources 配置）", coreCount, srcCount))
+		coreLayersCount := len(parseLinesList(linesFromStringSlice(data["core_layers"])))
+		coreCatsCount := len(parseLinesList(linesFromStringSlice(data["core_categories"])))
+		_ = e.skillsSourcesHint.SetText(fmt.Sprintf("当前分层预览：核心技能 %d 个 · 核心层 %d 个 · 核心类目 %d 个 · [[skills.sources]] 来源 %d 个（保存时保留全部 sources）", coreCount, coreLayersCount, coreCatsCount, srcCount))
 		_ = e.skillsDirsText.SetText(toCRLF(linesFromStringSlice(data["dirs"])))
 		_ = e.skillsTTL.SetText(configFieldValue(data["ttl_ms"]))
 		scope := configFieldValue(data["cache_scope"])
@@ -905,6 +913,8 @@ func (e *configurationEditor) commitActive() bool {
 		data["enabled"] = e.skillsEnabled.Checked()
 		data["include_bundled"] = e.skillsBundled.Checked()
 		e.draft.setStringListField(entry, "core", e.skillsCoreText.Text())
+		e.draft.setStringListField(entry, "core_layers", strings.NewReplacer(",", "\n", "，", "\n", ";", "\n").Replace(e.skillsCoreLayers.Text()))
+		e.draft.setStringListField(entry, "core_categories", strings.NewReplacer(",", "\n", "，", "\n", ";", "\n").Replace(e.skillsCoreCategories.Text()))
 		listMode := e.currentChoice(e.skillsListMode, listModeChoices, "auto")
 		if listMode == "auto" {
 			delete(data, "list_mode")

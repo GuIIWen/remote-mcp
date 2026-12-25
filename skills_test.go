@@ -595,10 +595,6 @@ func TestSkillSourcesIncludeFilterDomainAndConfigParsing(t *testing.T) {
 	rawTOML := fmt.Sprintf(`[hosts]
 allowed = ["*"]
 
-[jobs]
-remote_state_dir = "/tmp/rmcp-jobs"
-summary_path = "artifacts/run-summary.md"
-
 [skills]
 include_bundled = false
 core = ["experiment-manifest", "gemm-tuning"]
@@ -616,9 +612,6 @@ include = ["gemm-tuning", "hcu-aiter-moe-tuning"]
 	cfg, err := loadConfig(cfgPath)
 	if err != nil {
 		t.Fatalf("loadConfig failed: %v", err)
-	}
-	if cfg.Jobs.RemoteStateDir != "/tmp/rmcp-jobs" || !strings.HasSuffix(filepath.ToSlash(cfg.Jobs.SummaryPath), "artifacts/run-summary.md") {
-		t.Fatalf("unexpected [jobs] config: %+v", cfg.Jobs)
 	}
 	if len(cfg.Skills.Core) != 2 || len(cfg.Skills.Sources) != 1 || !cfg.Skills.Sources[0].readOnly() {
 		t.Fatalf("unexpected [skills] config (readonly must default true): %+v", cfg.Skills)
@@ -1115,5 +1108,285 @@ func TestSkillCanonicalRootDedupPreservesIncludeFilter(t *testing.T) {
 	}
 	if instr := cat.Instructions("remote-linux"); strings.Contains(instr, "excluded-skill") {
 		t.Fatalf("Instructions must not expose excluded skill:\n%s", instr)
+	}
+}
+
+func TestSkillRegistryHierarchyCategoriesAndReadmeReading(t *testing.T) {
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "dcu_skill")
+	localDir := filepath.Join(dir, "local_skills")
+
+	registryJSON := `{
+  "schema_version": 1,
+  "repository": "dcu_skill",
+  "skills": [
+    {"name": "node-setup", "path": "deploy/node-setup", "tier": "infra", "version": "0.2.0"},
+    {"name": "dcu-serve-deploy", "path": "inference/dcu-serve-deploy", "tier": "infra", "version": "0.1.0"},
+    {"name": "sglang-pd-deploy", "path": "inference/sglang-pd-deploy", "tier": "infra", "version": "0.2.0"},
+    {"name": "precision-triage", "path": "inference/precision-triage", "tier": "methodology", "version": "0.1.8"},
+    {"name": "experiment-manifest", "path": "eval/experiment-manifest", "tier": "methodology", "version": "0.2.0"},
+    {"name": "aider-benchmark", "path": "eval/aider-benchmark", "tier": "benchmark", "version": "0.2.0"}
+  ]
+}`
+	testSkillFile(t, filepath.Join(repoDir, "registry.json"), []byte(registryJSON))
+	testSkillFile(t, filepath.Join(repoDir, ".git", "ignored-skill", skillManifest),
+		[]byte("---\nname: ignored-skill\ndescription: Must be skipped inside .git\n---\n"))
+	testSkillFile(t, filepath.Join(repoDir, "deploy", "README.md"), []byte("# Deploy 类目\n\n负责节点初始化与底座环境部署。\n"))
+	testSkillFile(t, filepath.Join(repoDir, "inference", "README.md"), []byte("# Inference 类目\n\n涵盖推理部署与正确性排错。\n"))
+	testSkillFile(t, filepath.Join(repoDir, "eval", "README.md"), []byte("# Eval 类目\n\n涵盖实验清单、回归验收与基准评测。\n"))
+
+	specs := []struct{ rel, name, desc string }{
+		{"deploy/node-setup", "node-setup", "DCU 节点系统初始化与环境检查"},
+		{"inference/dcu-serve-deploy", "dcu-serve-deploy", "通用 DCU 推理服务部署与释卡护栏"},
+		{"inference/sglang-pd-deploy", "sglang-pd-deploy", "SGLang PD 分离推理服务渲染部署"},
+		{"inference/precision-triage", "precision-triage", "推理精度异常分层排错方法论"},
+		{"eval/experiment-manifest", "experiment-manifest", "记录实验条件并判断可比性"},
+		{"eval/aider-benchmark", "aider-benchmark", "运行 aider polyglot 基准评测"},
+	}
+	for _, s := range specs {
+		testSkillFile(t, filepath.Join(repoDir, filepath.FromSlash(s.rel), skillManifest),
+			[]byte(fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n# %s body\n", s.name, s.desc, s.name)))
+	}
+
+	includeBundled := false
+	cfg := SkillsConfig{
+		IncludeBundled: &includeBundled,
+		Sources:        []SkillSourceConfig{{Dir: repoDir}},
+	}
+	cat := newSkillsCatalog(localDir, func() SkillsConfig { return cfg })
+	srv := mcp.NewServer(&mcp.Implementation{Name: "remote-linux", Version: "0.4.0"}, &mcp.ServerOptions{Capabilities: skillsCapabilities()})
+	cat.Register(srv, "remote-linux")
+	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	httpServer := httptest.NewServer(cat.Wrap(stream))
+	defer httpServer.Close()
+
+	entries, categories, conflicts, _ := cat.ListFull()
+	if len(conflicts) != 0 || len(entries) != 6 || len(categories) != 3 {
+		t.Fatalf("unexpected catalog snapshot: entries=%d categories=%d conflicts=%d", len(entries), len(categories), len(conflicts))
+	}
+	// Canonical category ordering: deploy -> inference -> eval.
+	if categories[0].Category != "deploy" || categories[1].Category != "inference" || categories[2].Category != "eval" {
+		t.Fatalf("categories order unexpected: %+v", categories)
+	}
+	if categories[1].OverviewURI != "skill://inference/README.md" || !slices.Equal(categories[1].Layers, []string{"infra", "methodology"}) {
+		t.Fatalf("inference category metadata unexpected: %+v", categories[1])
+	}
+
+	byName := map[string]SkillEntry{}
+	for _, e := range entries {
+		byName[e.Name] = e
+	}
+	if e := byName["dcu-serve-deploy"]; e.Layer != "infra" || e.Category != "inference" || e.Version != "0.1.0" || e.Domain != "dcu_skill" || e.URI != "skill://inference/dcu-serve-deploy/SKILL.md" {
+		t.Fatalf("dcu-serve-deploy metadata unexpected: %+v", e)
+	}
+
+	// 1. Handshake instructions group by infra -> methodology -> benchmark + category README overview.
+	disc := testSkillsRPC(t, httpServer, modernSkillsProtocol, "server/discover", nil)
+	instr := disc["result"].(map[string]any)["instructions"].(string)
+	for _, want := range []string{
+		"[infra · 基础设施与部署 (3)]",
+		"deploy/node-setup",
+		"inference/dcu-serve-deploy",
+		"[methodology · 通用方法论 (2)]",
+		"inference/precision-triage",
+		"eval/experiment-manifest",
+		"[benchmark · 评测套件 (1)]",
+		"eval/aider-benchmark",
+		"[类目总览 README (3)]",
+		"skill://deploy/README.md",
+		"skill://inference/README.md",
+		"skill://eval/README.md",
+	} {
+		if !strings.Contains(instr, want) {
+			t.Fatalf("hierarchical instructions missing %q:\n%s", want, instr)
+		}
+	}
+	if strings.Index(instr, "[infra ·") > strings.Index(instr, "[methodology ·") || strings.Index(instr, "[methodology ·") > strings.Index(instr, "[benchmark ·") {
+		t.Fatalf("instructions layer ordering violated:\n%s", instr)
+	}
+
+	// 2. resources/read reads category README, canonical nested URI, AND friendly short-name alias.
+	readText := func(uri string) string {
+		t.Helper()
+		resp := testSkillsRPC(t, httpServer, modernSkillsProtocol, "resources/read", map[string]any{"uri": uri})
+		return resp["result"].(map[string]any)["contents"].([]any)[0].(map[string]any)["text"].(string)
+	}
+	if body := readText("skill://inference/README.md"); !strings.Contains(body, "涵盖推理部署与正确性排错") {
+		t.Fatalf("category README body unexpected: %q", body)
+	}
+	if body := readText("skill://inference/dcu-serve-deploy/SKILL.md"); !strings.Contains(body, "# dcu-serve-deploy body") {
+		t.Fatalf("canonical nested skill read failed: %q", body)
+	}
+	if body := readText("skill://dcu-serve-deploy/SKILL.md"); !strings.Contains(body, "# dcu-serve-deploy body") {
+		t.Fatalf("short-name alias skill read failed: %q", body)
+	}
+
+	// 3. resources/directory/read supports category directories (skill://inference).
+	dirResp := testSkillsRPC(t, httpServer, modernSkillsProtocol, "resources/directory/read", map[string]any{"uri": "skill://inference"})
+	dirItems := dirResp["result"].(map[string]any)["resources"].([]any)
+	if len(dirItems) != 4 {
+		t.Fatalf("expected README.md + 3 inference skill dirs, got %d: %#v", len(dirItems), dirItems)
+	}
+	if first := dirItems[0].(map[string]any); first["name"] != "README.md" || first["uri"] != "skill://inference/README.md" {
+		t.Fatalf("expected README.md first in category directory, got %#v", first)
+	}
+
+	// 4. skills/list wire entries expose category, layer, version, domain.
+	wireSkills := testSkillsRPC(t, httpServer, modernSkillsProtocol, "skills/list", nil)["result"].(map[string]any)["skills"].([]any)
+	foundWire := false
+	for _, raw := range wireSkills {
+		m := raw.(map[string]any)
+		if m["uri"] == "skill://inference/dcu-serve-deploy/SKILL.md" {
+			foundWire = true
+			if m["category"] != "inference" || m["layer"] != "infra" || m["version"] != "0.1.0" || m["domain"] != "dcu_skill" {
+				t.Fatalf("wire entry missing hierarchy fields: %#v", m)
+			}
+		}
+	}
+	if !foundWire {
+		t.Fatal("dcu-serve-deploy not found in skills/list")
+	}
+
+	// 5. find_skills filters by layer and category and returns category overview URIs.
+	callFind := func(args map[string]any) findSkillsResponse {
+		t.Helper()
+		resp := testSkillsRPC(t, httpServer, modernSkillsProtocol, "tools/call", map[string]any{"name": "find_skills", "arguments": args})
+		txt := resp["result"].(map[string]any)["content"].([]any)[0].(map[string]any)["text"].(string)
+		var out findSkillsResponse
+		if err := json.Unmarshal([]byte(txt), &out); err != nil {
+			t.Fatalf("failed decoding find_skills: %v\n%s", err, txt)
+		}
+		return out
+	}
+
+	infraOnly := callFind(map[string]any{"layer": "infra"})
+	if infraOnly.TotalMatches != 3 || len(infraOnly.Matches) != 3 {
+		t.Fatalf("layer=infra expected 3 matches, got %+v", infraOnly)
+	}
+	if infraOnly.Matches[0].Layer != "infra" || infraOnly.Matches[0].OverviewURI == "" {
+		t.Fatalf("expected layer and overview_uri on match: %+v", infraOnly.Matches[0])
+	}
+	if len(infraOnly.Categories) != 2 { // deploy + inference
+		t.Fatalf("layer=infra expected 2 categories (deploy, inference), got %+v", infraOnly.Categories)
+	}
+
+	evalBench := callFind(map[string]any{"category": "eval", "layer": "benchmark"})
+	if evalBench.TotalMatches != 1 || evalBench.Matches[0].Name != "aider-benchmark" || evalBench.Matches[0].OverviewURI != "skill://eval/README.md" {
+		t.Fatalf("category=eval layer=benchmark unexpected: %+v", evalBench)
+	}
+}
+
+func TestSkillCoreLayersAndSourceLayerCategoryFilters(t *testing.T) {
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "dcu_skill")
+	localDir := filepath.Join(dir, "local_skills")
+
+	registryJSON := `{
+  "schema_version": 1,
+  "repository": "dcu_skill",
+  "skills": [
+    {"name": "node-setup", "path": "deploy/node-setup", "tier": "infra", "version": "0.2.0"},
+    {"name": "precision-triage", "path": "inference/precision-triage", "tier": "methodology", "version": "0.1.8"},
+    {"name": "aider-benchmark", "path": "eval/aider-benchmark", "tier": "benchmark", "version": "0.2.0"}
+  ]
+}`
+	testSkillFile(t, filepath.Join(repoDir, "registry.json"), []byte(registryJSON))
+	testSkillFile(t, filepath.Join(repoDir, "deploy", "README.md"), []byte("# Deploy\n节点初始化\n"))
+	testSkillFile(t, filepath.Join(repoDir, "inference", "README.md"), []byte("# Inference\n推理与排错\n"))
+	testSkillFile(t, filepath.Join(repoDir, "eval", "README.md"), []byte("# Eval\n评测\n"))
+	testSkillFile(t, filepath.Join(repoDir, "deploy", "node-setup", skillManifest), []byte("---\nname: node-setup\ndescription: Node setup\n---\n# Node\n"))
+	testSkillFile(t, filepath.Join(repoDir, "inference", "precision-triage", skillManifest), []byte("---\nname: precision-triage\ndescription: Precision triage\n---\n# Triage\n"))
+	testSkillFile(t, filepath.Join(repoDir, "eval", "aider-benchmark", skillManifest), []byte("---\nname: aider-benchmark\ndescription: Aider benchmark\n---\n# Aider\n"))
+	testSkillFile(t, filepath.Join(localDir, "munger-perspective", skillManifest), []byte("---\nname: munger-perspective\ndescription: Munger lens\n---\n# Munger\n"))
+
+	// Part 1: core_layers = ["infra", "methodology"] puts infra+methodology in core and benchmark+perspective on-demand.
+	cfgPath := filepath.Join(dir, "config.toml")
+	rawTOML := fmt.Sprintf(`[hosts]
+allowed = ["*"]
+
+[skills]
+include_bundled = true
+core = ["remote-linux-mcp"]
+core_layers = ["infra", "methodology"]
+list_mode = "auto"
+
+[[skills.sources]]
+dir = %q
+readonly = true
+domain = "dcu_skill"
+`, filepath.ToSlash(repoDir))
+	if err := os.WriteFile(cfgPath, []byte(rawTOML), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := loadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("loadConfig failed: %v", err)
+	}
+	cat := newSkillsCatalog(localDir, func() SkillsConfig { return cfg.Skills })
+	srv := mcp.NewServer(&mcp.Implementation{Name: "remote-linux", Version: "0.4.0"}, &mcp.ServerOptions{Capabilities: skillsCapabilities()})
+	cat.Register(srv, "remote-linux")
+	stream := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	httpServer := httptest.NewServer(cat.Wrap(stream))
+	defer httpServer.Close()
+
+	// prompts/list exposes ONLY the 3 core skills (node-setup, precision-triage, remote-linux-mcp).
+	prompts := testSkillsRPC(t, httpServer, modernSkillsProtocol, "prompts/list", nil)["result"].(map[string]any)["prompts"].([]any)
+	promptNames := make([]string, 0, len(prompts))
+	for _, p := range prompts {
+		promptNames = append(promptNames, p.(map[string]any)["name"].(string))
+	}
+	slices.Sort(promptNames)
+	if !slices.Equal(promptNames, []string{"node-setup", "precision-triage", "remote-linux-mcp"}) {
+		t.Fatalf("core_layers prompts/list unexpected: %v", promptNames)
+	}
+
+	// resources/list exposes core skills + deploy/README.md + inference/README.md (not eval/README.md since eval has no core skills).
+	resList := testSkillsRPC(t, httpServer, modernSkillsProtocol, "resources/list", nil)["result"].(map[string]any)["resources"].([]any)
+	resURIs := map[string]bool{}
+	for _, r := range resList {
+		resURIs[r.(map[string]any)["uri"].(string)] = true
+	}
+	if !resURIs["skill://deploy/README.md"] || !resURIs["skill://inference/README.md"] {
+		t.Fatalf("missing visible category READMEs in resources/list: %#v", resURIs)
+	}
+	if resURIs["skill://eval/aider-benchmark/SKILL.md"] || resURIs["skill://eval/README.md"] {
+		t.Fatalf("non-core eval skill/README should not expand in core resources/list: %#v", resURIs)
+	}
+
+	// Tiered instructions group core skills by infra & methodology and advertise on-demand benchmark/perspective.
+	instr := testSkillsRPC(t, httpServer, modernSkillsProtocol, "server/discover", nil)["result"].(map[string]any)["instructions"].(string)
+	for _, want := range []string{
+		"[infra · 基础设施与部署 (1)]",
+		"[methodology · 通用方法论 (1)]",
+		"- remote-linux-mcp:",
+		"[类目总览 README (3)]",
+		"分层: benchmark",
+		"find_skills(query?, domain?, category?, layer?)",
+	} {
+		if !strings.Contains(instr, want) {
+			t.Fatalf("tiered core_layers instructions missing %q:\n%s", want, instr)
+		}
+	}
+
+	// On-demand benchmark skill and eval README remain directly readable.
+	benchResp := testSkillsRPC(t, httpServer, modernSkillsProtocol, "resources/read", map[string]any{"uri": "skill://eval/aider-benchmark/SKILL.md"})
+	if !strings.Contains(benchResp["result"].(map[string]any)["contents"].([]any)[0].(map[string]any)["text"].(string), "# Aider") {
+		t.Fatalf("on-demand benchmark skill not readable: %#v", benchResp)
+	}
+
+	// Part 2: [[skills.sources]] layers + categories filter restricts imported catalog.
+	includeBundled := false
+	filteredCfg := SkillsConfig{
+		IncludeBundled: &includeBundled,
+		Sources: []SkillSourceConfig{{
+			Dir:        repoDir,
+			Layers:     []string{"infra"},
+			Categories: []string{"deploy"},
+		}},
+	}
+	filteredCat := newSkillsCatalog(filepath.Join(dir, "empty_local"), func() SkillsConfig { return filteredCfg })
+	filteredEntries := filteredCat.List()
+	if len(filteredEntries) != 1 || filteredEntries[0].Name != "node-setup" {
+		t.Fatalf("source layers+categories filter unexpected: %+v", filteredEntries)
 	}
 }

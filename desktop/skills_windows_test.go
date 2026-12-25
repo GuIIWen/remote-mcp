@@ -16,14 +16,16 @@ func TestSkillNameColumnWidth(t *testing.T) {
 	if got := skillNameColumnWidth(0); got != skillNameMinColWidth {
 		t.Fatalf("width(0) = %d, want %d", got, skillNameMinColWidth)
 	}
-	if got := skillNameColumnWidth(200); got != skillNameMinColWidth {
-		t.Fatalf("width(200) = %d, want %d", got, skillNameMinColWidth)
+	if got := skillNameColumnWidth(300); got != skillNameMinColWidth {
+		t.Fatalf("width(300) = %d, want %d", got, skillNameMinColWidth)
 	}
-	if got := skillNameColumnWidth(267); got != 187 {
-		t.Fatalf("width(267) = %d, want 187", got)
+	// 360 - 112 (hierarchy) - 54 (origin) - 24 (padding) = 170
+	if got := skillNameColumnWidth(360); got != 170 {
+		t.Fatalf("width(360) = %d, want 170", got)
 	}
-	if got := skillNameColumnWidth(460); got != 380 {
-		t.Fatalf("width(460) = %d, want 380", got)
+	// 460 - 112 - 54 - 24 = 270
+	if got := skillNameColumnWidth(460); got != 270 {
+		t.Fatalf("width(460) = %d, want 270", got)
 	}
 }
 
@@ -187,5 +189,57 @@ func TestSkillOriginReadOnlyLabels(t *testing.T) {
 	}
 	if got := skillOriginBadge("external", true); got != "外只读" {
 		t.Fatalf("external readonly badge = %q, want 外只读", got)
+	}
+}
+
+func TestSkillHierarchySortFilterAndMetaLine(t *testing.T) {
+	items := []Skill{
+		{ID: "skill://eval/aider-benchmark/SKILL.md", Name: "aider-benchmark", Layer: "benchmark", Category: "eval", Version: "0.2.0", Domain: "dcu_skill", Origin: "external", ReadOnly: true},
+		{ID: "skill://remote-linux-mcp/SKILL.md", Name: "remote-linux-mcp", Domain: "remote-mcp", Origin: "bundled", ReadOnly: true},
+		{ID: "skill://inference/precision-triage/SKILL.md", Name: "precision-triage", Layer: "methodology", Category: "inference", Version: "0.1.8", Domain: "dcu_skill", Origin: "external", ReadOnly: true},
+		{ID: "skill://deploy/node-setup/SKILL.md", Name: "node-setup", Layer: "infra", Category: "deploy", Version: "0.2.0", Domain: "dcu_skill", Origin: "external", ReadOnly: true},
+		{ID: "skill://inference/dcu-serve-deploy/SKILL.md", Name: "dcu-serve-deploy", Layer: "infra", Category: "inference", Version: "0.1.0", Domain: "dcu_skill", Origin: "external", ReadOnly: true},
+	}
+
+	sorted := sortDesktopSkills(items)
+	gotOrder := []string{sorted[0].Name, sorted[1].Name, sorted[2].Name, sorted[3].Name, sorted[4].Name}
+	wantOrder := []string{"node-setup", "dcu-serve-deploy", "precision-triage", "aider-benchmark", "remote-linux-mcp"}
+	for i := range wantOrder {
+		if gotOrder[i] != wantOrder[i] {
+			t.Fatalf("sorted order = %v, want %v", gotOrder, wantOrder)
+		}
+	}
+
+	opts := buildSkillFilterOptions(sorted)
+	keys := make([]string, len(opts))
+	for i, o := range opts {
+		keys[i] = o.key
+	}
+	wantKeys := []string{"all", "layer:infra", "layer:methodology", "layer:benchmark", "category:deploy", "category:inference", "category:eval", "unclassified"}
+	if strings.Join(keys, ",") != strings.Join(wantKeys, ",") {
+		t.Fatalf("filter keys = %v, want %v", keys, wantKeys)
+	}
+
+	if got := filterDesktopSkills(sorted, "layer:infra"); len(got) != 2 || got[0].Name != "node-setup" || got[1].Name != "dcu-serve-deploy" {
+		t.Fatalf("layer:infra filter = %+v", got)
+	}
+	if got := filterDesktopSkills(sorted, "category:inference"); len(got) != 2 {
+		t.Fatalf("category:inference filter = %+v", got)
+	}
+	if got := filterDesktopSkills(sorted, "unclassified"); len(got) != 1 || got[0].Name != "remote-linux-mcp" {
+		t.Fatalf("unclassified filter = %+v", got)
+	}
+
+	if got := skillHierarchyBadge("infra", "inference"); got != "infra/inference" {
+		t.Fatalf("badge = %q", got)
+	}
+	if got := skillHierarchyBadge("", ""); got != "—" {
+		t.Fatalf("empty badge = %q", got)
+	}
+	meta := formatSkillMetaLine(sorted[1])
+	for _, want := range []string{"来源：外部只读", "层级：infra/inference", "版本：0.1.0", "领域：dcu_skill", "URI：skill://inference/dcu-serve-deploy/SKILL.md"} {
+		if !strings.Contains(meta, want) {
+			t.Fatalf("meta line missing %q: %s", want, meta)
+		}
 	}
 }

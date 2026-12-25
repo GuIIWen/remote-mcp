@@ -431,7 +431,7 @@ known_hosts = "` + filepath.ToSlash(directGPU.trust) + `"
 	if err != nil {
 		t.Fatalf("manual RefreshGPU failed in -lazy mode: %v", err)
 	}
-	if !strings.Contains(msg, "NV 2/2") {
+	if !strings.Contains(msg, "NV 可候选 2/2") {
 		t.Fatalf("unexpected manual RefreshGPU summary: %q", msg)
 	}
 	if calls := gpuCmdCalls.Load(); calls != 1 {
@@ -627,7 +627,7 @@ PID: 10002
 		if len(st.Processes) != 1 || st.Processes[0].PID != 10002 || st.Processes[0].UsedMiB != -1 || len(st.Processes[0].Cards) != 0 {
 			t.Fatalf("expected unknown-VRAM unmapped PID 10002 preserved and 0-MiB launcher 10001 skipped, got %+v", st.Processes)
 		}
-		eval := evaluateHostGPU(st, now, 10*time.Minute, nil, now, true, false)
+		eval := evaluateHostGPU(st, now, 10*time.Minute)
 		if !eval.HasUnmappedProcess || len(eval.CandidateGPUIDs) != 0 || len(eval.UnknownGPUIDs) != 1 || eval.Cards[0].UnknownReason != "unmapped_process" {
 			t.Fatalf("unmapped unknown-VRAM PID must prevent candidate classification, got %+v", eval)
 		}
@@ -816,7 +816,7 @@ default_cwd = "/tmp"
 	if err != nil {
 		t.Fatalf("RefreshNodeGPU failed: %v", err)
 	}
-	if !strings.Contains(msg, "dcu01 DCU 1/2 可用") {
+	if !strings.Contains(msg, "dcu01 DCU 1/2 可候选") {
 		t.Fatalf("unexpected RefreshNodeGPU msg: %q", msg)
 	}
 	st := b.Status()

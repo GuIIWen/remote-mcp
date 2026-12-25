@@ -67,6 +67,8 @@ var configurationFields = map[string][]configField{
 		{"include_bundled", "显示内置 Skills（true/false）", "boolean"},
 		{"dirs", "外部 Skills 目录（TOML 数组）", "array"},
 		{"core", "核心 Skills（TOML 数组）", "array"},
+		{"core_layers", "核心职责层（infra/methodology/benchmark）", "array"},
+		{"core_categories", "核心类目（deploy/inference/eval）", "array"},
 		{"list_mode", "展示模式（auto/core/all）", "text"},
 		{"ttl_ms", "缓存有效期（毫秒）", "integer"},
 		{"cache_scope", "缓存范围", "text"},

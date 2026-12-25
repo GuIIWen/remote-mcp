@@ -106,14 +106,29 @@ func TestBundledRemoteLinuxMCPSkillIsValidAndUpToDate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(raw)
-	for _, want := range []string{"start-app.bat", "-H=windowsgui", "list_hosts", "reload_config", "reset_connections", "read_file", "write_file", "edit_file", "grep", "glob_files", "exec"} {
+	_, setupRaw, err := catalog.Read("skill://remote-linux-mcp/references/setup-and-config.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, toolsRaw, err := catalog.Read("skill://remote-linux-mcp/references/tools-and-troubleshooting.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw) + "\n" + string(setupRaw) + "\n" + string(toolsRaw)
+	for _, want := range []string{
+		"start-app.bat", "-H=windowsgui",
+		"list_hosts", "fleet_status", "reload_config", "reset_connections",
+		"authenticate_bastion", "find_skills",
+		"read_file", "write_file", "edit_file", "grep", "glob_files", "exec",
+	} {
 		if !strings.Contains(text, want) {
-			t.Fatalf("bundled SKILL.md missing %q", want)
+			t.Fatalf("bundled remote-linux-mcp skill missing %q", want)
 		}
 	}
-	if strings.Contains(text, "start-go.bat") {
-		t.Fatal("bundled SKILL.md still references removed start-go.bat")
+	for _, forbidden := range []string{"start-go.bat", "job_start", "job_status", "job_stop", "job_list", "job_tail", "lease_state"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("bundled remote-linux-mcp skill still references removed %q", forbidden)
+		}
 	}
 }
 

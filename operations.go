@@ -25,8 +25,6 @@ type Activity struct {
 type toolService struct {
 	pool       *Pool
 	catalog    *skillsCatalog
-	jobs       *jobManager
-	leases     fleetLeaseProvider
 	now        func() time.Time
 	configFile string
 	timeout    time.Duration
@@ -100,7 +98,7 @@ func (s *toolService) register(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{Name: "list_hosts", Description: "List configured nodes, routes, access and connection status"}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, any, error) {
 		return textResult(s.pool.ListHosts()), nil, nil
 	})
-	mcp.AddTool(srv, &mcp.Tool{Name: "fleet_status", Description: "Read-only fleet GPU/DCU availability, freshness, process attribution and cooperative lease status normalized per physical host"}, func(ctx context.Context, _ *mcp.CallToolRequest, args fleetStatusArgs) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, &mcp.Tool{Name: "fleet_status", Description: "Read-only fleet GPU/DCU availability, freshness and process attribution normalized per physical host"}, func(ctx context.Context, _ *mcp.CallToolRequest, args fleetStatusArgs) (*mcp.CallToolResult, any, error) {
 		label := "fleet"
 		if len(args.Hosts) > 0 {
 			label = strings.Join(args.Hosts, ",")
@@ -113,7 +111,6 @@ func (s *toolService) register(srv *mcp.Server) {
 		}
 		return textResult(value), nil, nil
 	})
-	s.registerJobTools(srv)
 	addNodeTool(srv, s, "exec", "Run a shell command on an authorized remote node", true, func(a execArgs) string { return a.Host }, s.exec)
 	addNodeTool(srv, s, "read_file", "Read numbered lines of a remote text file", false, func(a readArgs) string { return a.Host }, s.readFile)
 	addNodeTool(srv, s, "write_file", "Overwrite a remote file atomically", true, func(a writeArgs) string { return a.Host }, s.writeFile)
